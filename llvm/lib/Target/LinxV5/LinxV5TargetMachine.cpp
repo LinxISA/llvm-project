@@ -80,7 +80,6 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeLinxV5Target() {
   initializeLinxV5ElementRegionPrepareLegacyPassPass(*PR);
   initializeLinxV5ElementRegionLegacyPassPass(*PR);
   initializeLinxV5ElementRegionVerifierLegacyPassPass(*PR);
-  initializeLinxV5PEDomainRawVerifierLegacyPassPass(*PR);
   initializeLinxV5RebindGetTilePTRPass(*PR);
   initializeLinxV5ConstantRegOptPass(*PR);
   initializeLinxV5SIMTSpillFixupPass(*PR);
@@ -121,7 +120,7 @@ struct LinxV5CarrierPreparePass : PassInfoMixin<LinxV5CarrierPreparePass> {
 // scoped. Once converted to Scalar GM intrinsics those stores cannot be
 // promoted, even when later inlining exposes a constant asm operand. Restrict
 // this preparation to small scalar computations: never optimize real GM
-// accesses, Tile/Shared operations or explicit scope/domain boundaries here.
+// accesses, Tile/Shared operations or explicit scope boundaries here.
 struct LinxV5InlineAsmConstantPreparePass
     : PassInfoMixin<LinxV5InlineAsmConstantPreparePass> {
   static bool isShapeFactory(Function &F, SmallPtrSetImpl<Function *> &Active,
@@ -131,7 +130,6 @@ struct LinxV5InlineAsmConstantPreparePass
         F.hasFnAttribute(Attribute::NoInline) ||
         F.hasFnAttribute(Attribute::OptimizeNone) ||
         F.hasFnAttribute("linx-scalar-shareability") ||
-        F.hasFnAttribute("linx-tile-pe-domain") ||
         F.hasFnAttribute("target-cpu") || !Active.insert(&F).second)
       return false;
     Budget -= F.getInstructionCount();
@@ -160,7 +158,6 @@ struct LinxV5InlineAsmConstantPreparePass
           if (!isa<CallInst>(C) || !Callee || C->isMustTailCall() ||
               C->hasFnAttr(Attribute::NoInline) ||
               C->hasFnAttr("linx-scalar-shareability") ||
-              C->hasFnAttr("linx-tile-pe-domain") ||
               !isShapeFactory(*Callee, Active, Budget, Depth + 1))
             return false;
           // A nested sret factory may write only this factory's return
@@ -257,7 +254,6 @@ struct LinxV5InlineAsmConstantPreparePass
         if (!isa<CallInst>(C) || !Callee || C->isMustTailCall() ||
             C->hasFnAttr(Attribute::NoInline) ||
             C->hasFnAttr("linx-scalar-shareability") ||
-            C->hasFnAttr("linx-tile-pe-domain") ||
             !isShapeFactory(*Callee, Active, Budget) ||
             !isInlineViable(*Callee).isSuccess())
           continue;
@@ -328,8 +324,7 @@ struct LinxV5TileHelperPreparePass
       SmallVector<CallInst *, 32> Calls;
       for (Function &F : M) {
         if (F.hasFnAttribute(Attribute::OptimizeNone) ||
-            F.hasFnAttribute("linx-scalar-shareability") ||
-            F.hasFnAttribute("linx-tile-pe-domain"))
+            F.hasFnAttribute("linx-scalar-shareability"))
           continue;
         for (Instruction &I : instructions(F)) {
           auto *C = dyn_cast<CallInst>(&I);
@@ -344,9 +339,7 @@ struct LinxV5TileHelperPreparePass
               (C->hasFnAttr("linx-scalar-shareability") &&
                C->getFnAttr("linx-scalar-shareability").getValueAsString() !=
                    "intra") ||
-              C->hasFnAttr("linx-tile-pe-domain") ||
               Callee->hasFnAttribute("linx-scalar-shareability") ||
-              Callee->hasFnAttribute("linx-tile-pe-domain") ||
               !hasTileAsm(*Callee) || !isInlineViable(*Callee).isSuccess())
             continue;
           auto GetTLI = [&](Function &Fn) -> const TargetLibraryInfo & {
@@ -476,24 +469,12 @@ void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
   PB.registerPipelineParsingCallback(
       [](StringRef Name, ModulePassManager &MPM,
          ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name == "linx-v5-pe-domain-prepare") {
-          MPM.addPass(LinxV5PEDomainPreparePass());
-          return true;
-        }
         if (Name == "linx-v5-inline-asm-constant-prepare") {
           MPM.addPass(LinxV5InlineAsmConstantPreparePass());
           return true;
         }
         if (Name == "linx-v5-tile-helper-prepare") {
           MPM.addPass(LinxV5TileHelperPreparePass());
-          return true;
-        }
-        if (Name == "linx-v5-pe-domain-specialize") {
-          MPM.addPass(LinxV5PEDomainSpecializePass());
-          return true;
-        }
-        if (Name == "linx-v5-pe-domain-unsupported") {
-          MPM.addPass(LinxV5PEDomainUnsupportedPass());
           return true;
         }
         if (Name == "linx-v5-element-call-context") {
@@ -545,7 +526,6 @@ void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
       });
   PB.registerPipelineStartEPCallback(
       [this](ModulePassManager &MPM, OptimizationLevel) {
-        MPM.addPass(LinxV5PEDomainPreparePass());
         MPM.addPass(AlwaysInlinerPass());
         MPM.addPass(LinxV5InlineAsmConstantPreparePass());
         MPM.addPass(LinxV5TileHelperPreparePass());
@@ -570,7 +550,6 @@ void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         if (EnableGenericElement) {
           MPM.addPass(LinxV5ElementCallContextPass());
           MPM.addPass(LinxV5LocalTileABIPromotionPass());
-          MPM.addPass(LinxV5PEDomainSpecializePass());
           FPM.addPass(LinxV5GenericElementPreparePass());
           FPM.addPass(LinxV5ElementPredicationPass());
           FPM.addPass(LinxV5ElementTileLegalizationPass());
@@ -594,7 +573,6 @@ void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
       [](ModulePassManager &MPM, OptimizationLevel Level) {
         if (Level.getSpeedupLevel() > 0 || Level.getSizeLevel() > 0)
           return;
-        MPM.addPass(LinxV5PEDomainUnsupportedPass());
         FunctionPassManager FPM;
         FPM.addPass(LinxV5PrivateObjectPromotionPass());
         FPM.addPass(LinxV5TileCarrierTransportPass());
@@ -645,7 +623,6 @@ TargetPassConfig *LinxV5TargetMachine::createPassConfig(PassManagerBase &PM) {
 }
 
 void LinxV5PassConfig::addIRPasses() {
-  addPass(createLinxV5PEDomainRawVerifierPass());
   addPass(createLinxV5ElementRegionPreparePass());
   addPass(createLinxV5ElementRegionPass());
   addPass(createLinxV5ScalarShareabilityPass(&getLinxV5TargetMachine()));
