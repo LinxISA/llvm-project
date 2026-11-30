@@ -1,5 +1,5 @@
 ; RUN: llc -mtriple=linx64v5 -O2 -enable-all-vector-as-tilereg=true -o - %s | FileCheck %s
-; RUN: llc -mtriple=linx64v5 -O2 -enable-all-vector-as-tilereg=true -linxv5-enable-generic-element=true -filetype=obj -o /dev/null %s
+; RUN: llc -mtriple=linx64v5 -O2 -enable-all-vector-as-tilereg=true -filetype=obj -o /dev/null %s
 ;
 ; The initial Shared matmul and the loop-carried ACC publish the same M32
 ; FP32 descriptor. Compile-time M/N/K travel through GPR constraints. PHI

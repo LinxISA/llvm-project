@@ -146,6 +146,9 @@ public:
   StringRef getPassName() const override { return LINX_TREG_TO_OFFSET_NAME; }
 
 private:
+  // Fully static descriptors admit exact queue identities. Runtime dimension
+  // bindings retain the native-distance proof path used by explicit Tile asm.
+  bool UseDescriptorQueueIdentities = true;
   SmallVector<MachineBasicBlock *> TBDoneMBBs;
   SmallVector<MachineBasicBlock *> DoneMBBs;
   SmallVector<TRCopyRange> LiveSlots;
@@ -516,14 +519,11 @@ static Register getTileReuseReg(Register Reg) {
 }
 
 // Descriptor copies are queue-preserving TMOVs, so their source publication
-// must survive independently of the source program's explicit lifetime.  A
-// generic-element function extends that conservative rule to every Local Tile
-// source because masked execution may skip the apparent last-use consumer.
-static void preserveRequiredTileSources(MachineFunction &MF,
-                                        bool PreserveAllSources) {
+// must survive independently of the source program's explicit lifetime.
+static void preserveRequiredTileSources(MachineFunction &MF) {
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : MBB) {
-      if (!PreserveAllSources && MI.getOpcode() != LinxV5::PseudoTCOPYDesc)
+      if (MI.getOpcode() != LinxV5::PseudoTCOPYDesc)
         continue;
       for (MachineOperand &MO : MI.operands()) {
         if (!MO.isReg() || !MO.isUse() || MO.isDef() ||
@@ -2101,7 +2101,7 @@ LinxV5TRegToOffsetOpt::buildEntryContract(
     ArrayRef<LinxRegOp> LiveOuts) {
   SmallVector<QueueContractEntry, 8> Contract;
   SmallVector<Register, 8> Required;
-  if (EnableGenericElement) {
+  if (UseDescriptorQueueIdentities) {
     auto RequiredMBB = CanonicalEntryLiveIns.find(&MBB);
     if (RequiredMBB == CanonicalEntryLiveIns.end() ||
         !RequiredMBB->second.count(RC))
@@ -2117,7 +2117,7 @@ LinxV5TRegToOffsetOpt::buildEntryContract(
   for (Register Reg : Required) {
     if (OpenAssembleParentRegisters.count(Reg))
       continue;
-    if (EnableGenericElement) {
+    if (UseDescriptorQueueIdentities) {
       bool HasLocalUse = llvm::any_of(MBB, [&](const MachineInstr &MI) {
         return llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
           return MO.isReg() && MO.isUse() && !MO.isImplicit() &&
@@ -2475,7 +2475,7 @@ void LinxV5TRegToOffsetOpt::normalizeEntryContracts(MachineFunction &MF) {
                        Entry.Value.Descriptor->HasRuntimeDimensions;
               });
             });
-        if (!EnableGenericElement && HasRuntimeContract) {
+        if (!UseDescriptorQueueIdentities && HasRuntimeContract) {
           if (!SyncConflictRCs.count(RC))
             continue;
           bool HasOpenParent = llvm::any_of(
@@ -4658,6 +4658,38 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
 
   prepareLocalTileABIBoundaries(MF, *TII, *TRI);
 
+  UseDescriptorQueueIdentities = MF.size() > 1 &&
+                                 OpenAssembleParentRegisters.empty();
+  for (MachineBasicBlock &MBB : MF) {
+    if (!UseDescriptorQueueIdentities)
+      break;
+    for (MachineInstr &MI : MBB) {
+      if (MI.isCall()) {
+        UseDescriptorQueueIdentities = false;
+        break;
+      }
+      for (const MachineOperand &MO : MI.defs()) {
+        if (!MO.isReg() || MO.isImplicit() ||
+            !LinxV5::Tile_ABSRegClass.contains(MO.getReg()))
+          continue;
+        // Runtime dimensions and opaque producers retain native-distance
+        // proofs; exact descriptor identities are used only for known values.
+        if (MI.isInlineAsm()) {
+          StringRef Text =
+              MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+          if (!Text.contains("BSTART.")) {
+            UseDescriptorQueueIdentities = false;
+            continue;
+          }
+        }
+        auto Descriptor = LinxV5::tryGetTileRegDescriptor(
+            MBB, std::next(MI.getIterator()), MO.getReg());
+        if (!Descriptor || Descriptor->HasRuntimeDimensions)
+          UseDescriptorQueueIdentities = false;
+      }
+    }
+  }
+
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : MBB) {
       if (!MI.isInlineAsm())
@@ -4971,17 +5003,15 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
 
   // So that we can use absolute register for LLVM-MCA to build DEF-USE Chain.
   if (!EnableReg2Offset) {
-    if (EnableGenericElement) {
-      preserveRequiredTileSources(MF, true);
-    } else {
+    if (!UseDescriptorQueueIdentities) {
       for (MachineBasicBlock &MBB : MF)
         for (MachineInstr &MI : MBB)
           for (MachineOperand &MO : MI.operands())
             if (MO.isReg() && MO.isUse() && MO.getReg().isPhysical() &&
                 !MO.isKill())
               MO.setReg(getTileReuseReg(MO.getReg()));
-      preserveRequiredTileSources(MF, false);
     }
+    preserveRequiredTileSources(MF);
     eraseLocalTileABISeeds(MF);
     BalanceMatrixPublications();
     return true;
@@ -4995,7 +5025,7 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
   // allocated to one physical hand remain separately addressable.
   RewriteTRIdentities.clear();
   proveSyncConflictUseDistances(MF);
-  if (!EnableGenericElement) {
+  if (!UseDescriptorQueueIdentities) {
     DoneMBBs.clear();
     for (MachineBasicBlock &MBB : MF)
       TBDoneMBBs.push_back(&MBB);
@@ -5005,7 +5035,7 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
       llvm::erase_value(TBDoneMBBs, MBB);
       DoneMBBs.push_back(MBB);
     }
-    preserveRequiredTileSources(MF, false);
+    preserveRequiredTileSources(MF);
     eraseLocalTileABISeeds(MF);
     BalanceMatrixPublications();
     return true;
@@ -5094,7 +5124,7 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
     DoneMBBs.push_back(MBB);
   }
 
-  preserveRequiredTileSources(MF, true);
+  preserveRequiredTileSources(MF);
   eraseLocalTileABISeeds(MF);
   BalanceMatrixPublications();
 
@@ -5119,9 +5149,6 @@ void LinxV5TRegToOffsetOpt::markTileLastUses(MachineFunction &MF) {
           if (MO.isReg() && MO.isUse() && !MO.isDef() &&
               isRC(MO.getReg(), RC, MRI))
             MO.setIsKill(false);
-
-      if (EnableGenericElement)
-        continue;
 
       for (auto MII = MBB.rbegin(), MIE = MBB.rend(); MII != MIE; ++MII) {
         MachineInstr &MI = *MII;
@@ -5346,7 +5373,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
         // queue. Preserve their historical absolute-register fallback.
         continue;
       }
-      if (EnableGenericElement)
+      if (UseDescriptorQueueIdentities)
         report_fatal_error(
             "Local tile queue synchronization conflict has no certified "
             "native offset rewrite");
@@ -5553,7 +5580,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(
             continue;
           }
           TRegIndexState::iterator Reaching = TRegIdx.end();
-          if (EnableGenericElement && isTileReg(RC)) {
+          if (UseDescriptorQueueIdentities && isTileReg(RC)) {
             auto Identity = RewriteTRIdentities.find(&MO);
             if (Identity == RewriteTRIdentities.end())
               report_fatal_error(
@@ -5567,7 +5594,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(
             Reaching = findLatestRegister(TRegIdx, MO.getReg());
           }
           if (Reaching == TRegIdx.end()) {
-            if (EnableGenericElement && isTileReg(RC))
+            if (UseDescriptorQueueIdentities && isTileReg(RC))
               report_fatal_error(
                   "Local tile use lacks one certified canonical source");
             // After coalescer, some tile vregs may be used without a prior
@@ -5610,7 +5637,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(
         continue;
       }
       LinxRegOp Identity(Def->getReg(), LinxV5::SIMT_REG_SIZE_D);
-      if (EnableGenericElement && isTileReg(RC)) {
+      if (UseDescriptorQueueIdentities && isTileReg(RC)) {
         auto TileIdentity = RewriteTRIdentities.find(Def);
         if (TileIdentity == RewriteTRIdentities.end())
           report_fatal_error(

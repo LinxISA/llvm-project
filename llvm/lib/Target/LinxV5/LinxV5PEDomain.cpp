@@ -137,8 +137,7 @@ static bool boundaryArgumentReachesTileCarrier(Argument &Root) {
         auto *Annotation = dyn_cast<Constant>(Call->getArgOperand(1));
         Optional<StringRef> Name =
             Annotation ? getAnnotationName(Annotation) : None;
-        if (Name && (Name->startswith("linx.tile.carrier:") ||
-                     Name->startswith("pto.element.view:")))
+        if (Name && Name->startswith("linx.tile.carrier:"))
           return true;
       }
       if (!Callee || Callee->isDeclaration() || Callee->isVarArg() ||
@@ -171,8 +170,7 @@ static void validateBoundarySignature(Function &F, bool AllowLocalTile) {
       auto *BoundaryArgument =
           dyn_cast<Argument>(getUnderlyingObject(Call->getArgOperand(0)));
       if (BoundaryArgument && BoundaryArgument->getParent() == &F && Name &&
-          (Name->startswith("linx.tile.carrier:") ||
-           Name->startswith("pto.element.view:")))
+          Name->startswith("linx.tile.carrier:"))
         peDomainError(&F, &I,
                       "Tile-reference arguments may not cross a function PE "
                       "domain boundary");

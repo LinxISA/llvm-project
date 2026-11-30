@@ -20,7 +20,6 @@
 #include "llvm/Target/TargetMachine.h"
 
 namespace llvm {
-extern cl::opt<bool> EnableGenericElement;
 class LinxV5TargetMachine;
 class AsmPrinter;
 class FunctionPass;
@@ -56,53 +55,6 @@ void initializeLinxV5InlineAsmTileLifetimePass(PassRegistry &);
 FunctionPass *createLinxV5AnnotateControlFlowPass();
 void initializeLinxV5AnnotateControlFlowPass(PassRegistry &);
 
-FunctionPass *createLinxV5ElementwiseMaskPass();
-void initializeLinxV5ElementwiseMaskPass(PassRegistry &);
-
-FunctionPass *createLinxV5ElementRegionPreparePass();
-FunctionPass *createLinxV5ElementRegionPass();
-FunctionPass *createLinxV5ElementRegionVerifierPass();
-void initializeLinxV5ElementRegionPrepareLegacyPassPass(PassRegistry &);
-void initializeLinxV5ElementRegionLegacyPassPass(PassRegistry &);
-void initializeLinxV5ElementRegionVerifierLegacyPassPass(PassRegistry &);
-
-struct LinxV5ElementRegionPreparePass
-    : PassInfoMixin<LinxV5ElementRegionPreparePass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5ElementRegionPromotePass
-    : PassInfoMixin<LinxV5ElementRegionPromotePass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5ElementRegionPass : PassInfoMixin<LinxV5ElementRegionPass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-// Explicit IR development stage. Target legalization must consume the retained
-// mandatory region sentinel before this output can enter instruction selection.
-struct LinxV5ElementPredicationPass
-    : PassInfoMixin<LinxV5ElementPredicationPass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5ElementTileLegalizationPass
-    : PassInfoMixin<LinxV5ElementTileLegalizationPass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5LocalTileABIPromotionPass
-    : PassInfoMixin<LinxV5LocalTileABIPromotionPass> {
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
 struct LinxV5PEDomainPreparePass : PassInfoMixin<LinxV5PEDomainPreparePass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
   static bool isRequired() { return true; }
@@ -123,20 +75,12 @@ struct LinxV5PEDomainUnsupportedPass
 ModulePass *createLinxV5PEDomainRawVerifierPass();
 void initializeLinxV5PEDomainRawVerifierLegacyPassPass(PassRegistry &);
 
-struct LinxV5ElementCallContextPass
-    : PassInfoMixin<LinxV5ElementCallContextPass> {
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5GenericElementPreparePass
-    : PassInfoMixin<LinxV5GenericElementPreparePass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5ElementRegionVerifierPass
-    : PassInfoMixin<LinxV5ElementRegionVerifierPass> {
+FunctionPass *createLinxV5TileContractVerifierPass();
+void initializeLinxV5TileContractVerifierLegacyPass(PassRegistry &);
+struct LinxV5TileContractVerifierPass
+    : PassInfoMixin<LinxV5TileContractVerifierPass> {
+  bool Early;
+  explicit LinxV5TileContractVerifierPass(bool Early = false) : Early(Early) {}
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
   static bool isRequired() { return true; }
 };

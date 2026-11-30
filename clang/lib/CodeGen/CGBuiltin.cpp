@@ -19546,7 +19546,7 @@ llvm::Value *CodeGenFunction::EmitLinxV5TLEAForIndexedBuiltin(
       TLEA,
       {Rows, Cols, Builder.getInt64(IndexDataType), Builder.getInt64(0),
        IndexValue, Builder.getInt64(TargetElementBits)},
-      "linx.elementwise.byte.offsets");
+      "linx.tile.byte.offsets");
 }
 
 // ew_mgather_masked(rows, cols, dtype, pad, out, base, offsets, mask)

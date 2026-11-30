@@ -1,7 +1,7 @@
 ; RUN: split-file %s %t
-; RUN: not opt -mtriple=linx64v5 -passes=linx-v5-element-region-verify -disable-output %t/argument.ll 2>&1 | FileCheck %s
-; RUN: not opt -mtriple=linx64v5 -passes=linx-v5-element-region-verify -disable-output %t/predicate.ll 2>&1 | FileCheck %s
-; RUN: not opt -mtriple=linx64v5 -passes=linx-v5-element-region-verify -disable-output %t/callsite.ll 2>&1 | FileCheck %s --check-prefix=CALLSITE
+; RUN: not opt -mtriple=linx64v5 -passes=linx-v5-tile-contract-verify -disable-output %t/argument.ll 2>&1 | FileCheck %s
+; RUN: not opt -mtriple=linx64v5 -passes=linx-v5-tile-contract-verify -disable-output %t/predicate.ll 2>&1 | FileCheck %s
+; RUN: not opt -mtriple=linx64v5 -passes=linx-v5-tile-contract-verify -disable-output %t/callsite.ll 2>&1 | FileCheck %s --check-prefix=CALLSITE
 ; CHECK: Local Tile ABI cannot preserve another live Tile across a call
 ; CALLSITE: Local Tile ABI call result requires inreg
 

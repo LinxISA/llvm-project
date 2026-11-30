@@ -5,7 +5,7 @@
 ; RUN: not --crash llc -mtriple=linx64v5 -enable-all-vector-as-tilereg=true \
 ; RUN:   -linxv5-enable-tile-clock-hand=false -enable-misched=false \
 ; RUN:   %t/wrong-descriptor.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=DESC
-; RUN: not --crash llc -mtriple=linx64v5 -enable-all-vector-as-tilereg=true \
+; RUN: not llc -mtriple=linx64v5 -enable-all-vector-as-tilereg=true \
 ; RUN:   -linxv5-enable-tile-clock-hand=false -enable-misched=false \
 ; RUN:   %t/extra-live.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=LIVE
 ; RUN: not --crash llc -mtriple=linx64v5 -enable-all-vector-as-tilereg=true \
@@ -70,7 +70,7 @@
 ; POSITIVE: BSTART.STD RET
 ; POSITIVE: c.setc.tgt
 ; DESC: linx-local-tile-abi export source descriptor does not match
-; LIVE: linx-local-tile-abi cannot spill a Local Tile payload
+; LIVE: Local Tile ABI cannot preserve another live Tile across a call
 ; MARKER: inreg Local Tile return requires linx-local-tile-abi
 ; CONTRACT: linx-local-tile-abi requires an explicit inreg return marker
 ; MALFORMED: linx-local-tile-abi type does not match its U32 NORM profile

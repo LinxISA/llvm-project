@@ -45,8 +45,8 @@ optimization opportunities for safety rather than relying on byte-range AA.
 The pass runs before generic optimization and atomic expansion, then again
 before instruction selection. It expands memset/memcpy/memmove and supported
 atomic fallbacks while retaining scope through DSE, vectorization and libc
-formation. Native vector carriers of at least 128 bytes and marked element
-loops retain their existing fixed-IntraCore Tile/IndexedGenerated lowering.
+formation. Native vector carriers of at least 128 bytes retain their existing
+fixed-IntraCore Tile lowering.
 SIMT function bodies and DMA/bridge target requests keep their own semantics.
 Inline assembly owns its encoded requests; passing a stack address to it makes
 that object potentially shared.
@@ -87,10 +87,6 @@ the run reports 110 passed and one expected failure. See the workspace log
 Automatic-alias validation additionally covers unannotated O0/O2/O3 C code,
 escaping and merged stack objects, integer addresses, globals, memory copies,
 small vectors, native Tile carriers, opaque-call diagnostics, and Scalar /
-IndexedGenerated interoperation. The focused run passes 26 LLVM/Clang/MC/LLD
-fixtures and four TileOp tests. Two additional element fixtures currently fail
-expectations outside that focused set: `element-predication-atomic-uniform.ll`
-expects the old `BSTART.TLSU MSCATTER` spelling, and
-`pto-element-generic-f32-memory.cpp` expects a zero TCI stride where generated IR
-contains 4294967296. These failures remain visible; this does not establish a
-clean full-target suite or runtime model correctness.
+explicit indexed Tile interoperation. These are historical validation counts;
+the element-region fixtures have been retired by issue #195. Current language
+and instruction boundaries are documented in `llvm/docs/PTOElementFor.rst`.

@@ -3637,13 +3637,12 @@ def Linx : Attr {
   let Spellings = [Pragma<"", "linx">];
 
   let Args = [EnumArgument<"Option", "OptionType",
-                          ["block", "elementwise"],
-                          ["Block", "Elementwise"]>];
+                          ["block"],
+                          ["Block"]>];
   let AdditionalMembers = [{
   static const char *getOptionName(int Option) {
     switch(Option) {
     case Block: return "block";
-    case Elementwise: return "elementwise";
     }
     llvm_unreachable("Unhandled Linx option.");
   }

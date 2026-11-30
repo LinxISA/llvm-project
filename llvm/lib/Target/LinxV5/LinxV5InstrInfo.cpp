@@ -1389,7 +1389,7 @@ checkedTileDescriptor(LinxV5::TileDescriptor Descriptor,
     report_fatal_error(Message);
   };
   if (Descriptor.HasRuntimeDimensions) {
-    if (EnableGenericElement || Descriptor.PackedPredicate ||
+    if (Descriptor.PackedPredicate ||
         !LinxV5::getTileDataTypeBits(Descriptor.DataType) ||
         Descriptor.SizeCode == 0 || Descriptor.SizeCode > 12 ||
         !Descriptor.RuntimeDimensionProducer)
@@ -1901,7 +1901,7 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
   if (CubeFamily) {
     // Matrix templates pass compile-time shapes through GPR constraints.
     // Fold those reaching constants before deciding whether COPY needs live
-    // runtime dimensions, including when generic element lowering is enabled.
+    // runtime dimensions under the explicit instruction contract.
     for (auto *Dimension : {&ValidColDim, &ValidRowDim, &PhysicalColDim}) {
       if ((*Dimension)->Reg == LinxV5::R0)
         continue;
@@ -2099,8 +2099,7 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
   bool HasRuntimeDimensions = ValidColDim->Reg != LinxV5::R0 ||
                               ValidRowDim->Reg != LinxV5::R0 ||
                               PhysicalColDim->Reg != LinxV5::R0;
-  if (HasRuntimeDimensions && EnableGenericElement)
-    return None;
+
   unsigned ValidCol = HasRuntimeDimensions ? 0 : ValidColDim->Imm;
   unsigned ValidRow = HasRuntimeDimensions ? 0 : ValidRowDim->Imm;
   unsigned PhysicalCol = HasRuntimeDimensions ? 0 : PhysicalColDim->Imm;
@@ -2767,9 +2766,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
   if (MI.isInlineAsm()) {
     if (auto Descriptor = getInlineAsmTileDescriptor(MI, Reg, Active, Absent))
       return Descriptor;
-    if (!EnableGenericElement)
-      return getLegacyInlineAsmTileDescriptor(MI, Reg, Active);
-    return None;
+    return getLegacyInlineAsmTileDescriptor(MI, Reg, Active);
   }
   return None;
 }

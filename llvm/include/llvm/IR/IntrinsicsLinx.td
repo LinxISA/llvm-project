@@ -63,50 +63,6 @@ def int_linx_scalar_fexp : Intrinsic<[llvm_anyfloat_ty], [LLVMMatchType<0>],
     [IntrHasSideEffects, IntrConvergent, IntrNoDuplicate]>;
 
 
-// Marks a source `#pragma pto element for` loop until the required LinxV5
-// region compiler consumes it.  The metadata token is also carried by the
-// loop ID, allowing ordinary CFG canonicalization without relying on source
-// AST shape.  This intrinsic has no architectural execution semantics, but it
-// must survive generic DCE so a missed region can never silently scalarize.
-def int_linx_experimental_element_region :
-    Intrinsic<[], [llvm_metadata_ty],
-              [IntrHasSideEffects, IntrNoDuplicate]>;
-
-// Identity marker used only between frontend view discovery and the required
-// element-region pass. It carries no pointer operand, so ordinary promotion
-// can turn descriptor-backed carrier storage into SSA without losing the
-// logical view identity.
-def int_linx_experimental_element_view :
-    Intrinsic<[llvm_anyvector_ty],
-              [LLVMMatchType<0>, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty,
-               llvm_i64_ty, llvm_i64_ty, llvm_i64_ty, llvm_i64_ty,
-               llvm_i64_ty],
-              [IntrNoMem]>;
-
-// Required intermediate effect for a predicated monotonic i32 atomic add.
-// Active elements atomically add their value and return the observed old bits;
-// inactive elements do not access memory and return poison. EVL bounds the
-// logical mask. This is compiler IR, consumed before instruction selection,
-// not a public API, encoded instruction, or scalar atomic-helper call.
-def int_linx_experimental_element_atomic_add :
-    Intrinsic<[llvm_anyvector_ty],
-              [LLVMVectorOfAnyPointersToElt<0>, LLVMMatchType<0>,
-               LLVMScalarOrSameVectorWidth<0, llvm_i1_ty>, llvm_i32_ty],
-              [IntrHasSideEffects, IntrNoDuplicate]>;
-
-// Required intermediate effect for an unordered predicated admitted Tile
-// scatter (32-lane i32/f32 or logical-64 i16/f16/i32)
-// whose inter-element ordering follows from the source element-region
-// contract, rather than from llvm.vp.scatter. Each active element performs one
-// aligned store in an unspecified order; inactive elements do not access
-// memory. The metadata operand is the source region identity token. This is
-// compiler IR and must be consumed before instruction selection.
-def int_linx_experimental_element_scatter :
-    Intrinsic<[],
-              [llvm_anyvector_ty, LLVMVectorOfAnyPointersToElt<0>,
-               LLVMScalarOrSameVectorWidth<0, llvm_i1_ty>, llvm_i32_ty,
-               llvm_metadata_ty],
-              [IntrHasSideEffects, IntrNoDuplicate]>;
 def int_linx_hyper_region_start : Intrinsic<[], [llvm_i64_ty], [IntrHasSideEffects]>;
 
 def int_linx_hyper_region_end : Intrinsic<[],[llvm_i64_ty], [IntrHasSideEffects]>;
@@ -125,46 +81,6 @@ def int_linx_get_thread_idx : Intrinsic<[llvm_i64_ty], [], [IntrNoMem]>;
 // default nosync/willreturn attributes, both of which would be invalid here.
 def int_linx_sync_core : Intrinsic<[], [],
     [IntrHasSideEffects, IntrConvergent, IntrNoDuplicate]>;
-
-// Logical element-wise masks. These intrinsics describe frontend mask SSA and
-// are canonicalized to ordinary LLVM vector operations before instruction
-// selection. They do not imply the Linx SIMT register file or execution model.
-def int_linx_experimental_ew_mask_splat :
-    DefaultAttrsIntrinsic<[llvm_anyvector_ty], [llvm_i1_ty],
-                          [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
-def int_linx_experimental_ew_mask_and :
-    DefaultAttrsIntrinsic<[llvm_anyvector_ty],
-                          [LLVMMatchType<0>, LLVMMatchType<0>],
-                          [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
-def int_linx_experimental_ew_mask_andnot :
-    DefaultAttrsIntrinsic<[llvm_anyvector_ty],
-                          [LLVMMatchType<0>, LLVMMatchType<0>],
-                          [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
-def int_linx_experimental_ew_mask_or :
-    DefaultAttrsIntrinsic<[llvm_anyvector_ty],
-                          [LLVMMatchType<0>, LLVMMatchType<0>],
-                          [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
-def int_linx_experimental_ew_mask_select :
-    DefaultAttrsIntrinsic<[llvm_anyvector_ty],
-                          [LLVMMatchType<0>, LLVMMatchType<0>,
-                           llvm_anyvector_ty],
-                          [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
-def int_linx_experimental_ew_mask_any :
-    DefaultAttrsIntrinsic<[llvm_i1_ty], [llvm_anyvector_ty],
-                          [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
-def int_linx_experimental_ew_mask_all :
-    DefaultAttrsIntrinsic<[llvm_i1_ty], [llvm_anyvector_ty],
-                          [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
-def int_linx_experimental_ew_mask_pack_gpr_low :
-    DefaultAttrsIntrinsic<[llvm_i64_ty],
-                          [llvm_anyvector_ty, llvm_i64_ty, llvm_i64_ty,
-                           llvm_i1_ty],
-                          [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
-def int_linx_experimental_ew_mask_pack_gpr_high :
-    DefaultAttrsIntrinsic<[llvm_i64_ty],
-                          [llvm_anyvector_ty, llvm_i64_ty, llvm_i64_ty,
-                           llvm_i1_ty],
-                          [IntrNoMem, IntrSpeculatable, IntrWillReturn]>;
 
 def int_linx_v5_gmov : Intrinsic<[llvm_anyvector_ty],
     [llvm_i64_ty, llvm_i64_ty, llvm_i64_ty, LLVMMatchType<0>],

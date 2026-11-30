@@ -24,63 +24,6 @@
 using namespace clang;
 using namespace sema;
 
-namespace {
-
-class LinxElementControlFlowValidator {
-  Sema &S;
-  unsigned NestedBreakScopeDepth = 0;
-  bool Invalid = false;
-
-  void diagnose(const Stmt *St, unsigned Kind) {
-    S.Diag(St->getBeginLoc(),
-           diag::err_pragma_linx_elementwise_control_flow)
-        << Kind;
-    Invalid = true;
-  }
-
-  void visit(const Stmt *St) {
-    if (!St || isa<LambdaExpr>(St))
-      return;
-
-    if (isa<ReturnStmt, CoreturnStmt>(St)) {
-      diagnose(St, 1);
-      return;
-    }
-    if (isa<GotoStmt, IndirectGotoStmt>(St)) {
-      diagnose(St, 2);
-      return;
-    }
-    if (isa<LabelStmt>(St)) {
-      diagnose(St, 3);
-      return;
-    }
-    if (isa<BreakStmt>(St)) {
-      if (NestedBreakScopeDepth == 0)
-        diagnose(St, 0);
-      return;
-    }
-
-    bool OpensBreakScope =
-        isa<ForStmt, CXXForRangeStmt, WhileStmt, DoStmt, SwitchStmt>(St);
-    if (OpensBreakScope)
-      ++NestedBreakScopeDepth;
-    for (const Stmt *Child : St->children())
-      visit(Child);
-    if (OpensBreakScope)
-      --NestedBreakScopeDepth;
-  }
-
-public:
-  explicit LinxElementControlFlowValidator(Sema &S) : S(S) {}
-
-  bool validate(const ForStmt &Loop) {
-    visit(Loop.getBody());
-    return !Invalid;
-  }
-};
-
-} // namespace
-
 static Attr *handleFallThroughAttr(Sema &S, Stmt *St, const ParsedAttr &A,
                                    SourceRange Range) {
   FallThroughAttr Attr(S.Context, A);
@@ -128,27 +71,9 @@ static Attr *handleSuppressAttr(Sema &S, Stmt *St, const ParsedAttr &A,
 
 static Attr *handleLinxAttr(Sema &S, Stmt *St, const ParsedAttr &A,
                             SourceRange) {
-  IdentifierLoc *OptionLoc = A.getArgAsIdent(1);
-  bool PragmaHyperRegion = OptionLoc->Ident->getName() == "block";
-
-  LinxAttr::OptionType Option;
-  if (PragmaHyperRegion) {
-    Option = LinxAttr::Block;
-  } else if (OptionLoc->Ident->getName() == "elementwise") {
-    if (!isa<ForStmt>(St)) {
-      S.Diag(St->getBeginLoc(),
-             diag::err_pragma_linx_elementwise_precedes_nonloop);
-      return nullptr;
-    }
-    LinxElementControlFlowValidator Validator(S);
-    if (!Validator.validate(*cast<ForStmt>(St)))
-      return nullptr;
-    Option = LinxAttr::Elementwise;
-  } else {
-    assert(0 && "Error: Unsupport pragma linx format!");
-  }
-
-  return LinxAttr::CreateImplicit(S.Context, Option, A.getRange());
+  assert(A.getArgAsIdent(1)->Ident->isStr("block") &&
+         "unsupported Linx pragma");
+  return LinxAttr::CreateImplicit(S.Context, LinxAttr::Block, A.getRange());
 }
 
 static Attr *handleLoopHintAttr(Sema &S, Stmt *St, const ParsedAttr &A,

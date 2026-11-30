@@ -264,7 +264,7 @@ bool rewrite(MachineInstr &MI, const RegisterSet &LiveAfter,
     const Reference &Ref = References[Index];
     if (!Ref.Source || Ref.Explicit)
       continue;
-    bool Retain = EnableGenericElement || !AllFull || !Ref.Safe || HasCall ||
+    bool Retain = !AllFull || !Ref.Safe || HasCall ||
                   LiveAfter.count(Ref.Reg) || Escaped.count(Ref.Reg);
     for (unsigned Other = 0; Other < References.size(); ++Other)
       if (Other != Index && References[Other].Reg == Ref.Reg &&

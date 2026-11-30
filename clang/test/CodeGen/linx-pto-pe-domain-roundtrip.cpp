@@ -1,7 +1,7 @@
 // RUN: %clang -target linx64v5-unknown-linux-musl -O2 \
-// RUN:   -mllvm -linxv5-enable-generic-element=true -c %s -o %t.direct.o
+// RUN:   -c %s -o %t.direct.o
 // RUN: %clang -target linx64v5-unknown-linux-musl -O2 \
-// RUN:   -mllvm -linxv5-enable-generic-element=true -S %s -o %t.s
+// RUN:   -S %s -o %t.s
 // RUN: FileCheck %s --check-prefix=ASM < %t.s
 // RUN: llvm-mc -triple=linx64v5 -filetype=obj %t.s -o %t.roundtrip.o
 // RUN: llvm-objdump -d --disassembler-options=no-tile-macros \

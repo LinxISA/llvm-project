@@ -46,12 +46,11 @@ add_llvm_target(LinxV5CodeGen
   LinxV5SharedCopyElim.cpp
   LinxV5EmitHeader.cpp
   LinxV5TileFixup.cpp
+  LinxV5TileContractVerifier.cpp
   LinxV5TileDefinedness.cpp
   LinxV5SIMTSpillFixup.cpp
   LinxV5StackSizeFixup.cpp
   LinxV5AnnotateControlFlow.cpp
-  LinxV5ElementwiseMask.cpp
-  LinxV5ElementRegion.cpp
   LinxV5PEDomain.cpp
   LinxV5TileCarrierTransport.cpp
   LinxV5TargetTransformInfo.cpp

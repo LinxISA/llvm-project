@@ -1,6 +1,6 @@
 ; RUN: llc -mtriple=linx64v5-unknown-linux-musl -O2 \
 ; RUN:   -enable-all-vector-as-tilereg=true \
-; RUN:   -linxv5-enable-generic-element=true %s -o - | FileCheck %s
+; RUN:   %s -o - | FileCheck %s
 
 target triple = "linx64v5-unknown-linux-musl"
 

@@ -35,4 +35,4 @@ declare <128 x float> @llvm.linx.experimental.ew.tsel.v128f32(
     i64, i64, i64, i64, <128 x float>, <128 x float>, <128 x float>)
 declare void @llvm.linx.blk.tstore.v128f32(
     i64, i64, i64, i64, i64, ptr, i64, <128 x float>)
-attributes #0 = { "linx.elementwise" "linx.elementwise.lanes"="128" }
+attributes #0 = { nounwind }

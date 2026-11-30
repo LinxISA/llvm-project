@@ -33,7 +33,7 @@
 # RUN:   -run-pass=linxv5-treg-to-offset -o /dev/null %t/bound.mir 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=BOUND
 # RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -linxv5-enable-generic-element=true \
+# RUN:   \
 # RUN:   -run-pass=linxv5-treg-to-offset -o /dev/null \
 # RUN:   %t/open-before-later-last.mir 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=OPEN-BEFORE-LAST

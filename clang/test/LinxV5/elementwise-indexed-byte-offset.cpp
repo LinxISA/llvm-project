@@ -1,5 +1,5 @@
-// RUN: %clang++ --target=linx64v5 -mlxbc -mllvm -linxv5-enable-generic-element=true -O0 -emit-llvm -S -o - %s | FileCheck %s --check-prefix=IR
-// RUN: %clang++ --target=linx64v5 -mlxbc -mllvm -linxv5-enable-generic-element=true -O2 -c %s -o %t
+// RUN: %clang++ --target=linx64v5 -mlxbc -O0 -emit-llvm -S -o - %s | FileCheck %s --check-prefix=IR
+// RUN: %clang++ --target=linx64v5 -mlxbc -O2 -c %s -o %t
 // RUN: llvm-objdump -d --no-show-raw-insn --disassembler-options=no-tile-macros %t | FileCheck %s --check-prefix=OBJ
 
 using u32tile = unsigned int tile_size(32);

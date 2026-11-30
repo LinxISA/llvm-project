@@ -26,4 +26,4 @@ declare <128 x float>
         i64, i64, i64, i64, i64, <128 x float>, <128 x float>, i64, i64,
         i64, i64)
 
-attributes #0 = { "linx.elementwise" "linx.elementwise.lanes"="128" }
+attributes #0 = { nounwind }

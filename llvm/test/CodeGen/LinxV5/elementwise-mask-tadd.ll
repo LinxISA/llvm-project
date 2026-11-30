@@ -36,4 +36,4 @@ declare <256 x float>
         <256 x float>, i64, i64)
 declare void @llvm.linx.blk.tstore.v256f32(
     i64, i64, i64, i64, i64, ptr, i64, <256 x float>)
-attributes #0 = { "linx.elementwise" "linx.elementwise.lanes"="16" }
+attributes #0 = { nounwind }

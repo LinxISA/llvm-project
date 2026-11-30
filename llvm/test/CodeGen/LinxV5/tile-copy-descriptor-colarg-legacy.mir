@@ -1,5 +1,5 @@
 # RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=postrapseudos \
-# RUN:   -linxv5-enable-generic-element=false -o - %s | FileCheck %s
+# RUN:   -o - %s | FileCheck %s
 #
 # Nonzero B.DIM register offsets require the legacy descriptor parser. Zero
 # bases remain static. Runtime column offsets must survive in a U32 result,

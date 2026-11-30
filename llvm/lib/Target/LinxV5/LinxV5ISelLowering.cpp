@@ -3083,9 +3083,6 @@ SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
   if (VT.isFixedLengthVector()) {
     SmallVector<SDValue> Ops;
     Ops.push_back(LD->getChain());
-    bool Elementwise =
-        DAG.getMachineFunction().getFunction().hasFnAttribute(
-            "linx.elementwise");
     unsigned DataType = LinxV5Op::DataType::S64;
     if (VT.getVectorElementType() == MVT::f32)
       DataType = LinxV5Op::DataType::FP32;
@@ -3103,10 +3100,9 @@ SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
     unsigned TransferBits = DataType == LinxV5Op::DataType::S64
                                 ? 64
                                 : VT.getScalarSizeInBits();
-    unsigned ColValid = Elementwise ? VT.getVectorNumElements() / 16
-                                    : VT.getFixedSizeInBits() / TransferBits;
-    unsigned RowValid = Elementwise ? 16 : 1;
-    unsigned Col = Elementwise ? 1 : ColValid;
+    unsigned ColValid = VT.getFixedSizeInBits() / TransferBits;
+    unsigned RowValid = 1;
+    unsigned Col = ColValid;
     Ops.push_back(DAG.getTargetConstant(ColValid, DL, MVT::i64)); // Dim-X
     Ops.push_back(DAG.getTargetConstant(RowValid, DL, MVT::i64)); // Dim-Y
     Ops.push_back(DAG.getTargetConstant(Col, DL, MVT::i64)); // Dim-Z
@@ -3118,21 +3114,13 @@ SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
     SDValue SizeValue = DAG.getTargetConstant(TileSize, DL, MVT::i64);
     Ops.push_back(SizeValue);
 
-    const unsigned Layout =
-        Elementwise && VT.getVectorElementType() == MVT::f32
-            ? LinxV5Op::ArgFormat::ND2M16
-            : LinxV5Op::ArgFormat::NORM;
+    const unsigned Layout = LinxV5Op::ArgFormat::NORM;
     Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
     Ops.push_back(
         DAG.getTargetConstant(LinxV5Op::PadValue::Zero, DL, MVT::i64));
 
     Ops.push_back(LD->getBasePtr());
     SDValue RowStride = DAG.getRegister(LinxV5::R0, MVT::i64);
-    if (Elementwise) {
-      const unsigned ElementBytes =
-          VT.getVectorElementType().getStoreSize().getFixedValue();
-      RowStride = DAG.getConstant(ColValid * ElementBytes, DL, MVT::i64);
-    }
     Ops.push_back(RowStride);
     SDValue VCall =
         DAG.getNode(LinxV5ISD::BLK_TLOAD, DL,
@@ -3155,9 +3143,6 @@ SDValue LinxV5TargetLowering::lowerSTORE(SDValue Op, SelectionDAG &DAG) const {
   if (ValueVT.isFixedLengthVector()) {
     SmallVector<SDValue> Ops;
     Ops.push_back(ST->getChain());
-    bool Elementwise =
-        DAG.getMachineFunction().getFunction().hasFnAttribute(
-            "linx.elementwise");
     unsigned DataType = LinxV5Op::DataType::S64;
     if (MemVT.getVectorElementType() == MVT::f32)
       DataType = LinxV5Op::DataType::FP32;
@@ -3175,10 +3160,9 @@ SDValue LinxV5TargetLowering::lowerSTORE(SDValue Op, SelectionDAG &DAG) const {
     unsigned TransferBits = DataType == LinxV5Op::DataType::S64
                                 ? 64
                                 : MemVT.getScalarSizeInBits();
-    unsigned ColValid = Elementwise ? MemVT.getVectorNumElements() / 16
-                                    : MemVT.getFixedSizeInBits() / TransferBits;
-    unsigned RowValid = Elementwise ? 16 : 1;
-    unsigned Col = Elementwise ? 1 : ColValid;
+    unsigned ColValid = MemVT.getFixedSizeInBits() / TransferBits;
+    unsigned RowValid = 1;
+    unsigned Col = ColValid;
     Ops.push_back(DAG.getTargetConstant(ColValid, DL, MVT::i64)); // Dim-X
     Ops.push_back(DAG.getTargetConstant(RowValid, DL, MVT::i64)); // Dim-Y
     Ops.push_back(DAG.getTargetConstant(Col, DL, MVT::i64)); // Dim-Z
@@ -3187,19 +3171,11 @@ SDValue LinxV5TargetLowering::lowerSTORE(SDValue Op, SelectionDAG &DAG) const {
         DAG.getTargetConstant(DataType, DL, MVT::i64);
     Ops.push_back(DataTypeValue); // DataType
 
-    const unsigned Layout =
-        Elementwise && MemVT.getVectorElementType() == MVT::f32
-            ? LinxV5Op::ArgFormat::M162ND
-            : LinxV5Op::ArgFormat::NORM;
+    const unsigned Layout = LinxV5Op::ArgFormat::NORM;
     Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
 
     Ops.push_back(ST->getBasePtr());
     SDValue RowStride = DAG.getRegister(LinxV5::R0, MVT::i64);
-    if (Elementwise) {
-      const unsigned ElementBytes =
-          MemVT.getVectorElementType().getStoreSize().getFixedValue();
-      RowStride = DAG.getConstant(ColValid * ElementBytes, DL, MVT::i64);
-    }
     Ops.push_back(RowStride);
     Ops.push_back(ST->getValue());
     SDValue VCall =
