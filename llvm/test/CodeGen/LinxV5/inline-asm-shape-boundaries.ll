@@ -1,6 +1,6 @@
 ; RUN: opt -mtriple=linx64v5 -passes=linx-v5-inline-asm-constant-prepare -verify-each -S %s | FileCheck %s
 ;
-; Early preparation cannot cross memory, scope, domain or noinline boundaries.
+; Early preparation cannot cross memory, scope or noinline boundaries.
 target triple = "linx64v5"
 %Shape = type { i64 }
 
@@ -16,7 +16,7 @@ define internal void @scoped_factory(ptr sret(%Shape) %out) "linx-scalar-shareab
   store i64 32, ptr %out
   ret void
 }
-define internal void @domain_factory(ptr sret(%Shape) %out) "linx-tile-pe-domain"="8" {
+define internal void @noinline_factory(ptr sret(%Shape) %out) noinline {
   store i64 32, ptr %out
   ret void
 }
@@ -37,7 +37,7 @@ define internal void @scalar_factory(ptr sret(%Shape) %out) {
 ; CHECK: call void @volatile_factory
 ; CHECK: call void @atomic_factory
 ; CHECK: call void @scoped_factory
-; CHECK: call void @domain_factory
+; CHECK: call void @noinline_factory
 ; CHECK: call void @asm_factory
 ; CHECK: call void @recursive_factory
 ; CHECK: call void @scalar_factory{{.*}}#[[NOINLINE:[0-9]+]]
@@ -53,7 +53,7 @@ define void @boundaries() {
   call void @volatile_factory(ptr sret(%Shape) %s0)
   call void @atomic_factory(ptr sret(%Shape) %s1)
   call void @scoped_factory(ptr sret(%Shape) %s2)
-  call void @domain_factory(ptr sret(%Shape) %s3)
+  call void @noinline_factory(ptr sret(%Shape) %s3)
   call void @asm_factory(ptr sret(%Shape) %s4)
   call void @recursive_factory(ptr sret(%Shape) %s5)
   call void @scalar_factory(ptr sret(%Shape) %s6) noinline

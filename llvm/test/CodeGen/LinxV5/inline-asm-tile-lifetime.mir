@@ -18,8 +18,8 @@
 # CHECK: B.IOS ${0:P}, mask=1111
 # CHECK-LABEL: name: literal_source
 # CHECK: B.IOS ${0:P}, mask=1111
-# CHECK-LABEL: name: partial_domain
-# CHECK: B.IOS ${0:P}, mask=1111
+# CHECK-LABEL: name: literal_partial_mask
+# CHECK: B.IOS ${0:P}, mask=0001
 # CHECK-LABEL: name: hidden_later_source
 # CHECK: B.IOS ${0:P}, mask=1111
 # CHECK: B.IOS S0, mask=1111
@@ -53,7 +53,7 @@
   define void @tied_definition() { ret void }
   define void @shared_copy_escape() { ret void }
   define void @literal_source() { ret void }
-  define void @partial_domain() "linx-tile-pe-domain"="1" { ret void }
+  define void @literal_partial_mask() { ret void }
   define void @hidden_later_source() { ret void }
   define void @constant_mask() { ret void }
   define void @constant_partial_mask() { ret void }
@@ -149,12 +149,12 @@ body: |
     PseudoRET
 ...
 ---
-name: partial_domain
+name: literal_partial_mask
 tracksRegLiveness: true
 body: |
   bb.0:
     liveins: $shared_s0
-    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=0001", 1, 720905, $shared_s0
     PseudoRET
 ...
 ---
