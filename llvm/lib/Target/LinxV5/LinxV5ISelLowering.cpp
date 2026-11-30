@@ -3068,15 +3068,18 @@ SDValue LinxV5TargetLowering::lowerACCCVT(SDLoc &DL, SDValue Op,
   return Res;
 }
 
-// B.DIM values are consumed as unsigned 16-bit dimensions. Keep a flat
-// vector contiguous by factoring oversized rows into an encodable rectangle.
+// B.DIM consumes unsigned 16-bit dimensions. Split oversized flat transfers
+// into equal rows without dropping any elements. Both callers start with
+// Rows=1. Legal load Tiles have power-of-two capacities, but stores derive
+// Cols from MemVT; reject inexact splits in release builds too.
 static void fitVectorMemoryRectangle(unsigned &Cols, unsigned &Rows) {
   while (Cols > UINT16_MAX) {
-    assert(Cols % 2 == 0 && "tile vector size must admit an exact rectangle");
+    if (Cols % 2 != 0 || Rows > UINT16_MAX / 2)
+      report_fatal_error("LinxV5 vector transfer cannot be represented by an "
+                         "exact 16-bit B.DIM rectangle");
     Cols /= 2;
     Rows *= 2;
   }
-  assert(Rows <= UINT16_MAX && "tile vector rows must fit B.DIM");
 }
 
 SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
@@ -3141,10 +3144,10 @@ SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
 
     Ops.push_back(LD->getBasePtr());
     SDValue RowStride = DAG.getRegister(LinxV5::R0, MVT::i64);
-    if (Elementwise || RowValid > 1) {
-      const unsigned ElementBytes = Elementwise
-          ? VT.getVectorElementType().getStoreSize().getFixedValue()
-          : TransferBits / 8;
+    if (RowValid > 1) {
+      const unsigned ElementBytes =
+          Elementwise ? VT.getVectorElementType().getStoreSize().getFixedValue()
+                      : TransferBits / 8;
       RowStride = DAG.getConstant(ColValid * ElementBytes, DL, MVT::i64);
     }
     Ops.push_back(RowStride);
@@ -3211,10 +3214,11 @@ SDValue LinxV5TargetLowering::lowerSTORE(SDValue Op, SelectionDAG &DAG) const {
 
     Ops.push_back(ST->getBasePtr());
     SDValue RowStride = DAG.getRegister(LinxV5::R0, MVT::i64);
-    if (Elementwise || RowValid > 1) {
-      const unsigned ElementBytes = Elementwise
-          ? MemVT.getVectorElementType().getStoreSize().getFixedValue()
-          : TransferBits / 8;
+    if (RowValid > 1) {
+      const unsigned ElementBytes =
+          Elementwise
+              ? MemVT.getVectorElementType().getStoreSize().getFixedValue()
+              : TransferBits / 8;
       RowStride = DAG.getConstant(ColValid * ElementBytes, DL, MVT::i64);
     }
     Ops.push_back(RowStride);

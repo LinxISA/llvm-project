@@ -60,8 +60,15 @@ define void @copy_fp64(ptr %src, ptr %dst) {
   ret void
 }
 
-; 65536 is not a legal architectural dimension: execution truncates to 16 bits.
-; Preserve the full 64 KiB using two contiguous rows and a real byte stride.
+; CHECK-LABEL: name: copy_u8_32k
+; CHECK: PseudoTLOAD_noDsrc_noDdst $r0, 32768, $r0, 1, $r0, 32768, 27, 9, 0, 0, {{.*}}, $r0
+; CHECK: PseudoTSTORE_noDsrc_noDdst {{.*}}, $r0, 32768, $r0, 1, $r0, 32768, 27, 0, {{.*}}, $r0
+define void @copy_u8_32k(ptr %src, ptr %dst) {
+  %v = load volatile <32768 x i8>, ptr %src, align 32
+  store volatile <32768 x i8> %v, ptr %dst, align 32
+  ret void
+}
+
 ; CHECK-LABEL: name: copy_u8_64k
 ; CHECK: PseudoTLOAD_noDsrc_noDdst $r0, 32768, $r0, 2, $r0, 32768, 27, 10, 0, 0, {{.*}}, [[PITCH:%[0-9]+]]
 ; CHECK: PseudoTSTORE_noDsrc_noDdst {{.*}}, $r0, 32768, $r0, 2, $r0, 32768, 27, 0, {{.*}}, [[PITCH]]
