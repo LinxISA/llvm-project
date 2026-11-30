@@ -1,6 +1,6 @@
 ; RUN: llc -mtriple=linx64v5 -mcpu=janus -enable-all-vector-as-tilereg=true -linxv5-enable-clock-hand-opt=false -filetype=asm %s -o - | FileCheck %s --check-prefix=ASM
 ; RUN: llc -mtriple=linx64v5 -mcpu=janus -enable-all-vector-as-tilereg=true -linxv5-enable-clock-hand-opt=false -stop-after=linxv5-emit-header %s -o - | FileCheck %s --check-prefix=MIR
-; RUN: llc -mtriple=linx64v5 -mcpu=janus -enable-all-vector-as-tilereg=true -linxv5-enable-clock-hand-opt=false -filetype=obj %s -o %t
+; RUN: llc -mtriple=linx64v5 -mcpu=janus -enable-all-vector-as-tilereg=true -linxv5-enable-clock-hand-opt=false -verify-machineinstrs -filetype=obj %s -o %t
 ; RUN: llvm-objdump -d --no-show-raw-insn %t | FileCheck %s --check-prefix=OBJ
 
 target triple = "linx64v5"
@@ -17,7 +17,7 @@ target triple = "linx64v5"
 ; ASM: B.IOS S0.reuse, mask=1111
 ; ASM: B.IOS S0, mask=1111
 ; MIR: INLINEASM &"B.IOS mask=1111, ->${0:S}<128B>", {{.*}}regdef:Shared_ABS{{.*}}, def renamable $shared_s0
-; MIR: INLINEASM &"B.IOS ${0:S}, mask=1111", {{.*}}reguse:Shared_ABS{{.*}}, $shared_s0_ru
+; MIR: INLINEASM &"B.IOS ${0:S}, mask=1111", {{.*}}reguse:Shared_ABS{{.*}}, $shared_s0_ru{{$}}
 ; MIR: INLINEASM &"B.IOS ${0:K}, mask=1111", {{.*}}reguse:Shared_ABS{{.*}}, killed renamable $shared_s0
 ; OBJ-LABEL: <shared_inline_asm_modifier>:
 ; OBJ: B.IOS mask=1111, ->S0<128B>

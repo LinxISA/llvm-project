@@ -10,9 +10,9 @@ consumers and inline assembly through the same final register encoding.
 
 A retained source becomes ``Shared_Sn_RU``; a safe final use remains
 ``Shared_Sn`` with a kill flag. These source-only encoding registers are reserved
-and never allocation candidates. Implicit uses of the original Shared register
-preserve the data dependence after the final alias conversion. Header emission
-preserves these decisions and the output paths print the selected registers.
+and never allocation candidates. Alias conversion follows physical liveness
+analysis. Header emission preserves these decisions and the output paths print
+the selected registers.
 The ordinary ``%S`` modifier prints that MIR encoding; explicit ``%R`` retains,
 and ``%K`` requires a proven consuming input. Tied operands remain identical
 and retain their input. Destinations remain ordinary Shared registers.
@@ -26,10 +26,12 @@ retain. Recognized full-PE TLSU TMOV, TMOV.S2L.BROADCAST,
 TMOV.S2L.EXTRACT and TSTORE sources may consume at their final use.
 
 Calls, opaque assembly, literal Shared references, escaped Shared identities,
-conditional or partial Shared definitions, partial function PE domains and
+unresolved conditions, inactive or partial Shared definitions, partial PE domains and
 generic-element mode conservatively disable inferred consumption for the
 function. ``INLINEASM_BR`` is also conservative. These limits protect whole-slot
 MIR liveness from architectural uses or definitions it cannot represent.
+An inline assembly definition can participate in whole-slot liveness when its
+active branch publishes that destination with a full PE mask.
 
 The former ``InlineAsmTileLifetime`` pass, its enable/disable flag and internal
 ``P/Q`` modifiers have been removed. Public TileOP source needs no new modifier.

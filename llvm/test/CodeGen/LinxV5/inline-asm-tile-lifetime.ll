@@ -77,3 +77,25 @@ define void @shared_constant_pe_mask() {
   call void asm sideeffect ".if ${1:c} == 1\0AB.IOS ${0:S}, mask=0001\0A.elseif ${1:c} == 14\0AB.IOS ${0:S}, mask=1110\0A.elseif ${1:c} == 15\0AB.IOS ${0:S}, mask=1111\0A.endif\0A", "@2Sr,i"(i64 %shared, i32 15)
   ret void
 }
+
+; CHECK-LABEL: shared_broadcast_twice
+; CHECK: B.IOS{{[ \t]+}}S0.reuse, mask=1111
+; CHECK: B.IOS{{[ \t]+}}S0, mask=1111
+define void @shared_broadcast_twice() {
+  %shared = call i64 asm sideeffect "B.IOS mask=1111, ->${0:S}<128B>", "=@2Sr"()
+  %first = call <32 x float> asm sideeffect "BSTART.TLSU TMOV.S2L.BROADCAST, FP32\0A.if ${2:c} == 15\0AB.IOS ${1:S}, mask=1111\0A.endif\0A.if ${2:c} == 15\0AB.IOT mask=1111, last, ->$0<${3:Z}>\0A.endif", "=@2Tr,@2Sr,i,i,~{memory}"(i64 %shared, i64 15, i64 1)
+  %last = call <32 x float> asm sideeffect "BSTART.TLSU TMOV.S2L.BROADCAST, FP32\0A.if ${2:c} == 15\0AB.IOS ${1:S}, mask=1111\0A.endif\0A.if ${2:c} == 15\0AB.IOT mask=1111, last, ->$0<${3:Z}>\0A.endif", "=@2Tr,@2Sr,i,i,~{memory}"(i64 %shared, i64 15, i64 1)
+  ret void
+}
+
+; CHECK-LABEL: shared_constant_publish
+; CHECK: B.IOS{{[ \t]+}}mask=1111, ->S0<128B>
+; CHECK: B.IOS{{[ \t]+}}S0.reuse, mask=1111
+; CHECK: B.IOS{{[ \t]+}}S0, mask=1111
+define void @shared_constant_publish() {
+  %local = call <32 x float> asm sideeffect "BSTART.TEPL 102, FP32\0AB.DATR NORM, RNONE\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 4, ->lb1\0AB.DIM zero, 4, ->lb2\0AB.IOT mask=1111, last, ->$0<${1:Z}>", "=@2Tr,i"(i64 1)
+  %shared = call i64 asm sideeffect "BSTART.TLSU TMOV.L2S.PUBLISH, FP32\0A.if ${2:c} == 1\0AB.IOS mask=0001, ->${0:S}<${3:Z}>\0A.elseif ${2:c} == 14\0AB.IOS mask=1110, ->${0:S}<${3:Z}>\0A.elseif ${2:c} == 15\0AB.IOS mask=1111, ->${0:S}<${3:Z}>\0A.endif\0A.if ${2:c} == 15\0AB.IOT $1, mask=1111, last\0A.endif", "=@2Sr,@2Tr,i,i,~{memory}"(<32 x float> %local, i64 15, i64 1)
+  call void asm sideeffect "B.IOS ${0:S}, mask=1111", "@2Sr"(i64 %shared)
+  call void asm sideeffect "B.IOS ${0:S}, mask=1111", "@2Sr"(i64 %shared)
+  ret void
+}

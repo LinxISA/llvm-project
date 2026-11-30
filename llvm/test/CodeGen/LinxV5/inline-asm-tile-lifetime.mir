@@ -1,4 +1,4 @@
-# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-shared-reuse-finalize %s -o - | FileCheck %s
+# RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=linxv5-shared-reuse-finalize %s -o - | FileCheck %s
 
 # CHECK-LABEL: name: local_repeated
 # CHECK: B.IOT $0, mask=1111
@@ -54,8 +54,14 @@
 # CHECK-LABEL: name: generated_partial_definition
 # CHECK: $shared_s0_ru
 # CHECK-LABEL: name: mixed_generated
-# CHECK: $shared_s0_ru
+# CHECK: $shared_s0_ru, 15, 1{{$}}
 # CHECK: killed $shared_s0
+# CHECK-LABEL: name: inactive_definition
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: unresolved_definition
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: conditional_partial_definition
+# CHECK: $shared_s0_ru{{$}}
 
 --- |
   define void @local_repeated() { ret void }
@@ -82,6 +88,9 @@
   define void @duplicate_inputs() { ret void }
   define void @generated_partial_definition() { ret void }
   define void @mixed_generated() { ret void }
+  define void @inactive_definition() { ret void }
+  define void @unresolved_definition() { ret void }
+  define void @conditional_partial_definition() { ret void }
 ...
 ---
 name: local_repeated
@@ -329,5 +338,35 @@ body: |
     liveins: $shared_s0
     $tile_t = PseudoV5SharedS2L 1, 3, $shared_s0, 15, 1
     INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: inactive_definition
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &".if ${1:c} == 15\0AB.IOS mask=1111, ->${0:S}<128B>\0A.endif", 1, 720906, def $shared_s0, 13, 0
+    PseudoRET
+...
+---
+name: unresolved_definition
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &".if 14 + 1 == 15\0AB.IOS mask=1111, ->${0:S}<128B>\0A.endif", 1, 720906, def $shared_s0
+    PseudoRET
+...
+---
+name: conditional_partial_definition
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &".if ${1:c} == 1\0AB.IOS mask=0001, ->${0:S}<128B>\0A.elseif ${1:c} == 15\0AB.IOS mask=1111, ->${0:S}<128B>\0A.endif", 1, 720906, def $shared_s0, 13, 1
     PseudoRET
 ...

@@ -193,6 +193,9 @@ unsigned getTileDataTypeBits(unsigned DataType);
 Optional<LocalTileABIInfo> getLocalTileABIInfo(const Function &F);
 
 SingleAsm parseSingleAsm(MachineInstr *MI);
+SingleAsm parseSingleAsm(MachineInstr *MI, StringRef Text);
+MachineOperand *parseAsmOperand(MachineInstr *MI, StringRef &Text,
+                                char *Modifier = nullptr);
 
 int getPseudoMap(uint16_t Opcode);
 

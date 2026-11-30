@@ -2,7 +2,8 @@
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #include "LinxV5.h"
-#include "LinxV5RegisterInfo.h"
+#include "LinxV5InstrInfo.h"
+#include "MCTargetDesc/LinxV5BaseInfo.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
@@ -20,33 +21,12 @@ static Register plain(Register R) {
 static bool shared(Register R) {
   return LinxV5::Shared_ABSRegClass.contains(plain(R));
 }
-MachineOperand *getOperand(MachineInstr &MI, unsigned Group) {
-  for (unsigned Index = InlineAsm::MIOp_FirstOperand;
-       Index < MI.getNumOperands();) {
-    MachineOperand &Flag = MI.getOperand(Index);
-    if (!Flag.isImm())
-      return nullptr;
-    unsigned Count = InlineAsm::getNumOperandRegisters(Flag.getImm());
-    if (!Group)
-      return Count == 1 && Index + 1 < MI.getNumOperands()
-                 ? &MI.getOperand(Index + 1)
-                 : nullptr;
-    --Group;
-    Index += 1 + Count;
-  }
-  return nullptr;
-}
-
 bool constantValue(MachineInstr &MI, StringRef Text, int64_t &Value) {
   Text = Text.trim();
-  if (Text.consume_front("${")) {
-    if (!Text.consume_back(":c}"))
-      return false;
-    unsigned Group;
-    if (Text.getAsInteger(10, Group))
-      return false;
-    MachineOperand *Operand = getOperand(MI, Group);
-    if (!Operand || !Operand->isImm())
+  if (Text.startswith("${")) {
+    char Modifier = 0;
+    MachineOperand *Operand = LinxV5::parseAsmOperand(&MI, Text, &Modifier);
+    if (!Operand || !Operand->isImm() || Modifier != 'c' || !Text.empty())
       return false;
     Value = Operand->getImm();
     return true;
@@ -123,6 +103,14 @@ bool normalizeConditions(MachineInstr &MI, StringRef Text,
   return Conditions.empty();
 }
 
+static bool hasFullPEMask(StringRef Operands) {
+  for (StringRef Field : llvm::split(Operands, ',')) {
+    Field = Field.trim();
+    if (Field.consume_front("mask="))
+      return Field.trim() == "1111";
+  }
+  return false;
+}
 
 // Recognize one operation; uncertainty always retains. This inspects operand
 // roles and masks, but never rewrites assembly strings or invents modifiers.
@@ -150,11 +138,9 @@ static bool safeInlineUse(MachineInstr &MI, MachineOperand &MO) {
         return false;
     } else if (Opcode == "B.IOR") return false;
     else if (!Binding && Opcode != "B.IOT" && Opcode != "B.DIM" &&
-               Opcode != "B.DATR" && Opcode != "B.IOR") return false;
+               Opcode != "B.DATR") return false;
     if (Binding || Opcode == "B.IOT") {
-      size_t Mask = Line.find("mask=");
-      if (Mask == StringRef::npos ||
-          Line.substr(Mask + 5).split(',').first.trim() != "1111")
+      if (!hasFullPEMask(Line.drop_front(Opcode.size())))
         return false;
       // A literal source is outside MIR def/use and can alias any Shared slot.
       StringRef Sources = Line.drop_front(Opcode.size()).split("mask=").first;
@@ -162,32 +148,23 @@ static bool safeInlineUse(MachineInstr &MI, MachineOperand &MO) {
         if (!Token.trim().empty() && !Token.trim().startswith("$") &&
             !Token.trim().startswith("->")) return false;
     }
-    for (size_t Pos = Line.find('$'); Pos != StringRef::npos;
-         Pos = Line.find('$', Pos)) {
-      size_t Begin = Pos++;
-      bool Braced = Pos < Line.size() && Line[Pos] == '{';
-      if (Braced) ++Pos;
-      size_t Start = Pos;
-      while (Pos < Line.size() && isDigit(Line[Pos])) ++Pos;
-      unsigned Group;
-      if (Start == Pos || Line.slice(Start, Pos).getAsInteger(10, Group))
-        return false;
+    StringRef Remaining = Line;
+    size_t Pos;
+    while ((Pos = Remaining.find('$')) != StringRef::npos) {
+      Remaining = Remaining.drop_front(Pos);
+      const char *Begin = Remaining.data();
       char Modifier = 0;
-      if (Braced) {
-        if (Pos < Line.size() && Line[Pos] == ':') {
-          if (++Pos == Line.size()) return false;
-          Modifier = Line[Pos++];
-        }
-        if (Pos == Line.size() || Line[Pos++] != '}') return false;
-      }
-      MachineOperand *Op = getOperand(MI, Group);
-      if (!Op || !Op->isReg() || plain(Op->getReg()) != plain(MO.getReg()))
+      MachineOperand *Op = LinxV5::parseAsmOperand(&MI, Remaining, &Modifier);
+      if (!Op)
+        return false;
+      if (!Op->isReg() || plain(Op->getReg()) != plain(MO.getReg()))
         continue;
       ++Occurrences;
       size_t Arrow = Line.find("->");
-      Source = Binding && (Arrow == StringRef::npos || Begin < Arrow) &&
+      Source = Binding &&
+               (Arrow == StringRef::npos || Begin < Line.data() + Arrow) &&
                (!Modifier || Modifier == 'S' || Modifier == 'K') &&
-               !Line.substr(Pos).startswith(".reuse");
+               !Remaining.startswith_insensitive(".reuse");
     }
   }
   return Occurrences == 1 && Source;
@@ -204,10 +181,11 @@ static bool opaqueInline(MachineInstr &MI) {
   if (Text.contains(';') || Text.contains('|') || Text.contains('#') ||
       Text.contains("//") || !normalizeConditions(MI, Text, Normalized))
     return true;
-  bool HasDef = llvm::any_of(MI.operands(), [](const MachineOperand &MO) {
+  auto IsSharedDef = [](const MachineOperand &MO) {
     return MO.isReg() && MO.isDef() && shared(MO.getReg());
-  });
-  if (HasDef && Text.contains(".if")) return true;
+  };
+  bool HasDef = llvm::any_of(MI.operands(), IsSharedDef);
+  SmallVector<MachineOperand *, 2> AccountedDefs;
   SmallVector<StringRef, 16> Lines;
   StringRef(Normalized).split(Lines, '\n');
   for (StringRef Line : Lines) {
@@ -218,18 +196,42 @@ static bool opaqueInline(MachineInstr &MI) {
         Opcode != "B.IOT" && Opcode != "B.DIM" && Opcode != "B.DATR" &&
         Opcode != "B.IOR")
       return true;
-    for (size_t I = 0; I + 1 < Line.size(); ++I)
-      if ((Line[I] == 'S' || Line[I] == 's') && isDigit(Line[I + 1]))
-        return true;
-    if (Line.contains("shared_s")) return true;
-    if (HasDef && (Opcode == "B.IOS" || Opcode == "B.IOR")) {
-      size_t Mask = Line.find("mask=");
-      if (Mask == StringRef::npos ||
-          Line.substr(Mask + 5).split(',').first.trim() != "1111")
+    StringRef Operands = Line.drop_front(Opcode.size()).trim();
+    if (Opcode == "B.IOS") {
+      if (Operands.startswith("mask=")) {
+        if (!hasFullPEMask(Operands) ||
+            !Operands.split(',').second.trim().startswith("->"))
+          return true;
+        LinxV5::SingleAsm Parsed = LinxV5::parseSingleAsm(&MI, Operands);
+        if (Parsed.Defs.size() != 1 || !IsSharedDef(*Parsed.Defs.front()) ||
+            !Parsed.Sizes.front() ||
+            Parsed.Sizes.front() > LinxV5SizeCode::SharedMaxSizeCode)
+          return true;
+        AccountedDefs.push_back(Parsed.Defs.front());
+      } else {
+        StringRef Source = Operands.split(',').first.trim();
+        char Modifier = 0;
+        MachineOperand *Op = LinxV5::parseAsmOperand(&MI, Source, &Modifier);
+        Source.consume_front_insensitive(".reuse");
+        if (!Op || !Op->isReg() || !shared(Op->getReg()) || !Source.empty())
+          return true;
+        if (Op->isDef()) {
+          unsigned UseIndex;
+          if (Modifier != 'R' ||
+              !MI.isRegTiedToUseOperand(MI.getOperandNo(Op), &UseIndex) ||
+              MI.getOperand(UseIndex).getReg() != Op->getReg())
+            return true;
+          AccountedDefs.push_back(Op);
+        }
+      }
+    } else if (HasDef && (Opcode == "B.IOT" || Opcode == "B.IOR")) {
+      if (!hasFullPEMask(Operands))
         return true;
     }
   }
-  return false;
+  return llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
+    return IsSharedDef(MO) && !llvm::is_contained(AccountedDefs, &MO);
+  });
 }
 
 class LinxV5SharedReuseFinalize : public MachineFunctionPass {
@@ -327,19 +329,12 @@ public:
     }
     Retained.append(ForcedRetain.begin(), ForcedRetain.end());
     // Delay aliases until every liveness query has seen ordinary registers.
-    SmallVector<std::pair<MachineInstr *, Register>, 32> Dependencies;
     for (MachineOperand *MO : Retained) {
       // Keep tied operands identical. Explicit R carries their retain request.
       if (MO->isTied()) continue;
       Register R = plain(MO->getReg());
-      MachineInstr *MI = MO->getParent();
       MO->setReg(LinxV5::Shared_S0_RU + R - LinxV5::Shared_S0);
-      // Encoding aliases are reserved, source-only registers. Preserve the
-      // actual data dependence for the verifier and any later MIR observer.
-      Dependencies.emplace_back(MI, R);
     }
-    for (auto Dep : Dependencies)
-      Dep.first->addOperand(MF, MachineOperand::CreateReg(Dep.second, false, true));
     return true;
   }
 };
