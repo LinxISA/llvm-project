@@ -980,7 +980,7 @@ getInlineAsmDimensionOperand(MachineInstr &MI, StringRef Text,
 
   MachineOperand *MO = nullptr;
   const char *After = parseAsmOperand(&MI, Base.data(), MO);
-  if (!After || After != Base.end() || !MO || !MO->isReg())
+  if (!After || After != Base.end() || !MO || !MO->isReg() || MO->isUndef())
     return None;
   return InlineAsmDimension{MO->getReg(), Imm};
 }
@@ -1036,46 +1036,66 @@ static bool getDynamicInlineAsmDimension(MachineInstr &MI, StringRef Text,
   return true;
 }
 
+static Register getPublishedDimension(MachineInstr &MI, unsigned Dimension) {
+  if (MI.getOpcode() == LinxV5::PseudoTCOPYDesc ||
+      MI.getOpcode() == LinxV5::PseudoPCOPYDesc) {
+    if (MI.getNumExplicitOperands() <= 3 + Dimension)
+      return Register();
+    const MachineOperand &MO = MI.getOperand(3 + Dimension);
+    return MO.isReg() && !MO.isUndef() ? MO.getReg() : Register();
+  }
+  if (!MI.isInlineAsm())
+    return Register();
+  StringRef Text = MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  // An omitted LB2 defaults to ValidCol for dynamic row-major geometry.
+  if (Dimension == 2 && findInlineAsmDimension(Text, 2) == StringRef::npos)
+    Dimension = 0;
+  auto Binding = getInlineAsmDimensionOperand(MI, Text, Dimension);
+  return Binding && Binding->Imm == 0 ? Binding->Reg : Register();
+}
+
 // A late queue COPY introduces scalar uses after register allocation. Resolve
 // the logical shape value first, then find a location that still contains it.
 // Recovery is opt-in for the queue pass; ordinary physical COPY lowering keeps
 // rejecting clobbered dimensions unless a current register can prove the value.
-static Optional<Register> prepareCopyDimension(MachineInstr &Copy,
-                                               Register IdentityReg,
-                                               const MachineInstr *IdentityDef,
-                                               const MachineBasicBlock *Merge,
-                                               bool Recover) {
+static Optional<Register>
+prepareCopyDimension(MachineInstr &Copy, unsigned Dimension,
+                     Register IdentityReg,
+                     const MachineInstr *LocalQueuePublication,
+                     function_ref<bool(const MachineInstr &)> IsQueueCopy) {
   MachineBasicBlock &MBB = *Copy.getParent();
   MachineFunction &MF = *MBB.getParent();
   MachineBasicBlock::iterator Before = Copy.getIterator();
   const auto &ST = MF.getSubtarget<LinxV5Subtarget>();
   const auto &TRI = *ST.getRegisterInfo();
   const auto &TII = *ST.getInstrInfo();
-  LinxV5::TileDimensionValue Wanted{IdentityReg, IdentityDef, None, Merge};
-  LinxV5::TileDimensionValueAnalysis Values(MF);
-  auto HasValue = [&](Register R) {
-    auto V = Values.resolve(MBB, Before, R);
-    return V && *V == Wanted;
+  auto HasValue = [&](Register R, Optional<int> Spill = None) {
+    return LinxV5::proveTileCopyDimension(
+        Copy, Copy.getOperand(2).getReg(), R, Spill,
+        [&](MachineInstr &MI) { return getPublishedDimension(MI, Dimension); },
+        LocalQueuePublication, IsQueueCopy);
   };
   Register Available;
   if (HasValue(IdentityReg))
     Available = IdentityReg;
   if (!Available)
     for (MCPhysReg R : LinxV5::GRRegClass)
-      if (R != LinxV5::R0 && R != LinxV5::R1 && HasValue(R)) {
+      if (R != IdentityReg && R != LinxV5::R0 && R != LinxV5::R1 &&
+          HasValue(R)) {
         Available = R;
         break;
       }
   if (Available) {
     // The proof above covers reaching definitions. Keep liveness consistent
     // with the extra use as well, including paths crossing basic blocks.
-    SmallVector<MachineBasicBlock *, 8> Work(1, &MBB);
-    SmallPtrSet<MachineBasicBlock *, 16> Visited;
+    using Position =
+        std::pair<MachineBasicBlock *, MachineBasicBlock::iterator>;
+    SmallVector<Position, 8> Work{{&MBB, Before}};
+    SmallPtrSet<MachineBasicBlock *, 16> VisitedEnds;
     while (!Work.empty()) {
-      auto *B = Work.pop_back_val();
-      if (!Visited.insert(B).second)
-        continue;
-      auto End = B == &MBB ? Before : B->end();
+      Position Pos = Work.pop_back_val();
+      MachineBasicBlock *B = Pos.first;
+      auto End = Pos.second;
       bool FoundDef = false;
       for (MachineInstr &MI : reverse(make_range(B->begin(), End))) {
         for (MachineOperand &MO : MI.operands())
@@ -1094,12 +1114,14 @@ static Optional<Register> prepareCopyDimension(MachineInstr &Copy,
       if (!FoundDef) {
         if (!B->isLiveIn(Available))
           B->addLiveIn(Available);
-        Work.append(B->pred_begin(), B->pred_end());
+        for (MachineBasicBlock *Pred : B->predecessors())
+          if (VisitedEnds.insert(Pred).second)
+            Work.emplace_back(Pred, Pred->end());
       }
     }
     return Available;
   }
-  if (!Recover || ST.isSIMT())
+  if (!IsQueueCopy || ST.isSIMT())
     return None;
 
   // Search only existing, private spill slots whose reaching contents agree
@@ -1111,8 +1133,7 @@ static Optional<Register> prepareCopyDimension(MachineInstr &Copy,
     if (MFI.isDeadObjectIndex(FI) || !MFI.isSpillSlotObjectIndex(FI) ||
         MFI.isAliasedObjectIndex(FI) || MFI.getObjectSize(FI) != 8)
       continue;
-    auto V = Values.resolveSpill(MBB, Before, FI);
-    if (V && *V == Wanted) {
+    if (HasValue(Register(), FI)) {
       Spill = FI;
       break;
     }
@@ -1166,37 +1187,30 @@ static Optional<Register> prepareCopyDimension(MachineInstr &Copy,
         .addImm(0)
         .addMemOperand(MMO);
   }
-  // Recheck the emitted load through the same analysis used for descriptors.
-  LinxV5::TileDimensionValueAnalysis Recheck(MF);
-  auto Actual = Recheck.resolve(MBB, Before, Scratch);
-  if (!Actual || *Actual != Wanted)
+  if (!HasValue(Scratch))
     report_fatal_error("recovered Local tile COPY dimension changed value");
   return Scratch;
 }
 
-void LinxV5::addTileCopyDimensions(MachineInstrBuilder &Copy,
-                                   const TileDescriptor &Descriptor,
-                                   bool RecoverDimensions) {
-  MachineInstr &Instruction = *Copy;
-  auto AddDimension = [&](unsigned Immediate, Register Reg,
-                          const MachineInstr *Definition,
-                          const MachineBasicBlock *Merge) {
+void LinxV5::addTileCopyDimensions(
+    MachineInstrBuilder &Copy, const TileDescriptor &Descriptor,
+    const MachineInstr *LocalQueuePublication,
+    function_ref<bool(const MachineInstr &)> IsQueueCopy) {
+  auto AddDimension = [&](unsigned Dimension, unsigned Immediate,
+                          Register Reg) {
     if (!Reg) {
       Copy.addImm(Immediate);
       return;
     }
-    auto Prepared = prepareCopyDimension(Instruction, Reg, Definition, Merge,
-                                         RecoverDimensions);
+    auto Prepared = prepareCopyDimension(*Copy, Dimension, Reg,
+                                         LocalQueuePublication, IsQueueCopy);
     if (!Prepared)
       report_fatal_error("Local tile COPY dimension value is no longer available");
     Copy.addReg(*Prepared);
   };
-  AddDimension(Descriptor.ValidCol, Descriptor.ValidColReg,
-               Descriptor.ValidColDef, Descriptor.ValidColMerge);
-  AddDimension(Descriptor.ValidRow, Descriptor.ValidRowReg,
-               Descriptor.ValidRowDef, Descriptor.ValidRowMerge);
-  AddDimension(Descriptor.PhysicalCol, Descriptor.PhysicalColReg,
-               Descriptor.PhysicalColDef, Descriptor.PhysicalColMerge);
+  AddDimension(0, Descriptor.ValidCol, Descriptor.ValidColReg);
+  AddDimension(1, Descriptor.ValidRow, Descriptor.ValidRowReg);
+  AddDimension(2, Descriptor.PhysicalCol, Descriptor.PhysicalColReg);
 }
 
 unsigned LinxV5::getTileCopyPEMask(const MachineInstr &MI) {

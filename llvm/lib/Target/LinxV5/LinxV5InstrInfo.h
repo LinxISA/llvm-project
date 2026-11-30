@@ -15,6 +15,7 @@
 
 #include "LinxV5RegisterInfo.h"
 #include "MCTargetDesc/LinxV5MatInt.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include <array>
 
@@ -184,9 +185,10 @@ struct TileDescriptor {
   }
 };
 
-void addTileCopyDimensions(MachineInstrBuilder &Copy,
-                          const TileDescriptor &Descriptor,
-                          bool RecoverDimensions = false);
+void addTileCopyDimensions(
+    MachineInstrBuilder &Copy, const TileDescriptor &Descriptor,
+    const MachineInstr *LocalQueuePublication = nullptr,
+    function_ref<bool(const MachineInstr &)> IsQueueCopy = nullptr);
 unsigned getTileCopyPEMask(const MachineInstr &MI);
 
 struct LocalTileABIInfo {

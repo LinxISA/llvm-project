@@ -11,6 +11,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/Optional.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include <tuple>
 #include <vector>
@@ -45,7 +46,7 @@ struct TileDimensionValue {
 // loops. Bottom (a backedge not yet evaluated) is distinct from an unknown or
 // conflicting value. A cycle with no external definition remains unproved.
 class TileDimensionValueAnalysis {
-  using Key = std::tuple<MachineBasicBlock *, const MachineInstr *, unsigned,
+  using Key = std::tuple<MachineBasicBlock *, MachineInstr *, unsigned,
                          unsigned>; // register or private spill frame index
   struct Node {
     enum Kind { Bottom, Known, Unknown } State = Bottom;
@@ -57,8 +58,11 @@ class TileDimensionValueAnalysis {
   MachineFunction &MF;
   DenseMap<Key, unsigned> Indices;
   std::vector<Node> Nodes;
+  SmallVector<Key, 32> Pending;
+  Optional<unsigned> BudgetExceeded;
   unsigned getNode(MachineBasicBlock &MBB, MachineBasicBlock::iterator Before,
                    unsigned Location, bool Stack);
+  void expandNode(unsigned Index, const Key &K);
   void solve();
 
 public:
@@ -66,10 +70,16 @@ public:
   Optional<TileDimensionValue> resolve(MachineBasicBlock &MBB,
                                        MachineBasicBlock::iterator Before,
                                        Register Reg);
-  Optional<TileDimensionValue> resolveSpill(MachineBasicBlock &MBB,
-                                            MachineBasicBlock::iterator Before,
-                                            int FrameIndex);
 };
+
+/// Prove that a scalar location contains the dimension read by the reaching
+/// Tile publication. A queue source is either a specific publication in the
+/// current block or its incoming Tile value at block entry.
+bool proveTileCopyDimension(
+    MachineInstr &Copy, Register Tile, Register Candidate, Optional<int> Spill,
+    function_ref<Register(MachineInstr &)> GetPublishedDimension,
+    const MachineInstr *LocalQueuePublication,
+    function_ref<bool(const MachineInstr &)> IsQueueCopy);
 
 } // namespace LinxV5
 } // namespace llvm

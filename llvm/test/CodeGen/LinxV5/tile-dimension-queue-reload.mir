@@ -11,11 +11,17 @@
 # CHECK: $r2 = LUI 16
 # CHECK-NEXT: $r2 = LD $r1, killed $r2, 0 :: (load (s64) from %stack.0)
 # CHECK-NEXT: $tile_t = PseudoTCOPYDesc 1, $tile_tos{{[0-9]+}}_ru, 1, $r2, 1, 1, 0
+# CHECK-LABEL: name: queue_reload_two_dimensions
+# CHECK: bb.2:
+# CHECK: $r2 = LDI $r11, -1 :: (load (s64) from %stack.0)
+# CHECK-NEXT: $r3 = LDI $r11, -2 :: (load (s64) from %stack.1)
+# CHECK-NEXT: $tile_t = PseudoTCOPYDesc 1, $tile_tos{{[0-9]+}}_ru, $r2, $r3, 16, 1, 0
 # BAD: Local tile COPY dimension value is no longer available
 #--- good.mir
 --- |
   define void @queue_reload() { ret void }
   define void @queue_reload_large_offset() { ret void }
+  define void @queue_reload_two_dimensions() "frame-pointer"="all" { ret void }
 ...
 ---
 name: queue_reload
@@ -78,6 +84,41 @@ body: |
     PseudoBR %bb.1
   bb.3:
     liveins: $tile_t1, $tile_t2, $r1
+    INLINEASM &"BSTART.TLSU TSTORE, FP32\0AB.DIM zero, 1, ->lb0\0AB.IOT $0, mask=1111, last\0AB.IOR [zero],[]\0A", 9, 720905, $tile_t1
+    INLINEASM &"BSTART.TLSU TSTORE, FP32\0AB.DIM zero, 1, ->lb0\0AB.IOT $0, mask=1111, last\0AB.IOR [zero],[]\0A", 9, 720905, $tile_t2
+    PseudoRET
+...
+---
+name: queue_reload_two_dimensions
+tracksRegLiveness: true
+frameInfo:
+  stackSize: 16
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8, offset: -8 }
+  - { id: 1, type: spill-slot, size: 8, alignment: 8, offset: -16 }
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $r5, $r6, $r7, $r11
+    SDI $r5, $r11, -1 :: (store (s64) into %stack.0)
+    SDI $r6, $r11, -2 :: (store (s64) into %stack.1)
+    INLINEASM &"BSTART.TEPL 59, FP32\0AB.DATR NORM, Null\0AB.DIM $1, 0, ->lb0\0AB.DIM $2, 0, ->lb1\0AB.DIM zero, 16, ->lb2\0AB.IOT mask=1111, last, ->$0<${3:Z}>\0AB.IOR [zero],[]\0A", 9, 720906, def $tile_t1, 2293769, $r5, 2293769, $r6, 13, 1
+    $tile_t2 = PseudoTCI_EW_Row_SizeI $r0, 1, $r0, 1, 1, 0, 1, $r0, $r0, 1
+    $r5 = ADDI $r0, 7
+    $r6 = ADDI $r0, 2
+    PseudoBR %bb.1
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $r7, $tile_t1, $tile_t2, $r11
+    BEQ $r7, $r0, %bb.3
+    PseudoBR %bb.2
+  bb.2:
+    successors: %bb.1
+    liveins: $r7, $tile_t1, $tile_t2, $r11
+    $tile_t2 = PseudoTCI_EW_Row_SizeI $r0, 1, $r0, 1, 1, 0, 1, $r0, $r0, 1
+    PseudoBR %bb.1
+  bb.3:
+    liveins: $tile_t1, $tile_t2, $r11
     INLINEASM &"BSTART.TLSU TSTORE, FP32\0AB.DIM zero, 1, ->lb0\0AB.IOT $0, mask=1111, last\0AB.IOR [zero],[]\0A", 9, 720905, $tile_t1
     INLINEASM &"BSTART.TLSU TSTORE, FP32\0AB.DIM zero, 1, ->lb0\0AB.IOT $0, mask=1111, last\0AB.IOR [zero],[]\0A", 9, 720905, $tile_t2
     PseudoRET
