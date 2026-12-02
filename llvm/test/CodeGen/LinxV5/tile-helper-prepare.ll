@@ -46,31 +46,17 @@ define internal void @scoped_tile() "linx-scalar-shareability"="intra" {
   call void asm sideeffect "", "@2Tr"(<32 x i32> zeroinitializer)
   ret void
 }
-define internal void @owned_tile() "linx-tile-pe-domain"="8" {
-  call void asm sideeffect "", "@2Tr"(<32 x i32> zeroinitializer)
-  ret void
-}
 ; CHECK-LABEL: define void @boundaries(
 ; CHECK-NEXT: call void @noinline_tile()
 ; CHECK-NEXT: call void @replaceable_tile()
 ; CHECK-NEXT: call void @nullable_tile()
 ; CHECK-NEXT: call void @scoped_tile()
-; CHECK-NEXT: call void @owned_tile()
 ; CHECK-NEXT: ret void
 define void @boundaries() {
   call void @noinline_tile()
   call void @replaceable_tile()
   call void @nullable_tile()
   call void @scoped_tile()
-  call void @owned_tile()
-  ret void
-}
-
-; Explicit caller ownership also prevents moving a helper's accesses into it.
-; CHECK-LABEL: define void @owned_caller(
-; CHECK: call void @consume(ptr %handle, ptr %gm)
-define void @owned_caller(ptr %handle, ptr %gm) "linx-tile-pe-domain"="8" {
-  call void @consume(ptr %handle, ptr %gm)
   ret void
 }
 

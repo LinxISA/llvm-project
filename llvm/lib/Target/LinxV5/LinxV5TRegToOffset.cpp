@@ -58,6 +58,9 @@ struct LinxRegOp {
   unsigned Reg;
   unsigned Size;
   Optional<LinxV5::TileDescriptor> Descriptor;
+  // Set for a slot originating in this block. An inherited slot instead
+  // denotes the physical Tile live-in, even if that register is reused here.
+  const MachineInstr *LocalPublication = nullptr;
 
   LinxRegOp()
       : Reg(MCRegister::NoRegister),
@@ -890,7 +893,9 @@ static void buildTileDescriptorCopy(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator Before,
     const TargetInstrInfo &TII, const TargetRegisterInfo &TRI, Register Dst,
     unsigned DstFlags, Register Src, unsigned SrcFlags,
-    const LinxV5::TileDescriptor &Descriptor) {
+    const LinxV5::TileDescriptor &Descriptor,
+    const MachineInstr *LocalPublication,
+    const DenseMap<const MachineOperand *, unsigned> &QueueCopyUses) {
   if (Descriptor.HasRuntimeDimensions) {
     if (Descriptor.PackedPredicate)
       report_fatal_error("runtime-dimension predicate copy is unsupported");
@@ -920,7 +925,21 @@ static void buildTileDescriptorCopy(
       .addReg(Dst, DstFlags)
       .addImm(Descriptor.SizeCode)
       .addReg(Src, SrcFlags);
-  LinxV5::addTileCopyDimensions(Copy, Descriptor);
+  // Compiler-inserted queue copies transport the original logical Tile or
+  // fill a dead slot. They do not define the physical Tile live-in that the
+  // dimension proof follows on predecessor edges.
+  LinxV5::addTileCopyDimensions(
+      Copy, Descriptor, LocalPublication, [&](const MachineInstr &MI) {
+        switch (MI.getOpcode()) {
+        case LinxV5::PseudoTCOPYDesc:
+        case LinxV5::PseudoPCOPYDesc:
+          return QueueCopyUses.count(&MI.getOperand(2)) != 0;
+        case LinxV5::PseudoTMOV_SizeI:
+          return QueueCopyUses.count(&MI.getOperand(9)) != 0;
+        default:
+          return false;
+        }
+      });
   Copy.addImm(Descriptor.DataType).addImm(Descriptor.Layout);
   if (Descriptor.PEMask != 0b1111)
     Copy.addImm(Descriptor.PEMask);
@@ -981,9 +1000,10 @@ bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
       }
       const LinxV5::TileDescriptor &Descriptor = *DonorDescriptor;
       SourceIdx = Donor->Idx;
-      buildTileDescriptorCopy(*MBB, Before, *TII, *TRI, ReserveReg,
-                              RegState::Define | RegState::Dead,
-                              Donor->RegOp.Reg, 0, Descriptor);
+      buildTileDescriptorCopy(
+          *MBB, Before, *TII, *TRI, ReserveReg,
+          RegState::Define | RegState::Dead, Donor->RegOp.Reg, 0, Descriptor,
+          Donor->RegOp.LocalPublication, *QueueCopyUseDistances);
     } else {
       if (LinxV5::SIMTCGSRegClass.contains(ReserveReg)) {
         BuildMI(*MBB, Before, DebugLoc(), TII->get(LinxV5::SIMT_ORI_SCAR))
@@ -1021,9 +1041,9 @@ bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
         if (Descriptor.SizeCode != RegSizeCode)
           report_fatal_error(
               "Local tile COPY descriptor SizeCode disagrees with allocator");
-        buildTileDescriptorCopy(*MBB, Before, *TII, *TRI, TR,
-                                RegState::Define, TR, 0,
-                                Descriptor);
+        buildTileDescriptorCopy(*MBB, Before, *TII, *TRI, TR, RegState::Define,
+                                TR, 0, Descriptor, RegOp.LocalPublication,
+                                *QueueCopyUseDistances);
       } else {
         BuildMI(*MBB, Before, DebugLoc(), TII->get(LinxV5::SIMT_MOV))
             .addReg(TR, RegState::Define)
@@ -1292,6 +1312,7 @@ void SlotCalc::BuildLiveoutAndEraseFrom(TRCopyRange &Slot, LinxRegOp RegOp,
     // The synchronization target may use the same physical register with a
     // different descriptor; it must never relabel this payload.
     tmp.RegOp = Source->RegOp;
+    RegOp.LocalPublication = Source->RegOp.LocalPublication;
     tmp.Idx = Source->Idx;
   }
   // Rolling a live-out changes only its queue position.  Preserve the OPEN
@@ -1577,11 +1598,13 @@ void SlotCalc::insertCopys(const SmallVector<TRLiveRange> &OriginalInstrs,
             NewSlots[i]->IsAssembleParent ? LRs[i]->MI : nullptr;
         if (LRs[i]->LastUse != nullptr || LRs[i]->IsLiveout) {
           NewSlots[i]->RegOp.Reg = LRs[i]->DefMO->getReg();
-          if (IsTileRC && !NewSlots[i]->IsAssembleParent)
+          if (IsTileRC && !NewSlots[i]->IsAssembleParent) {
             NewSlots[i]->RegOp.Descriptor =
                 LinxV5::tryGetTileRegDescriptor(
                     *MBB, std::next(LRs[i]->MI->getIterator()),
                     LRs[i]->DefMO->getReg());
+            NewSlots[i]->RegOp.LocalPublication = LRs[i]->MI;
+          }
         }
       }
       LLVM_DEBUG(dbgs() << "emit " << *OI.MI);
@@ -1949,6 +1972,7 @@ SlotStatus *LinxV5TRegToOffsetOpt::getInitStatus(
     // should evict t1
     for (size_t i = 0; i < RC->getNumRegs(); ++i) {
       auto &Slot = SS->TRCopyRanges[i];
+      Slot.RegOp.LocalPublication = nullptr;
       if (Slot.IsLiveout && !MBB.isLiveIn(Slot.RegOp.Reg))
         Slot.IsLiveout = false;
     }
@@ -2197,8 +2221,9 @@ void LinxV5TRegToOffsetOpt::appendQueueFillers(
           "Local tile edge normalization donor exceeds the queue window");
     const LinxV5::TileDescriptor &Descriptor = *Donor->RegOp.Descriptor;
     buildTileDescriptorCopy(MBB, InsertAt, *TII, *TRI, ReserveReg,
-                            RegState::Define | RegState::Dead,
-                            Donor->RegOp.Reg, 0, Descriptor);
+                            RegState::Define | RegState::Dead, Donor->RegOp.Reg,
+                            0, Descriptor, Donor->RegOp.LocalPublication,
+                            QueueCopyUseDistances);
     MachineInstr *CopyMI = &*std::prev(InsertAt);
     unsigned SourceOperand =
         CopyMI->getOpcode() == LinxV5::PseudoTMOV_SizeI ? 9 : 2;
@@ -2281,9 +2306,13 @@ void LinxV5TRegToOffsetOpt::appendDenseQueueContract(
       PublishedValue.Descriptor = Descriptor;
     }
     buildTileDescriptorCopy(MBB, InsertAt, *TII, *TRI, PublishedValue.Reg,
-                            RegState::Define, PublishedValue.Reg, 0,
-                            Descriptor);
+                            RegState::Define, PublishedValue.Reg, 0, Descriptor,
+                            PublishedValue.LocalPublication,
+                            QueueCopyUseDistances);
     MachineInstr *CopyMI = &*std::prev(InsertAt);
+    unsigned SourceOperand =
+        CopyMI->getOpcode() == LinxV5::PseudoTMOV_SizeI ? 9 : 2;
+    QueueCopyUseDistances[&CopyMI->getOperand(SourceOperand)] = Item.second;
 
     for (TRCopyRange &Slot : Status.TRCopyRanges)
       if (Slot.IsLiveout && Slot.RegOp == Item.first)

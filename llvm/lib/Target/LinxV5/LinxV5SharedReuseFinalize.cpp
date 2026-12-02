@@ -10,6 +10,7 @@
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/Support/MathExtras.h"
 using namespace llvm;
 #define DEBUG_TYPE "linxv5-shared-reuse-finalize"
 namespace {
@@ -346,16 +347,20 @@ public:
     } while (Changed);
     SmallVector<MachineOperand *, 32> Retained;
     bool Conservative = EnableGenericElement;
-    const Function &F = MF.getFunction();
-    if (F.hasFnAttribute("linx-tile-pe-domain") &&
-        F.getFnAttribute("linx-tile-pe-domain").getValueAsString() != "15")
-      Conservative = true;
     // Opaque assembly and calls can hide architectural Shared slot accesses.
     for (MachineBasicBlock &B : MF)
       for (MachineInstr &MI : B) {
-        if (MI.getOpcode() == LinxV5::PseudoV5SharedL2S &&
-            (!MI.getOperand(3).isImm() || MI.getOperand(3).getImm() != 15))
-          Conservative = true;
+        if (MI.getOpcode() == LinxV5::PseudoV5SharedL2S) {
+          const MachineOperand &Mask = MI.getOperand(3);
+          // The TMOV pseudo binds its Local source and Shared destination with
+          // the same mask. A singleton writer defines the whole parent.
+          bool Singleton = Mask.isImm() && isUInt<4>(Mask.getImm()) &&
+                           isPowerOf2_32(Mask.getImm()) &&
+                           MI.getOperand(1).isImm() &&
+                           MI.getOperand(1).getImm() == LinxV5Op::TileOPTMA::TMOV;
+          if (!Singleton && (!Mask.isImm() || Mask.getImm() != 15))
+            Conservative = true;
+        }
         if (MI.isCall() || (MI.isInlineAsm() && opaqueInline(MI)))
           Conservative = true;
         // Escaped Shared identities (e.g. COPY to a GPR) are not tracked by

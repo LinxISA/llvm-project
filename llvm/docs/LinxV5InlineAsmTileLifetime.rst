@@ -17,7 +17,8 @@ The ordinary ``%S`` modifier prints that MIR encoding; explicit ``%R`` retains,
 and ``%K`` requires a proven consuming input. Tied operands remain identical
 and retain their input. Destinations remain ordinary Shared registers.
 
-The pass inspects PE masks and input roles in a restricted Tile assembly
+PE masks are explicit instruction operands; function attributes do not override
+them. The pass inspects PE masks and input roles in a restricted Tile assembly
 vocabulary, without rewriting the assembly string. Constant equality ``.if`` /
 ``.elseif`` conditions with decimal or immediate ``${N:c}`` operands are
 interpreted only for safety classification, with a maximum nesting of sixteen.
@@ -27,8 +28,8 @@ retain. Recognized full-PE sources may consume at their final use in canonical
 TMOV.S2L.EXTRACT and TSTORE forms.
 
 Calls, opaque assembly, literal Shared references, escaped Shared identities,
-unresolved conditions, inactive or partial Shared definitions, partial PE domains and
-generic-element mode conservatively disable inferred consumption for the
+unresolved conditions, inactive or partial Shared definitions, and generic-element
+mode conservatively disable inferred consumption for the
 function. ``INLINEASM_BR`` is also conservative. These limits protect whole-slot
 MIR liveness from architectural uses or definitions it cannot represent.
 A TMOV publication can participate in whole-slot liveness when its active

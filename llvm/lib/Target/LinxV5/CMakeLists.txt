@@ -23,6 +23,7 @@ add_llvm_target(LinxV5CodeGen
   LinxV5ExpandPseudoInsts.cpp
   LinxV5FrameLowering.cpp
   LinxV5InstrInfo.cpp
+  LinxV5TileDimension.cpp
   LinxV5PrivateObjectPromotion.cpp
   LinxV5ScalarShareability.cpp
   LinxV5ISelDAGToDAG.cpp
@@ -52,7 +53,6 @@ add_llvm_target(LinxV5CodeGen
   LinxV5AnnotateControlFlow.cpp
   LinxV5ElementwiseMask.cpp
   LinxV5ElementRegion.cpp
-  LinxV5PEDomain.cpp
   LinxV5TileCarrierTransport.cpp
   LinxV5TargetTransformInfo.cpp
   LinxV5BaseInfo.cpp
