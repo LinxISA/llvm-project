@@ -16,11 +16,67 @@
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstBuilder.h"
 #include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 
 namespace llvm {
 
+bool expandV5TLSU(const MCInst &Inst, MCContext &Ctx,
+                  SmallVectorImpl<MCInst> &Expanded) {
+  if (Inst.getOpcode() == LinxV5::PseudoV5GMOV) {
+    Expanded.push_back(MCInstBuilder(LinxV5::BSTART_GMOV)
+                           .addOperand(Inst.getOperand(1)));
+    Expanded.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
+                           .addOperand(Inst.getOperand(0))
+                           .addOperand(Inst.getOperand(2))
+                           .addOperand(Inst.getOperand(3))
+                           .addImm(1)
+                           .addOperand(Inst.getOperand(5)));
+    Expanded.push_back(MCInstBuilder(LinxV5::B_IO)
+                           .addReg(LinxV5::R0)
+                           .addOperand(Inst.getOperand(4))
+                           .addReg(LinxV5::R0)
+                           .addReg(LinxV5::R0));
+    normalizeBIOTLifetimeOpcode(Expanded[Expanded.size() - 2]);
+    return true;
+  }
+  if (Inst.getOpcode() != LinxV5::PseudoV5SharedL2S &&
+      Inst.getOpcode() != LinxV5::PseudoV5SharedS2L)
+    return false;
+
+  Expanded.push_back(MCInstBuilder(LinxV5::BSTART_TMA)
+                         .addOperand(Inst.getOperand(2))
+                         .addOperand(Inst.getOperand(1)));
+  const MCRegisterInfo &MRI = *Ctx.getRegisterInfo();
+  if (Inst.getOpcode() == LinxV5::PseudoV5SharedL2S) {
+    Expanded.push_back(MCInstBuilder(LinxV5::B_IOS)
+                           .addImm(MRI.getEncodingValue(
+                               Inst.getOperand(0).getReg()))
+                           .addOperand(Inst.getOperand(3))
+                           .addOperand(Inst.getOperand(4)));
+    Expanded.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
+                           .addOperand(Inst.getOperand(3))
+                           .addImm(1)
+                           .addOperand(Inst.getOperand(5)));
+  } else {
+    MCRegister Reg = Inst.getOperand(3).getReg();
+    bool Reuse = Reg >= LinxV5::Shared_S0_RU && Reg <= LinxV5::Shared_S63_RU;
+    Expanded.push_back(MCInstBuilder(LinxV5::B_IOS)
+                           .addImm(MRI.getEncodingValue(Reg) |
+                                   (Reuse ? 0u : 0x40u))
+                           .addOperand(Inst.getOperand(4))
+                           .addImm(0));
+    Expanded.push_back(MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
+                           .addOperand(Inst.getOperand(0))
+                           .addOperand(Inst.getOperand(4))
+                           .addOperand(Inst.getOperand(5))
+                           .addImm(1));
+  }
+  for (MCInst &Command : Expanded)
+    normalizeBIOTLifetimeOpcode(Command);
+  return true;
+}
 
 static bool isTileReuseReg(MCRegister Reg) {
   return (Reg >= LinxV5::Tile_T1_RU && Reg <= LinxV5::Tile_T16_RU) ||

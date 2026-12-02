@@ -252,11 +252,6 @@ bool rewrite(MachineInstr &MI, const RegisterSet &LiveAfter,
     return !HasLiteralSource;
   if (References.empty())
     return false;
-  const Function &SourceFunction = MI.getMF()->getFunction();
-  if (SourceFunction.hasFnAttribute("linx-tile-pe-domain") &&
-      SourceFunction.getFnAttribute("linx-tile-pe-domain")
-              .getValueAsString() != "15")
-    AllFull = false;
   std::string Result;
   size_t Copied = 0;
   bool Changed = false;

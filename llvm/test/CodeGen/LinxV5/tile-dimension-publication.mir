@@ -1,0 +1,197 @@
+# RUN: split-file %s %t
+# RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -o - %t/join.mir | FileCheck %s --check-prefix=JOIN
+# RUN: not --crash llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -o /dev/null %t/iteration.mir 2>&1 | FileCheck %s --check-prefix=BAD
+# RUN: not --crash llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -o /dev/null %t/merge.mir 2>&1 | FileCheck %s --check-prefix=BAD
+# RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -o - %t/saved.mir | FileCheck %s --check-prefix=SAVED
+# RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -o - %t/spilled.mir | FileCheck %s --check-prefix=SAVED
+# RUN: %python -c "import sys; print(open(sys.argv[1]).read().replace('    ; BEFORE-' + sys.argv[2], ('    {0}r5 = ORI {0}r5, 0\n'.format(chr(36))) * 40000))" %t/long.mir PRODUCER > %t/long-producer.mir
+# RUN: %python -c "import sys; print(open(sys.argv[1]).read().replace('    ; BEFORE-' + sys.argv[2], ('    {0}r5 = ORI {0}r5, 0\n'.format(chr(36))) * 40000))" %t/long.mir COPY > %t/long-copy.mir
+# RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -o - %t/long-producer.mir | FileCheck %s --check-prefix=LONG
+# RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -o - %t/long-copy.mir | FileCheck %s --check-prefix=LONG
+#
+# The loop can exit after updating lb1 from 3 to 4, while the source Tile is
+# still the three-row publication. A separate register can retain those rows.
+# BAD: Local tile COPY dimension value is no longer available
+# SAVED: $tile_t2 = PseudoTCOPYDesc 1, $tile_t1, 1, $r8, 1, 1, 0
+# JOIN: $tile_t2 = PseudoTCOPYDesc 1, $tile_t1, 1, $r6, 1, 1, 0
+# LONG: $tile_t2 = PseudoTCOPYDesc 1, $tile_t1, 1, $r5, 1, 1, 0
+
+#--- iteration.mir
+--- |
+  define void @previous_iteration() { ret void }
+...
+---
+name: previous_iteration
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $r5 = ADDI $r0, 2
+    $tile_t1 = IMPLICIT_DEF
+    PseudoBR %bb.1
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $r5, $tile_t1
+    $r5 = ADDI $r5, 1
+    $r7 = ADDI $r0, 4
+    BEQ $r5, $r7, %bb.3
+    PseudoBR %bb.2
+  bb.2:
+    successors: %bb.1
+    liveins: $r5
+    INLINEASM &"BSTART.TEPL 59, FP32\0AB.DATR NORM, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM $1, 0, ->lb1\0AB.IOT mask=1111, last, ->$0<${2:Z}>\0AB.IOR [zero],[]\0A", 9, 720906, def $tile_t1, 2293769, $r5, 13, 1
+    PseudoBR %bb.1
+  bb.3:
+    liveins: $r5, $tile_t1
+    $tile_t2 = COPY $tile_t1
+    PseudoRET
+...
+#--- merge.mir
+--- |
+  define void @previous_iteration_merge() { ret void }
+...
+---
+name: previous_iteration_merge
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $r6 = ADDI $r0, 1
+    $r7 = ADDI $r0, 0
+    $tile_t1 = IMPLICIT_DEF
+    PseudoBR %bb.1
+  bb.1:
+    liveins: $r6, $r7, $tile_t1
+    $r7 = ADDI $r7, 1
+    BEQ $r7, $r6, %bb.2
+    PseudoBR %bb.3
+  bb.2:
+    liveins: $r6, $r7, $tile_t1
+    $r5 = ADDI $r0, 3
+    PseudoBR %bb.4
+  bb.3:
+    liveins: $r6, $r7, $tile_t1
+    $r5 = ADDI $r0, 4
+    PseudoBR %bb.4
+  bb.4:
+    liveins: $r5, $r6, $r7, $tile_t1
+    BEQ $r7, $r6, %bb.5
+    PseudoBR %bb.6
+  bb.5:
+    liveins: $r5, $r6, $r7
+    INLINEASM &"BSTART.TEPL 59, FP32\0AB.DATR NORM, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM $1, 0, ->lb1\0AB.IOT mask=1111, last, ->$0<${2:Z}>\0AB.IOR [zero],[]\0A", 9, 720906, def $tile_t1, 2293769, $r5, 13, 1
+    PseudoBR %bb.1
+  bb.6:
+    liveins: $r5, $tile_t1
+    $tile_t2 = COPY $tile_t1
+    INLINEASM &"BSTART.TLSU TSTORE, FP32\0AB.DIM zero, 1, ->lb0\0AB.IOT $0, mask=1111, last\0AB.IOR [zero],[]\0A", 9, 720905, $tile_t2
+    PseudoRET
+...
+#--- saved.mir
+--- |
+  define void @saved_previous_iteration() { ret void }
+...
+---
+name: saved_previous_iteration
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $r5 = ADDI $r0, 2
+    $r8 = ADDI $r0, 1
+    $tile_t1 = IMPLICIT_DEF
+    PseudoBR %bb.1
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $r5, $r8, $tile_t1
+    $r5 = ADDI $r5, 1
+    $r7 = ADDI $r0, 4
+    BEQ $r5, $r7, %bb.3
+    PseudoBR %bb.2
+  bb.2:
+    successors: %bb.1
+    liveins: $r5
+    $r8 = ORI $r5, 0
+    INLINEASM &"BSTART.TEPL 59, FP32\0AB.DATR NORM, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM $1, 0, ->lb1\0AB.IOT mask=1111, last, ->$0<${2:Z}>\0AB.IOR [zero],[]\0A", 9, 720906, def $tile_t1, 2293769, $r5, 13, 1
+    PseudoBR %bb.1
+  bb.3:
+    liveins: $r5, $r8, $tile_t1
+    $tile_t2 = COPY $tile_t1
+    PseudoRET
+...
+#--- long.mir
+--- |
+  define void @long_dimension_chain() { ret void }
+...
+---
+name: long_dimension_chain
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r5
+    ; BEFORE-PRODUCER
+    INLINEASM &"BSTART.TEPL 59, FP32\0AB.DATR NORM, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM $1, 0, ->lb1\0AB.IOT mask=1111, last, ->$0<${2:Z}>\0AB.IOR [zero],[]\0A", 9, 720906, def $tile_t1, 2293769, $r5, 13, 1
+    ; BEFORE-COPY
+    $tile_t2 = COPY $tile_t1
+    PseudoRET
+...
+#--- spilled.mir
+--- |
+  define void @spilled_previous_iteration() { ret void }
+...
+---
+name: spilled_previous_iteration
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body: |
+  bb.0:
+    $r5 = ADDI $r0, 2
+    SDI $r5, %stack.0, 0 :: (store (s64) into %stack.0)
+    $tile_t1 = IMPLICIT_DEF
+    PseudoBR %bb.1
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $r5, $tile_t1
+    $r5 = ADDI $r5, 1
+    $r7 = ADDI $r0, 4
+    BEQ $r5, $r7, %bb.3
+    PseudoBR %bb.2
+  bb.2:
+    successors: %bb.1
+    liveins: $r5
+    SDI $r5, %stack.0, 0 :: (store (s64) into %stack.0)
+    INLINEASM &"BSTART.TEPL 59, FP32\0AB.DATR NORM, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM $1, 0, ->lb1\0AB.IOT mask=1111, last, ->$0<${2:Z}>\0AB.IOR [zero],[]\0A", 9, 720906, def $tile_t1, 2293769, $r5, 13, 1
+    PseudoBR %bb.1
+  bb.3:
+    liveins: $r5, $tile_t1
+    $r8 = LDI %stack.0, 0 :: (load (s64) from %stack.0)
+    $tile_t2 = COPY $tile_t1
+    PseudoRET
+...
+#--- join.mir
+--- |
+  define void @compatible_producers() { ret void }
+...
+---
+name: compatible_producers
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r2, $r5
+    BEQ $r2, $r0, %bb.2
+    PseudoBR %bb.1
+  bb.1:
+    liveins: $r5
+    INLINEASM &"BSTART.TEPL 59, FP32\0AB.DATR NORM, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM $1, 0, ->lb1\0AB.IOT mask=1111, last, ->$0<${2:Z}>\0AB.IOR [zero],[]\0A", 9, 720906, def $tile_t1, 2293769, $r5, 13, 1
+    $r6 = ORI $r5, 0
+    $r5 = ADDI $r0, 7
+    PseudoBR %bb.3
+  bb.2:
+    liveins: $r5
+    INLINEASM &"BSTART.TEPL 59, FP32\0AB.DATR NORM, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM $1, 0, ->lb1\0AB.IOT mask=1111, last, ->$0<${2:Z}>\0AB.IOR [zero],[]\0A", 9, 720906, def $tile_t1, 2293769, $r5, 13, 1
+    $r6 = ORI $r5, 0
+    $r5 = ADDI $r0, 8
+    PseudoBR %bb.3
+  bb.3:
+    liveins: $r6, $tile_t1
+    $tile_t2 = COPY $tile_t1
+    PseudoRET
+...

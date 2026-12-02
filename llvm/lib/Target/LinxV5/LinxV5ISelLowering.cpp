@@ -1675,6 +1675,20 @@ SDValue LinxV5TargetLowering::lowerACCCVT(SDLoc &DL, SDValue Op,
   return Res;
 }
 
+// B.DIM consumes unsigned 16-bit dimensions. Split oversized flat transfers
+// into equal rows without dropping any elements. Both callers start with
+// Rows=1. Legal load Tiles have power-of-two capacities, but stores derive
+// Cols from MemVT; reject inexact splits in release builds too.
+static void fitVectorMemoryRectangle(unsigned &Cols, unsigned &Rows) {
+  while (Cols > UINT16_MAX) {
+    if (Cols % 2 != 0 || Rows > UINT16_MAX / 2)
+      report_fatal_error("LinxV5 vector transfer cannot be represented by an "
+                         "exact 16-bit B.DIM rectangle");
+    Cols /= 2;
+    Rows *= 2;
+  }
+}
+
 SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
   LoadSDNode *LD = cast<LoadSDNode>(Op);
@@ -1709,6 +1723,7 @@ SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
                                 : VT.getScalarSizeInBits();
     unsigned ColValid = VT.getFixedSizeInBits() / TransferBits;
     unsigned RowValid = 1;
+    fitVectorMemoryRectangle(ColValid, RowValid);
     unsigned Col = ColValid;
     Ops.push_back(DAG.getTargetConstant(ColValid, DL, MVT::i64)); // Dim-X
     Ops.push_back(DAG.getTargetConstant(RowValid, DL, MVT::i64)); // Dim-Y
@@ -1728,6 +1743,10 @@ SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
 
     Ops.push_back(LD->getBasePtr());
     SDValue RowStride = DAG.getRegister(LinxV5::R0, MVT::i64);
+    if (RowValid > 1) {
+      const unsigned ElementBytes = TransferBits / 8;
+      RowStride = DAG.getConstant(ColValid * ElementBytes, DL, MVT::i64);
+    }
     Ops.push_back(RowStride);
     SDValue VCall =
         DAG.getNode(LinxV5ISD::BLK_TLOAD, DL,
@@ -1769,6 +1788,7 @@ SDValue LinxV5TargetLowering::lowerSTORE(SDValue Op, SelectionDAG &DAG) const {
                                 : MemVT.getScalarSizeInBits();
     unsigned ColValid = MemVT.getFixedSizeInBits() / TransferBits;
     unsigned RowValid = 1;
+    fitVectorMemoryRectangle(ColValid, RowValid);
     unsigned Col = ColValid;
     Ops.push_back(DAG.getTargetConstant(ColValid, DL, MVT::i64)); // Dim-X
     Ops.push_back(DAG.getTargetConstant(RowValid, DL, MVT::i64)); // Dim-Y
@@ -1783,6 +1803,10 @@ SDValue LinxV5TargetLowering::lowerSTORE(SDValue Op, SelectionDAG &DAG) const {
 
     Ops.push_back(ST->getBasePtr());
     SDValue RowStride = DAG.getRegister(LinxV5::R0, MVT::i64);
+    if (RowValid > 1) {
+      const unsigned ElementBytes = TransferBits / 8;
+      RowStride = DAG.getConstant(ColValid * ElementBytes, DL, MVT::i64);
+    }
     Ops.push_back(RowStride);
     Ops.push_back(ST->getValue());
     SDValue VCall =

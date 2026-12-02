@@ -42,6 +42,9 @@ llvm::SmallVector<MCInst> getBIORFromInst(MCInst Inst, const MCInstrInfo &MII);
 
 llvm::SmallVector<MCInst> getBTEXTTFromInst(MCInst Inst, const MCInstrInfo &MII);
 
+// Preserve explicit PE masks in text assembly and direct object output.
+bool expandV5TLSU(const MCInst &Inst, MCContext &Ctx,
+                  SmallVectorImpl<MCInst> &Expanded);
 unsigned getPseudoTILEOpcode(unsigned Opcode);
 
 bool isActiveMatrixPseudo(unsigned Opcode);

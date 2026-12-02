@@ -55,26 +55,6 @@ void initializeLinxV5InlineAsmTileLifetimePass(PassRegistry &);
 FunctionPass *createLinxV5AnnotateControlFlowPass();
 void initializeLinxV5AnnotateControlFlowPass(PassRegistry &);
 
-struct LinxV5PEDomainPreparePass : PassInfoMixin<LinxV5PEDomainPreparePass> {
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5PEDomainSpecializePass
-    : PassInfoMixin<LinxV5PEDomainSpecializePass> {
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5PEDomainUnsupportedPass
-    : PassInfoMixin<LinxV5PEDomainUnsupportedPass> {
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-ModulePass *createLinxV5PEDomainRawVerifierPass();
-void initializeLinxV5PEDomainRawVerifierLegacyPassPass(PassRegistry &);
-
 FunctionPass *createLinxV5TileContractVerifierPass();
 void initializeLinxV5TileContractVerifierLegacyPass(PassRegistry &);
 struct LinxV5TileContractVerifierPass

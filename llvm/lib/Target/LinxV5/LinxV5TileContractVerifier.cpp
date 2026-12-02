@@ -6,17 +6,21 @@
 
 #include "LinxV5.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/CodeGen/ValueTypes.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
+
+extern cl::opt<bool> EnableAllVectorAsTilereg;
 
 namespace {
 static void reject(Function &F, const Instruction *I, const Twine &Message) {
@@ -77,6 +81,122 @@ static void rejectRetiredContracts(Function &F) {
   }
 }
 
+// A vector is not necessarily a Tile. Seed from explicit register/transport
+// contracts and propagate only through operations that preserve the carrier.
+// In the all-vector-as-tilereg mode, native fixed vectors of at least 128 B
+// also use Tile registers (the same cutoff as LinxV5TargetLowering).
+static SmallPtrSet<Value *, 32> collectTileCarriers(Function &F) {
+  SmallPtrSet<Value *, 32> Tiles;
+  auto Mark = [&](Value *V) {
+    if (V && V->getType()->isVectorTy() && !isa<Constant>(V))
+      Tiles.insert(V);
+  };
+  auto MarkABIArgument = [&](Function &Callee, auto GetArgument) {
+    unsigned Index = 0;
+    StringRef Profile =
+        Callee.getFnAttribute("linx-local-tile-abi").getValueAsString();
+    if (!Profile.split(':').first.getAsInteger(10, Index) &&
+        Index < Callee.arg_size())
+      Mark(GetArgument(Index));
+  };
+  if (F.hasFnAttribute("linx-local-tile-abi"))
+    MarkABIArgument(F, [&](unsigned I) { return F.getArg(I); });
+
+  auto NativeTileType = [&](Value *V) {
+    auto *Ty = dyn_cast<FixedVectorType>(V->getType());
+    if (!EnableAllVectorAsTilereg || !Ty ||
+        F.getParent()->getDataLayout().getTypeSizeInBits(Ty) < 1024)
+      return false;
+    return EVT::getEVT(Ty).isSimple();
+  };
+  for (Argument &A : F.args())
+    if (NativeTileType(&A))
+      Mark(&A);
+  for (Instruction &I : instructions(F)) {
+    if (NativeTileType(&I))
+      Mark(&I);
+    if (I.getMetadata("linx.tile.transport")) {
+      Mark(&I);
+      if (auto *Store = dyn_cast<StoreInst>(&I))
+        Mark(Store->getValueOperand());
+    }
+    auto *Call = dyn_cast<CallBase>(&I);
+    if (!Call)
+      continue;
+    if (Function *Callee = Call->getCalledFunction()) {
+      if (Callee->hasFnAttribute("linx-local-tile-abi")) {
+        Mark(Call);
+        MarkABIArgument(*Callee, [&](unsigned I) -> Value * {
+          return I < Call->arg_size() ? Call->getArgOperand(I) : nullptr;
+        });
+      } else if (Callee->getName().startswith("llvm.linx.blk.") ||
+                 Callee->getName().startswith("llvm.linx.vcall.") ||
+                 Callee->getName().startswith("llvm.linx.mcall.")) {
+        Mark(Call);
+        for (Value *Arg : Call->args())
+          Mark(Arg);
+      }
+      continue;
+    }
+    auto *Asm = dyn_cast<InlineAsm>(Call->getCalledOperand());
+    if (!Asm)
+      continue;
+    auto Constraints = Asm->ParseConstraints();
+    auto IsTile = [&](const InlineAsm::ConstraintInfo &C) {
+      return llvm::is_contained(C.Codes, "Tr");
+    };
+    unsigned ArgIndex = 0, OutputIndex = 0;
+    for (const auto &C : Constraints) {
+      bool Tile = IsTile(C);
+      if (C.Type == InlineAsm::isInput)
+        for (const std::string &Code : C.Codes) {
+          unsigned Output;
+          if (!StringRef(Code).getAsInteger(10, Output) &&
+              Output < Constraints.size())
+            Tile |= IsTile(Constraints[Output]);
+        }
+      if (C.Type == InlineAsm::isOutput && !C.isIndirect) {
+        if (Tile) {
+          Mark(Call);
+          for (User *U : Call->users())
+            if (auto *Extract = dyn_cast<ExtractValueInst>(U))
+              if (Extract->getIndices().size() == 1 &&
+                  Extract->getIndices()[0] == OutputIndex)
+                Mark(Extract);
+        }
+        ++OutputIndex;
+      }
+      if (C.hasArg()) {
+        if (Tile && ArgIndex < Call->arg_size())
+          Mark(Call->getArgOperand(ArgIndex));
+        ++ArgIndex;
+      }
+    }
+  }
+
+  bool Changed;
+  do {
+    Changed = false;
+    for (Instruction &I : instructions(F)) {
+      if (!I.getType()->isVectorTy() ||
+          !(isa<PHINode>(I) || isa<SelectInst>(I) || isa<BitCastInst>(I) ||
+            isa<FreezeInst>(I)))
+        continue;
+      bool Tile = Tiles.count(&I) ||
+                  llvm::any_of(I.operands(), [&](Value *V) {
+                    return Tiles.count(V);
+                  });
+      if (!Tile)
+        continue;
+      Changed |= Tiles.insert(&I).second;
+      for (Value *Operand : I.operands())
+        if (Operand->getType()->isVectorTy() && !isa<Constant>(Operand))
+          Changed |= Tiles.insert(Operand).second;
+    }
+  } while (Changed);
+  return Tiles;
+}
+
 static void verifyLocalTileCallBoundaries(Function &F, DominatorTree &DT) {
   SmallVector<CallInst *, 4> Calls;
   for (Instruction &I : instructions(F))
@@ -89,22 +209,16 @@ static void verifyLocalTileCallBoundaries(Function &F, DominatorTree &DT) {
       }
   if (Calls.empty())
     return;
+  auto Carriers = collectTileCarriers(F);
   for (Instruction &I : instructions(F)) {
-    Type *MemoryType = nullptr;
-    if (auto *Load = dyn_cast<LoadInst>(&I))
-      MemoryType = Load->getType();
-    if (auto *Store = dyn_cast<StoreInst>(&I))
-      MemoryType = Store->getValueOperand()->getType();
-    if (MemoryType && MemoryType->isVectorTy())
-      reject(F, &I, "Local Tile ABI left an unpromoted vector payload access");
+    if (auto *Load = dyn_cast<LoadInst>(&I)) {
+      if (Carriers.count(Load))
+        reject(F, Load, "Local Tile ABI left an unpromoted vector payload access");
+    } else if (auto *Store = dyn_cast<StoreInst>(&I)) {
+      if (Carriers.count(Store->getValueOperand()))
+        reject(F, Store, "Local Tile ABI left an unpromoted vector payload access");
+    }
   }
-  SmallVector<Value *, 16> Carriers;
-  for (Argument &A : F.args())
-    if (A.getType()->isVectorTy())
-      Carriers.push_back(&A);
-  for (Instruction &I : instructions(F))
-    if (I.getType()->isVectorTy())
-      Carriers.push_back(&I);
   for (CallInst *Call : Calls)
     for (Value *Carrier : Carriers) {
       auto *Definition = dyn_cast<Instruction>(Carrier);

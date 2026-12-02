@@ -35,8 +35,8 @@ Only known read-only TLSU forms (TMOV, TMOV.S2L.BROADCAST,
 TMOV.S2L.EXTRACT and TSTORE) can consume sources. Other TLSU operations,
 including associated TLOAD, retain their recognized sources.
 
-Partial or nonliteral PE masks, a partial function PE domain, generic-element
-mode, ``B.IOR`` (whose execution-mask role is not inferred), tied or overlapping
+Partial or nonliteral PE masks, generic-element mode, ``B.IOR`` (whose
+execution-mask role is not inferred), tied or overlapping
 definitions, literal source registers, and Tile registers involved in COPY
 or memory operations conservatively prevent inferred consumption. Functions
 containing machine calls or an unrecognized inline assembly template also

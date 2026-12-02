@@ -64,7 +64,6 @@ class LinxV5AsmPrinter : public AsmPrinter {
   }
   const LinxV5Subtarget *STI;
   const LinxV5InstrInfo *TII;
-  unsigned CurrentTilePEDomain = LinxV5TilePEDomain::Default;
   MCRegister TilePEScratch;
 
 public:
@@ -122,9 +121,7 @@ void LinxV5AsmPrinter::EmitToStreamer(MCStreamer &S, const MCInst &Inst) {
     else if (LinxV5II::isFPInstr(II.TSFlags))
       ++NumVecFloats;
   }
-  MCInst Emitted = Res ? CInst : Inst;
-  LinxV5TilePEDomain::stamp(Emitted, CurrentTilePEDomain);
-  AsmPrinter::EmitToStreamer(*OutStreamer, Emitted);
+  AsmPrinter::EmitToStreamer(*OutStreamer, Res ? CInst : Inst);
 }
 
 MCRegister LinxV5AsmPrinter::getTilePEScratch() {
@@ -398,6 +395,12 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
                    MCInstBuilder(LinxV5::BSTART_STD_WITHOUT_TARGET_32_FALL));
     return;
   }
+  SmallVector<MCInst> Commands;
+  if (expandV5TLSU(TmpInst, OutStreamer->getContext(), Commands)) {
+    for (const MCInst &Command : Commands)
+      EmitToStreamer(*OutStreamer, Command);
+    return;
+  }
   EmitToStreamer(*OutStreamer, TmpInst);
 }
 
@@ -595,18 +598,6 @@ bool LinxV5AsmPrinter::runOnMachineFunction(MachineFunction &MF) {
 
 // SIMT Region for LLVM-MCA.
 void LinxV5AsmPrinter::emitFunctionBodyStart() {
-  CurrentTilePEDomain = LinxV5TilePEDomain::Default;
-  const Function &F = MF->getFunction();
-  if (F.hasFnAttribute("linx-tile-pe-domain")) {
-    StringRef Value =
-        F.getFnAttribute("linx-tile-pe-domain").getValueAsString();
-    if (Value.getAsInteger(10, CurrentTilePEDomain) ||
-        !LinxV5TilePEDomain::isNativeMask(CurrentTilePEDomain))
-      report_fatal_error("function '" + F.getName() +
-                         "' has invalid linx-tile-pe-domain; expected one of "
-                         "1,2,4,8,12,14,15");
-  }
-  getTargetStreamer().enterCompilerTilePEDomain(CurrentTilePEDomain);
   if (MF->getSubtarget<LinxV5Subtarget>().isSIMT())
     getTargetStreamer().emitRawText("# LLVM-MCA-BEGIN\n");
 }
@@ -617,8 +608,6 @@ void LinxV5AsmPrinter::emitFunctionBodyEnd() {
     getTargetStreamer().emitRawText("# LLVM-MCA-END\n");
     emitStackSizeGlobal(*MF);
   }
-  getTargetStreamer().leaveCompilerTilePEDomain();
-  CurrentTilePEDomain = LinxV5TilePEDomain::Default;
 }
 
 void LinxV5AsmPrinter::emitStartOfAsmFile(Module &M) {}

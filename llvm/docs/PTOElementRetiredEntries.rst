@@ -142,3 +142,13 @@ MSCATTER_ADD keep their existing interfaces. Ordinary TileOP assembly, encodings
 and independent descriptor and lifetime tests keep their existing coverage.
 The unified public MSCATTER_ADD ExecutionMask API, including range forms, is
 tracked separately in LinxISA/Linx-TileOP-API#353.
+
+
+Target branch coordination
+--------------------------
+
+The latest 0.59 already removed function PE domains in LLVM #194 and moved
+TileOP producers and consumers to explicit PE masks in #346. This PR preserves
+those changes. It does not restore PE-domain annotations, specialization or
+raw-IR pass registration. Participant masks are carried by each instruction;
+TileArray writer masks do not rewrite adjacent producer/consumer operations.
