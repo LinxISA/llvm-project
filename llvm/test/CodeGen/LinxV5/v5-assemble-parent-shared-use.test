@@ -1,0 +1,33 @@
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-shared-assemble-use-proofs=false \
+# RUN:   %S/v5-assemble-parent-carg-finite-set.mir -o %t.old
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-assemble-parent-proof-stats -linxv5-verify-shared-assemble-use-proofs \
+# RUN:   %S/v5-assemble-parent-carg-finite-set.mir -o %t.shared 2> %t.stats
+# RUN: diff %t.old %t.shared
+# RUN: FileCheck %s < %t.stats
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-shared-assemble-use-proofs=false \
+# RUN:   %S/v5-assemble-parent-hierarchy-lifetime.mir -o %t.loop.old
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-verify-shared-assemble-use-proofs \
+# RUN:   %S/v5-assemble-parent-hierarchy-lifetime.mir -o %t.loop.shared
+# RUN: diff %t.loop.old %t.loop.shared
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-verify-shared-assemble-use-proofs \
+# RUN:   %S/v5-assemble-parent-proof-spill.mir -o /dev/null
+#
+# Compare every accepted acyclic use proof against a target-stopping query,
+# including unreachable continuations, scalar spill facts, physical hand
+# reuse, loop targets, and the solve repeated after COPY normalization.
+# CHECK: summary function=assemble_parent_carg_finite_set mode=uses {{.*}} shared-runs=1 shared-targets={{[1-9][0-9]*}}
+# CHECK: summary function=assemble_parent_carg_finite_set mode=uses {{.*}} shared-runs=1 shared-targets={{[1-9][0-9]*}}
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-shared-assemble-use-proofs=false \
+# RUN:   %S/v5-assemble-parent-reused-source.mir -o %t.reuse.old
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-assemble-parent-proof-stats -linxv5-verify-shared-assemble-use-proofs \
+# RUN:   %S/v5-assemble-parent-reused-source.mir -o %t.reuse.shared 2> %t.reuse.stats
+# RUN: diff %t.reuse.old %t.reuse.shared
+# RUN: FileCheck %s --check-prefix=PUBLISHED < %t.reuse.stats
+# PUBLISHED: requirement=published

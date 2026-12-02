@@ -1,0 +1,20 @@
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-reuse-assemble-epoch-proofs=false -linxv5-assemble-parent-worklist=false \
+# RUN:   %S/v5-assemble-parent-reused-source.mir -o %t.old
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-assemble-parent-proof-stats -linxv5-verify-assemble-epoch-proofs \
+# RUN:   %S/v5-assemble-parent-reused-source.mir -o %t.reuse 2> %t.stats
+# RUN: diff %t.old %t.reuse
+# RUN: FileCheck %s < %t.stats
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-verify-assemble-epoch-proofs -linxv5-verify-shared-assemble-use-proofs \
+# RUN:   %S/v5-assemble-parent-hierarchy-lifetime.mir -o %t.loop
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-treg-to-offset \
+# RUN:   -linxv5-reuse-assemble-epoch-proofs=false -linxv5-assemble-parent-worklist=false \
+# RUN:   %S/v5-assemble-parent-hierarchy-lifetime.mir -o %t.loop.old
+# RUN: diff %t.loop.old %t.loop
+#
+# Epoch absence is not syntactic unreachability: an ordinary source can be
+# produced by a different assembly. Compare all flags to the original query.
+# CHECK: summary function=two_epochs_join mode=uses {{.*}} epoch-reused={{[1-9][0-9]*}}
+# CHECK: summary function=two_epochs_join mode=uses {{.*}} epoch-reused={{[1-9][0-9]*}}

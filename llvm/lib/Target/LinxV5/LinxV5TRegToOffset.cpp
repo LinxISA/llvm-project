@@ -16,20 +16,24 @@
 #include "LinxV5InstrInfo.h"
 #include "LinxV5TargetMachine.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SCCIterator.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
+#include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
-#include "llvm/CodeGen/LivePhysRegs.h"
-#include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/Support/MathExtras.h"
+#include <chrono>
 #include <functional>
 #include <set>
+#include <tuple>
 
 #define DEBUG_TYPE "linxv5-treg-to-offset"
 #define LINX_TREG_TO_OFFSET_NAME "LinxV5 Treg to Offset"
@@ -51,6 +55,136 @@ static cl::opt<bool>
     EnableReg2Offset("linxv5-enable-reg-to-offset",
                      cl::desc("Enable absolute register to offset register"),
                      cl::init(true), cl::Hidden);
+
+// Independent of LLVM's optional statistics support so that release builds
+// can diagnose expensive proofs without changing their search or state budget.
+static cl::opt<bool> AssembleParentProofStats(
+    "linxv5-assemble-parent-proof-stats",
+    cl::desc("Report B.ASSEMBLE parent proof time and state counts"),
+    cl::init(false), cl::Hidden);
+
+static cl::opt<bool> EnableSharedTailProofs(
+    "linxv5-shared-assemble-tail-proofs",
+    cl::desc("Share B.ASSEMBLE tail proofs at acyclic target blocks"),
+    cl::init(true), cl::Hidden);
+static cl::opt<bool> VerifySharedTailProofs(
+    "linxv5-verify-shared-assemble-tail-proofs",
+    cl::desc("Compare shared B.ASSEMBLE tail proofs against individual proofs"),
+    cl::init(false), cl::Hidden);
+
+static cl::opt<bool> EnableSharedUseProofs(
+    "linxv5-shared-assemble-use-proofs",
+    cl::desc("Share B.ASSEMBLE proofs at acyclic use blocks"), cl::init(true),
+    cl::Hidden);
+static cl::opt<bool> VerifySharedUseProofs(
+    "linxv5-verify-shared-assemble-use-proofs",
+    cl::desc("Compare shared B.ASSEMBLE use proofs to individual queries"),
+    cl::init(false), cl::Hidden);
+
+static cl::opt<bool> EnableEpochProofReuse(
+    "linxv5-reuse-assemble-epoch-proofs",
+    cl::desc("Reuse epoch-independent B.ASSEMBLE use queries"), cl::init(true),
+    cl::Hidden);
+static cl::opt<bool> VerifyEpochProofReuse(
+    "linxv5-verify-assemble-epoch-proofs",
+    cl::desc("Compare reused B.ASSEMBLE queries against original proofs"),
+    cl::init(false), cl::Hidden);
+static cl::opt<bool> EnableParentWorklist(
+    "linxv5-assemble-parent-worklist",
+    cl::desc("Only rescan parent dataflow blocks with changed inputs"),
+    cl::init(true), cl::Hidden);
+
+namespace {
+struct AssembleParentProofProfile {
+  using Clock = std::chrono::steady_clock;
+  struct Sample {
+    double Seconds;
+    unsigned Epoch, Parent, Instruction, Block, Requirement;
+    unsigned States, MaxPending;
+  };
+  bool Enabled = AssembleParentProofStats;
+  StringRef Function;
+  bool CollectClosedTails;
+  Clock::time_point Start;
+  double PreprocessSeconds = 0;
+  double ProofSeconds = 0;
+  uint64_t Calls = 0, CacheHits = 0, Queries = 0, States = 0, BudgetHits = 0;
+  uint64_t SharedRuns = 0, SharedTargets = 0, SharedFallbacks = 0,
+           ExcludedTails = 0;
+  unsigned Epochs = 0, MaxPending = 0;
+  uint64_t EpochReused = 0, EpochFallbacks = 0, DataflowBlocks = 0;
+  double DataflowSeconds = 0;
+  SmallVector<Sample, 6> Slowest;
+
+  AssembleParentProofProfile(StringRef Function, bool CollectClosedTails)
+      : Function(Function), CollectClosedTails(CollectClosedTails) {
+    if (Enabled)
+      Start = Clock::now();
+  }
+  static double secondsSince(Clock::time_point Time) {
+    return std::chrono::duration<double>(Clock::now() - Time).count();
+  }
+  static const char *requirementName(unsigned Requirement) {
+    static const char *Names[] = {"open", "published", "closed",
+                                  "closed-any-distance"};
+    assert(Requirement < 4);
+    return Names[Requirement];
+  }
+  void printSample(StringRef Label, const Sample &S) const {
+    errs() << "assemble-parent-proof " << Label << " function=" << Function
+           << " mode=" << (CollectClosedTails ? "tails" : "uses")
+           << " epoch=" << S.Epoch << " parent=" << S.Parent
+           << " instruction=" << S.Instruction << " bb=" << S.Block
+           << " requirement=" << requirementName(S.Requirement)
+           << " seconds=" << S.Seconds << " states=" << S.States
+           << " max-pending=" << S.MaxPending << "\n";
+  }
+  void record(const Sample &S) {
+    ++Queries;
+    ProofSeconds += S.Seconds;
+    States += S.States;
+    MaxPending = std::max(MaxPending, S.MaxPending);
+    Slowest.push_back(S);
+    llvm::stable_sort(Slowest, [](const Sample &A, const Sample &B) {
+      return A.Seconds > B.Seconds;
+    });
+    if (Slowest.size() > 5)
+      Slowest.pop_back();
+    // Preserve completed expensive queries even if a later query times out.
+    if (S.Seconds >= 1.0)
+      printSample("slow-query", S);
+    if ((Queries % 1024) == 0)
+      errs() << "assemble-parent-proof progress function=" << Function
+             << " mode=" << (CollectClosedTails ? "tails" : "uses")
+             << " epoch=" << S.Epoch << " calls=" << Calls
+             << " cache-hits=" << CacheHits << " states=" << States
+             << " proof-seconds=" << ProofSeconds
+             << " budget-hits=" << BudgetHits << "\n";
+  }
+  ~AssembleParentProofProfile() {
+    if (!Enabled)
+      return;
+    errs() << "assemble-parent-proof summary function=" << Function
+           << " mode=" << (CollectClosedTails ? "tails" : "uses")
+           << " epochs=" << Epochs << " calls=" << Calls
+           << " cache-hits=" << CacheHits
+           << " preprocess-seconds=" << PreprocessSeconds
+           << " proof-seconds=" << ProofSeconds << " states=" << States
+           << " max-pending=" << MaxPending << " budget-hits=" << BudgetHits
+           << " shared-runs=" << SharedRuns
+           << " shared-targets=" << SharedTargets
+           << " shared-fallbacks=" << SharedFallbacks
+           << " excluded-tails=" << ExcludedTails
+           << " epoch-reused=" << EpochReused
+           << " epoch-fallbacks=" << EpochFallbacks
+           << " dataflow-blocks=" << DataflowBlocks
+           << " dataflow-seconds=" << DataflowSeconds
+           << " solve-seconds=" << secondsSince(Start) << "\n";
+    for (const Sample &S : Slowest)
+      printSample("top-query", S);
+  }
+};
+} // namespace
 
 namespace llvm {
 
@@ -3180,6 +3314,7 @@ void LinxV5TRegToOffsetOpt::legalityCheck(MachineFunction &MF) {
 
 void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
     MachineFunction &MF, bool CollectClosedTailProofs) {
+  AssembleParentProofProfile Profile(MF.getName(), CollectClosedTailProofs);
   AssembleParentUseDistances.clear();
   AssembleOrdinaryUseDistances.clear();
   if (CollectClosedTailProofs)
@@ -3242,6 +3377,8 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
       }
     }
   }
+
+  Profile.Epochs = ParentEpochs.size();
 
   if (IsLinear) {
     bool SawOpenOrdinaryUse = false;
@@ -3381,8 +3518,274 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
     return;
   }
 
+  // The machine function is read-only during this solve. Share instruction
+  // decoding and the scalar dependency closure across epochs and use queries.
+  // Keep this data local: copy insertion/queue normalization before a later
+  // solve changes operands, definitions and relative distances.
+  struct SpillSlotKey {
+    int FI = 0;
+    int64_t Offset = 0;
+    uint64_t Size = 0;
+
+    bool operator<(const SpillSlotKey &Other) const {
+      return std::tie(FI, Offset, Size) <
+             std::tie(Other.FI, Other.Offset, Other.Size);
+    }
+  };
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  auto computeExactSpillAccess = [&](const MachineInstr &MI,
+                                     bool IsLoad) -> Optional<SpillSlotKey> {
+    if (MI.getOpcode() != (IsLoad ? LinxV5::LDI : LinxV5::SDI) ||
+        !MI.hasOneMemOperand())
+      return None;
+    const MachineMemOperand *MMO = *MI.memoperands_begin();
+    if ((IsLoad ? !MMO->isLoad() || MMO->isStore()
+                : !MMO->isStore() || MMO->isLoad()) ||
+        MMO->isAtomic() || MMO->isVolatile() || MMO->getSize() != 8 ||
+        MMO->getAlign() < Align(8))
+      return None;
+    const auto *PSV =
+        dyn_cast_or_null<FixedStackPseudoSourceValue>(MMO->getPseudoValue());
+    if (!PSV)
+      return None;
+    int FI = PSV->getFrameIndex();
+    if (!MFI.isSpillSlotObjectIndex(FI) || PSV->mayAlias(&MFI))
+      return None;
+    return SpillSlotKey{FI, MMO->getOffset(), MMO->getSize()};
+  };
+  struct InstructionFacts {
+    Register ParentRef;
+    Optional<bool> Last;
+    Optional<SpillSlotKey> Load, Store;
+    unsigned Index;
+  };
+  DenseMap<const MachineInstr *, InstructionFacts> Facts;
+  std::set<unsigned> RelevantRegs;
+  std::set<SpillSlotKey> RelevantSpills;
+  auto getParentRef = [&](const MachineInstr &MI) {
+    return Facts.find(&MI)->second.ParentRef;
+  };
+  auto getLast = [&](const MachineInstr &MI) {
+    return Facts.find(&MI)->second.Last;
+  };
+  auto getExactSpillAccess = [&](const MachineInstr &MI, bool IsLoad) {
+    const InstructionFacts &F = Facts.find(&MI)->second;
+    return IsLoad ? F.Load : F.Store;
+  };
+  if (!ParentEpochs.empty()) {
+    auto PreprocessStart =
+        Profile.Enabled ? AssembleParentProofProfile::Clock::now()
+                        : AssembleParentProofProfile::Clock::time_point();
+    unsigned Index = 0;
+    for (MachineBasicBlock &MBB : MF)
+      for (MachineInstr &MI : MBB)
+        Facts.insert({&MI,
+                      {LinxV5::getAssembleParentRef(MI),
+                       LinxV5::getAssembleControlBit(MI, 1),
+                       computeExactSpillAccess(MI, true),
+                       computeExactSpillAccess(MI, false), Index++}});
+    // Keep only the scalar values that can affect an explored CFG edge.
+    // Address and payload temporaries otherwise multiply the path-state
+    // space even though they cannot change reachability.
+    for (const MachineBasicBlock &MBB : MF) {
+      for (const MachineInstr &MI : MBB) {
+        if ((MI.getOpcode() == LinxV5::BEQ || MI.getOpcode() == LinxV5::BNE) &&
+            MI.getNumOperands() >= 2) {
+          for (unsigned I = 0; I != 2; ++I)
+            if (MI.getOperand(I).isReg())
+              RelevantRegs.insert(MI.getOperand(I).getReg().id());
+        } else if ((MI.getOpcode() == LinxV5::SETC_EQI ||
+                    MI.getOpcode() == LinxV5::SETC_NEI ||
+                    MI.getOpcode() == LinxV5::SETC_GEI ||
+                    MI.getOpcode() == LinxV5::SETC_LTI ||
+                    MI.getOpcode() == LinxV5::SETC_LTUI ||
+                    MI.getOpcode() == LinxV5::SETC_EQI_BR ||
+                    MI.getOpcode() == LinxV5::SETC_NEI_BR ||
+                    MI.getOpcode() == LinxV5::SETC_LTI_BR) &&
+                   MI.getNumOperands() >= 1 && MI.getOperand(0).isReg()) {
+          RelevantRegs.insert(MI.getOperand(0).getReg().id());
+        }
+      }
+    }
+    bool RelevantChanged = true;
+    while (RelevantChanged) {
+      RelevantChanged = false;
+      for (const MachineBasicBlock &MBB : MF) {
+        for (const MachineInstr &MI : MBB) {
+          if (MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
+              RelevantRegs.count(MI.getOperand(0).getReg().id()) &&
+              (MI.getOpcode() == TargetOpcode::COPY ||
+               MI.getOpcode() == LinxV5::ORI ||
+               MI.getOpcode() == LinxV5::ADDI)) {
+            RelevantChanged |=
+                RelevantRegs.insert(MI.getOperand(1).getReg().id()).second;
+          } else if (MI.getNumOperands() >= 3 && MI.getOperand(0).isReg() &&
+                     RelevantRegs.count(MI.getOperand(0).getReg().id()) &&
+                     MI.getOpcode() == LinxV5::OR_SW) {
+            RelevantChanged |=
+                RelevantRegs.insert(MI.getOperand(1).getReg().id()).second;
+            RelevantChanged |=
+                RelevantRegs.insert(MI.getOperand(2).getReg().id()).second;
+          }
+          Optional<SpillSlotKey> Load =
+              getExactSpillAccess(MI, /*IsLoad=*/true);
+          if (Load && MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+              RelevantRegs.count(MI.getOperand(0).getReg().id()))
+            RelevantChanged |= RelevantSpills.insert(*Load).second;
+          Optional<SpillSlotKey> Store =
+              getExactSpillAccess(MI, /*IsLoad=*/false);
+          if (Store && RelevantSpills.count(*Store) &&
+              MI.getNumOperands() >= 1 && MI.getOperand(0).isReg())
+            RelevantChanged |=
+                RelevantRegs.insert(MI.getOperand(0).getReg().id()).second;
+        }
+      }
+    }
+
+    if (Profile.Enabled) {
+      Profile.PreprocessSeconds =
+          AssembleParentProofProfile::secondsSince(PreprocessStart);
+      errs() << "assemble-parent-proof preprocess function=" << MF.getName()
+             << " mode=" << (CollectClosedTailProofs ? "tails" : "uses")
+             << " epochs=" << ParentEpochs.size()
+             << " instructions=" << Facts.size()
+             << " relevant-regs=" << RelevantRegs.size()
+             << " relevant-spills=" << RelevantSpills.size()
+             << " seconds=" << Profile.PreprocessSeconds << "\n";
+    }
+  }
+
+  SmallVector<MachineInstr *, 32> TailAnchors;
+  if (CollectClosedTailProofs)
+    for (MachineBasicBlock &MBB : MF) {
+      auto Before = MBB.end();
+      for (auto I = MBB.end(); I != MBB.begin(); --I) {
+        if (LinxV5::isTileOp(*std::prev(I))) {
+          Before = I;
+          break;
+        }
+        Before = MBB.begin();
+      }
+      // Preserve the original insertion point, including the rule that an
+      // end-of-block point cannot be proved using a different instruction.
+      if (Before != MBB.end())
+        TailAnchors.push_back(&*Before);
+    }
+  DenseSet<MachineBasicBlock *> CyclicBlocks;
+  if ((CollectClosedTailProofs && EnableSharedTailProofs) ||
+      (!CollectClosedTailProofs && EnableSharedUseProofs))
+    for (auto I = scc_begin(&MF); !I.isAtEnd(); ++I) {
+      const auto &Component = *I;
+      bool Cyclic = Component.size() > 1;
+      if (!Cyclic)
+        for (MachineBasicBlock *Succ : Component.front()->successors())
+          Cyclic |= Succ == Component.front();
+      if (Cyclic)
+        for (MachineBasicBlock *MBB : Component)
+          CyclicBlocks.insert(MBB);
+    }
+  SmallVector<MachineInstr *, 32> SharedTailAnchors;
+  if (CollectClosedTailProofs && EnableSharedTailProofs)
+    for (MachineInstr *Anchor : TailAnchors)
+      if (!CyclicBlocks.count(Anchor->getParent()))
+        SharedTailAnchors.push_back(Anchor);
+
+  struct UseProof {
+    bool Proven = false;
+    bool Reached = false;
+    bool Complete = false;
+    unsigned Distance = 0;
+    bool OtherAssemblyEpoch = false;
+  };
+  enum class ProofRequirement {
+    OpenParent,
+    PublishedSource,
+    ExactClosed,
+    ExactClosedAnyDistance
+  };
+  struct NeutralQuery {
+    UseProof Proof;
+    DenseSet<const MachineInstr *> VisitedEpochs;
+  };
+  // Per-solve only: scalar branches and machine instructions are unchanged
+  // throughout all epochs. A neutral query treats every definition as Other.
+  DenseMap<MachineInstr *, DenseMap<Register, NeutralQuery>> NeutralOpen,
+      NeutralPublished;
+  DenseMap<const MachineInstr *,
+           DenseMap<Register, std::set<const MachineInstr *>>>
+      ReachingDefinitions;
+  if (!CollectClosedTailProofs && EnableEpochProofReuse) {
+    DenseSet<Register> Parents;
+    for (const auto &Entry : ParentEpochs)
+      Parents.insert(Entry.first);
+    for (Register Parent : Parents) {
+      using Definitions = std::set<const MachineInstr *>;
+      DenseMap<MachineBasicBlock *, Definitions> Out;
+      SmallVector<MachineBasicBlock *, 32> Work;
+      DenseSet<MachineBasicBlock *> Queued;
+      for (MachineBasicBlock &MBB : MF) {
+        Work.push_back(&MBB);
+        Queued.insert(&MBB);
+      }
+      while (!Work.empty()) {
+        MachineBasicBlock *MBB = Work.pop_back_val();
+        Queued.erase(MBB);
+        Definitions State;
+        if (MBB == &MF.front() || MBB->pred_empty())
+          State.insert(nullptr); // An absent/undefined entry is not a def.
+        for (MachineBasicBlock *Pred : MBB->predecessors())
+          State.insert(Out[Pred].begin(), Out[Pred].end());
+        for (MachineInstr &MI : *MBB) {
+          if (MI.getOpcode() == LinxV5::PseudoEmptyTile)
+            continue;
+          for (const MachineOperand &MO : MI.operands())
+            if (MO.isReg() && MO.isDef() && MO.getReg() == Parent &&
+                (MI.isImplicitDef() || !MO.isImplicit())) {
+              State.clear();
+              State.insert(MI.isImplicitDef() ? nullptr : &MI);
+            }
+        }
+        if (State == Out[MBB])
+          continue;
+        Out[MBB] = std::move(State);
+        for (MachineBasicBlock *Succ : MBB->successors())
+          if (Queued.insert(Succ).second)
+            Work.push_back(Succ);
+      }
+      for (MachineBasicBlock &MBB : MF) {
+        Definitions State;
+        if (&MBB == &MF.front() || MBB.pred_empty())
+          State.insert(nullptr);
+        for (MachineBasicBlock *Pred : MBB.predecessors())
+          State.insert(Out[Pred].begin(), Out[Pred].end());
+        for (MachineInstr &MI : MBB) {
+          if (llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
+                return MO.isReg() && MO.isUse() && !MO.isImplicit() &&
+                       MO.getReg() == Parent;
+              }))
+            ReachingDefinitions[&MI][Parent] = State;
+          if (MI.getOpcode() == LinxV5::PseudoEmptyTile)
+            continue;
+          for (const MachineOperand &MO : MI.operands())
+            if (MO.isReg() && MO.isDef() && MO.getReg() == Parent &&
+                (MI.isImplicitDef() || !MO.isImplicit())) {
+              State.clear();
+              State.insert(MI.isImplicitDef() ? nullptr : &MI);
+            }
+        }
+      }
+    }
+  }
+  SmallVector<MachineBasicBlock *, 32> Layout;
+  DenseMap<MachineBasicBlock *, unsigned> LayoutIndex;
+  for (MachineBasicBlock &MBB : MF) {
+    LayoutIndex[&MBB] = Layout.size();
+    Layout.push_back(&MBB);
+  }
+  unsigned EpochIndex = 0;
   for (const auto &Entry : ParentEpochs) {
     Register Parent = Entry.first;
+    ++EpochIndex;
     MachineInstr *InitMI = Entry.second;
     const TargetRegisterClass *ParentRC = nullptr;
     for (const TargetRegisterClass *RC :
@@ -3444,43 +3847,109 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
     // use requires uniformly Closed or the same overwriting definition.
     // uint64_t arithmetic models the target GR width and therefore preserves
     // modular overflow exactly.
-    struct UseProof {
-      bool Proven = false;
-      bool Reached = false;
-      bool Complete = false;
-      unsigned Distance = 0;
-      bool OtherAssemblyEpoch = false;
-    };
-    enum class ProofRequirement {
-      OpenParent,
-      PublishedSource,
-      ExactClosed,
-      ExactClosedAnyDistance
-    };
     DenseMap<const MachineInstr *, UseProof> UseProofs;
     DenseMap<const MachineInstr *, UseProof> ClosedPointProofs;
     DenseMap<const MachineInstr *, UseProof> ClosedAnyDistanceProofs;
-    auto proveUse = [&](MachineInstr *UseMI, ProofRequirement Requirement) {
+    // Keep query-specific acceptance and aggregation in one place. A batch
+    // and an individual query observe the same pre-instruction state. Failure
+    // flags intentionally match the old early exits, including incomplete
+    // published-source proofs and nonuniform exact-CLOSED distances.
+    struct ProofObservation {
+      UseProof Result;
+      Optional<StateKind> Kind;
+      MachineInstr *OtherDef = nullptr;
+      Optional<unsigned> Distance;
+      bool Failed = false;
+    };
+    auto observeUse = [&](ProofObservation &O, ProofRequirement Requirement,
+                          StateKind Kind, ParentPhase Phase, MachineInstr *Def,
+                          unsigned Distance, MachineInstr *TrackedInit) {
+      if (O.Failed)
+        return;
+      auto fail = [&](bool ExplicitFailure) {
+        O.Failed = true;
+        O.Result = UseProof();
+        O.Result.Reached = ExplicitFailure;
+        O.Result.Complete = ExplicitFailure;
+      };
+      if (Requirement == ProofRequirement::OpenParent) {
+        if (Kind != StateKind::Parent || Phase != ParentPhase::Open ||
+            Def != TrackedInit || (O.Distance && *O.Distance != Distance)) {
+          fail(true);
+          return;
+        }
+        O.Distance = Distance;
+      } else if (Requirement == ProofRequirement::ExactClosed ||
+                 Requirement == ProofRequirement::ExactClosedAnyDistance) {
+        if (Kind != StateKind::Parent || Phase != ParentPhase::Closed ||
+            Def != TrackedInit) {
+          fail(true);
+          return;
+        }
+        if (Requirement == ProofRequirement::ExactClosed) {
+          if (O.Distance && *O.Distance != Distance) {
+            fail(false);
+            return;
+          }
+          O.Distance = Distance;
+        }
+      } else {
+        if (!((Kind == StateKind::Parent && Phase == ParentPhase::Closed) ||
+              Kind == StateKind::Other) ||
+            (O.Kind && (*O.Kind != Kind ||
+                        (Kind == StateKind::Other && O.OtherDef != Def)))) {
+          fail(false);
+          return;
+        }
+        O.Kind = Kind;
+        O.OtherDef = Def;
+        if (Kind == StateKind::Parent) {
+          if (O.Distance && *O.Distance != Distance) {
+            fail(false);
+            return;
+          }
+          O.Distance = Distance;
+        }
+      }
+      O.Result.Reached = true;
+      O.Result.Distance = O.Distance.getValueOr(0);
+      O.Result.OtherAssemblyEpoch =
+          O.OtherDef && ParentEpochDefinitions.count(O.OtherDef);
+    };
+    // Continue past eligible observations only when their blocks cannot be
+    // revisited. Cyclic targets and unsuccessful/incomplete batches fall back
+    // to target-stopping queries, preserving first-arrival semantics.
+    auto proveUse = [&](MachineInstr *UseMI, ProofRequirement Requirement,
+                        DenseMap<MachineInstr *, UseProof> *Batch = nullptr,
+                        NeutralQuery *Neutral = nullptr) {
+      MachineInstr *TrackedInit = Neutral ? nullptr : InitMI;
+      const bool IsBatch = Batch != nullptr;
       DenseMap<const MachineInstr *, UseProof> *ProofCachePtr = &UseProofs;
       if (Requirement == ProofRequirement::ExactClosed)
         ProofCachePtr = &ClosedPointProofs;
       else if (Requirement == ProofRequirement::ExactClosedAnyDistance)
         ProofCachePtr = &ClosedAnyDistanceProofs;
       DenseMap<const MachineInstr *, UseProof> &ProofCache = *ProofCachePtr;
+      if (Profile.Enabled)
+        ++Profile.Calls;
       auto Cached = ProofCache.find(UseMI);
-      if (Cached != ProofCache.end())
+      if (!IsBatch && !Neutral && Cached != ProofCache.end()) {
+        if (Profile.Enabled)
+          ++Profile.CacheHits;
         return Cached->second;
+      }
 
-      struct SpillSlotKey {
-        int FI = 0;
-        int64_t Offset = 0;
-        uint64_t Size = 0;
-
-        bool operator<(const SpillSlotKey &Other) const {
-          return std::tie(FI, Offset, Size) <
-                 std::tie(Other.FI, Other.Offset, Other.Size);
-        }
+      auto saveProof = [&](UseProof Proof) {
+        if (!IsBatch && !Neutral)
+          ProofCache[UseMI] = Proof;
+        return Proof;
       };
+      DenseMap<MachineInstr *, ProofObservation> Observations;
+      ProofObservation IndividualObservation;
+      if (IsBatch)
+        for (const auto &Entry : *Batch)
+          Observations.insert({Entry.first, ProofObservation()});
+
       struct PathState {
         MachineBasicBlock *MBB = nullptr;
         StateKind Kind = StateKind::Absent;
@@ -3493,21 +3962,47 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
         // that two registers hold the same value on each concrete path.
         std::set<std::pair<unsigned, unsigned>> EqualRegisters;
       };
+      // Preserve exactly the fields used by the former string key. This map
+      // is only looked up/inserted into; its ordering does not drive the walk.
+      struct StateKey {
+        int Block;
+        StateKind Kind;
+        ParentPhase Phase;
+        uintptr_t Definition;
+        unsigned Distance;
+        bool operator<(const StateKey &Other) const {
+          return std::tie(Block, Kind, Phase, Definition, Distance) <
+                 std::tie(Other.Block, Other.Kind, Other.Phase,
+                          Other.Definition, Other.Distance);
+        }
+      };
       SmallVector<PathState, 32> Worklist;
       PathState Entry;
       Entry.MBB = &MF.front();
       Worklist.push_back(std::move(Entry));
-      std::map<std::string, PathState> JoinedStates;
-      bool SawUse = false;
-      Optional<StateKind> ReachingUseKind;
-      MachineInstr *ReachingOtherDef = nullptr;
-      Optional<unsigned> ReachingParentDistance;
+      std::map<StateKey, PathState> JoinedStates;
       constexpr unsigned MaxPathStates = 65536;
       constexpr unsigned MaxTrackedConstants = 16;
       unsigned ProcessedStates = 0;
+      unsigned MaxPending = 0;
+      auto ProofStart = Profile.Enabled
+                            ? AssembleParentProofProfile::Clock::now()
+                            : AssembleParentProofProfile::Clock::time_point();
+      MachineInstr *ProfileMI = IsBatch ? Batch->begin()->first : UseMI;
+      if (Profile.Enabled && IsBatch)
+        ++Profile.SharedRuns;
+      auto RecordProfile = make_scope_exit([&] {
+        if (Profile.Enabled)
+          Profile.record(
+              {AssembleParentProofProfile::secondsSince(ProofStart), EpochIndex,
+               Parent.id(), Facts.find(ProfileMI)->second.Index,
+               static_cast<unsigned>(ProfileMI->getParent()->getNumber()),
+               static_cast<unsigned>(Requirement), ProcessedStates,
+               MaxPending});
+      });
 
-      auto getConstantSet = [](const PathState &State, Register Reg)
-          -> Optional<std::set<uint64_t>> {
+      auto getConstantSet = [](const PathState &State,
+                               Register Reg) -> Optional<std::set<uint64_t>> {
         if (Reg == LinxV5::R0)
           return std::set<uint64_t>{0};
         auto It = State.Constants.find(Reg.id());
@@ -3515,9 +4010,9 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
           return None;
         return It->second;
       };
-      auto evaluateImmediatePredicate = [](unsigned Opcode, uint64_t Value,
-                                           uint64_t Immediate)
-          -> Optional<bool> {
+      auto evaluateImmediatePredicate =
+          [](unsigned Opcode, uint64_t Value,
+             uint64_t Immediate) -> Optional<bool> {
         switch (Opcode) {
         case LinxV5::SETC_EQI:
         case LinxV5::SETC_EQI_BR:
@@ -3526,12 +4021,10 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
         case LinxV5::SETC_NEI_BR:
           return Value != Immediate;
         case LinxV5::SETC_GEI:
-          return static_cast<int64_t>(Value) >=
-                 static_cast<int64_t>(Immediate);
+          return static_cast<int64_t>(Value) >= static_cast<int64_t>(Immediate);
         case LinxV5::SETC_LTI:
         case LinxV5::SETC_LTI_BR:
-          return static_cast<int64_t>(Value) <
-                 static_cast<int64_t>(Immediate);
+          return static_cast<int64_t>(Value) < static_cast<int64_t>(Immediate);
         case LinxV5::SETC_LTUI:
         case LinxV5::SETC_LTUI_BR:
           return Value < Immediate;
@@ -3556,38 +4049,6 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
           else
             ++It;
         }
-      };
-      auto makeKey = [](const PathState &State) {
-        std::string Key = std::to_string(State.MBB->getNumber()) + ":" +
-                          std::to_string(static_cast<unsigned>(State.Kind)) +
-                          ":" +
-                          std::to_string(static_cast<unsigned>(State.Phase)) +
-                          ":" + std::to_string(
-                                      reinterpret_cast<uintptr_t>(State.Def)) +
-                          ":" + std::to_string(State.Distance);
-        return Key;
-      };
-
-      const MachineFrameInfo &MFI = MF.getFrameInfo();
-      auto getExactSpillAccess = [&](const MachineInstr &MI,
-                                     bool IsLoad) -> Optional<SpillSlotKey> {
-        if (MI.getOpcode() != (IsLoad ? LinxV5::LDI : LinxV5::SDI) ||
-            !MI.hasOneMemOperand())
-          return None;
-        const MachineMemOperand *MMO = *MI.memoperands_begin();
-        if ((IsLoad ? !MMO->isLoad() || MMO->isStore()
-                    : !MMO->isStore() || MMO->isLoad()) ||
-            MMO->isAtomic() || MMO->isVolatile() || MMO->getSize() != 8 ||
-            MMO->getAlign() < Align(8))
-          return None;
-        const auto *PSV =
-            dyn_cast_or_null<FixedStackPseudoSourceValue>(MMO->getPseudoValue());
-        if (!PSV)
-          return None;
-        int FI = PSV->getFrameIndex();
-        if (!MFI.isSpillSlotObjectIndex(FI) || PSV->mayAlias(&MFI))
-          return None;
-        return SpillSlotKey{FI, MMO->getOffset(), MMO->getSize()};
       };
       auto invalidateSpillWrites = [&](PathState &State,
                                        const MachineInstr &MI) {
@@ -3624,75 +4085,15 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
         }
       };
 
-      // Keep only the scalar values that can affect an explored CFG edge.
-      // Address and payload temporaries otherwise multiply the path-state
-      // space even though they cannot change reachability.
-      std::set<unsigned> RelevantRegs;
-      std::set<SpillSlotKey> RelevantSpills;
-      for (const MachineBasicBlock &MBB : MF) {
-        for (const MachineInstr &MI : MBB) {
-          if ((MI.getOpcode() == LinxV5::BEQ ||
-               MI.getOpcode() == LinxV5::BNE) &&
-              MI.getNumOperands() >= 2) {
-            for (unsigned I = 0; I != 2; ++I)
-              if (MI.getOperand(I).isReg())
-                RelevantRegs.insert(MI.getOperand(I).getReg().id());
-          } else if ((MI.getOpcode() == LinxV5::SETC_EQI ||
-                      MI.getOpcode() == LinxV5::SETC_NEI ||
-                      MI.getOpcode() == LinxV5::SETC_GEI ||
-                      MI.getOpcode() == LinxV5::SETC_LTI ||
-                      MI.getOpcode() == LinxV5::SETC_LTUI ||
-                      MI.getOpcode() == LinxV5::SETC_EQI_BR ||
-                      MI.getOpcode() == LinxV5::SETC_NEI_BR ||
-                      MI.getOpcode() == LinxV5::SETC_LTI_BR) &&
-                     MI.getNumOperands() >= 1 && MI.getOperand(0).isReg()) {
-            RelevantRegs.insert(MI.getOperand(0).getReg().id());
-          }
-        }
-      }
-      bool RelevantChanged = true;
-      while (RelevantChanged) {
-        RelevantChanged = false;
-        for (const MachineBasicBlock &MBB : MF) {
-          for (const MachineInstr &MI : MBB) {
-            if (MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
-                RelevantRegs.count(MI.getOperand(0).getReg().id()) &&
-                (MI.getOpcode() == TargetOpcode::COPY ||
-                 MI.getOpcode() == LinxV5::ORI ||
-                 MI.getOpcode() == LinxV5::ADDI)) {
-              RelevantChanged |=
-                  RelevantRegs.insert(MI.getOperand(1).getReg().id()).second;
-            } else if (MI.getNumOperands() >= 3 &&
-                       MI.getOperand(0).isReg() &&
-                       RelevantRegs.count(MI.getOperand(0).getReg().id()) &&
-                       MI.getOpcode() == LinxV5::OR_SW) {
-              RelevantChanged |=
-                  RelevantRegs.insert(MI.getOperand(1).getReg().id()).second;
-              RelevantChanged |=
-                  RelevantRegs.insert(MI.getOperand(2).getReg().id()).second;
-            }
-            Optional<SpillSlotKey> Load =
-                getExactSpillAccess(MI, /*IsLoad=*/true);
-            if (Load && MI.getNumOperands() >= 1 &&
-                MI.getOperand(0).isReg() &&
-                RelevantRegs.count(MI.getOperand(0).getReg().id()))
-              RelevantChanged |= RelevantSpills.insert(*Load).second;
-            Optional<SpillSlotKey> Store =
-                getExactSpillAccess(MI, /*IsLoad=*/false);
-            if (Store && RelevantSpills.count(*Store) &&
-                MI.getNumOperands() >= 1 && MI.getOperand(0).isReg())
-              RelevantChanged |=
-                  RelevantRegs.insert(MI.getOperand(0).getReg().id()).second;
-          }
-        }
-      }
-
       while (!Worklist.empty()) {
+        if (Profile.Enabled)
+          MaxPending = std::max(MaxPending, unsigned(Worklist.size()));
         PathState State = Worklist.pop_back_val();
-        std::string StateKey = makeKey(State);
-        auto ExistingState = JoinedStates.find(StateKey);
+        StateKey Key{State.MBB->getNumber(), State.Kind, State.Phase,
+                     reinterpret_cast<uintptr_t>(State.Def), State.Distance};
+        auto ExistingState = JoinedStates.find(Key);
         if (ExistingState == JoinedStates.end()) {
-          JoinedStates.emplace(StateKey, State);
+          JoinedStates.emplace(Key, State);
         } else {
           PathState Joined = ExistingState->second;
           bool Changed = false;
@@ -3752,12 +4153,27 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
           ExistingState->second = Joined;
           State = std::move(Joined);
         }
-        if (++ProcessedStates > MaxPathStates) {
+        ++ProcessedStates;
+        // A timed-out query never reaches its scope-exit summary. Emit
+        // bounded progress so that its epoch, use and state cost survive.
+        if (Profile.Enabled && (ProcessedStates % 4096) == 0) {
+          double Seconds = AssembleParentProofProfile::secondsSince(ProofStart);
+          if (Seconds >= 1.0)
+            Profile.printSample(
+                "active-query",
+                {Seconds, EpochIndex, Parent.id(),
+                 Facts.find(ProfileMI)->second.Index,
+                 static_cast<unsigned>(ProfileMI->getParent()->getNumber()),
+                 static_cast<unsigned>(Requirement), ProcessedStates,
+                 MaxPending});
+        }
+        if (ProcessedStates > MaxPathStates) {
+          if (Profile.Enabled)
+            ++Profile.BudgetHits;
           LLVM_DEBUG(dbgs() << "B.ASSEMBLE scalar proof state cap for "
                             << printReg(Parent, TRI) << " init " << *InitMI
-                            << "use " << *UseMI);
-          ProofCache[UseMI] = UseProof();
-          return UseProof();
+                            << "use " << *ProfileMI);
+          return saveProof(UseProof());
         }
 
         Optional<bool> CArg;
@@ -3771,112 +4187,32 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
         Optional<unsigned> RegisterConditionalOpcode;
         bool EndedAtUse = false;
         for (MachineInstr &MI : *State.MBB) {
+          if (IsBatch) {
+            auto Position = Observations.find(&MI);
+            if (Position != Observations.end())
+              observeUse(Position->second, Requirement, State.Kind, State.Phase,
+                         State.Def, State.Distance, TrackedInit);
+          }
           if (&MI == UseMI) {
-            SawUse = true;
-            StateKind UseKind = State.Kind;
-            if (Requirement == ProofRequirement::OpenParent) {
-              if (UseKind != StateKind::Parent ||
-                  State.Phase != ParentPhase::Open || State.Def != InitMI) {
-                LLVM_DEBUG(dbgs()
-                           << "reached continuation without exact OPEN epoch "
-                           << printReg(Parent, TRI) << " init " << *InitMI
-                           << "state kind " << static_cast<unsigned>(UseKind)
-                           << " phase "
-                           << static_cast<unsigned>(State.Phase)
-                           << " distance " << State.Distance << " use "
-                           << MI << "constants";
-                           for (const auto &Entry : State.Constants) {
-                             dbgs() << " " << printReg(Register(Entry.first), TRI)
-                                    << "={";
-                             for (uint64_t Value : Entry.second)
-                               dbgs() << Value << ",";
-                             dbgs() << "}";
-                           }
-                           dbgs() << "\n";);
-                UseProof Failed;
-                Failed.Reached = true;
-                Failed.Complete = true;
-                ProofCache[UseMI] = Failed;
-                return Failed;
-              }
-              if (!ReachingParentDistance)
-                ReachingParentDistance = State.Distance;
-              else if (*ReachingParentDistance != State.Distance) {
-                UseProof Failed;
-                Failed.Reached = true;
-                Failed.Complete = true;
-                ProofCache[UseMI] = Failed;
-                return Failed;
-              }
-            } else if (Requirement == ProofRequirement::ExactClosed ||
-                       Requirement ==
-                           ProofRequirement::ExactClosedAnyDistance) {
-              if (UseKind != StateKind::Parent ||
-                  State.Phase != ParentPhase::Closed ||
-                  State.Def != InitMI) {
-                LLVM_DEBUG(if (Requirement ==
-                                   ProofRequirement::ExactClosedAnyDistance)
-                               dbgs()
-                                   << "ordinary source is not exact CLOSED "
-                                      "epoch on one path: kind "
-                                   << static_cast<unsigned>(UseKind)
-                                   << " phase "
-                                   << static_cast<unsigned>(State.Phase)
-                                   << " def " << State.Def << " expected "
-                                   << InitMI << " at " << MI;);
-                UseProof Failed;
-                Failed.Reached = true;
-                Failed.Complete = true;
-                ProofCache[UseMI] = Failed;
-                return Failed;
-              }
-              if (Requirement == ProofRequirement::ExactClosed) {
-                if (!ReachingParentDistance)
-                  ReachingParentDistance = State.Distance;
-                else if (*ReachingParentDistance != State.Distance) {
-                  ProofCache[UseMI] = UseProof();
-                  return UseProof();
-                }
-              }
-            } else {
-              if (!((UseKind == StateKind::Parent &&
-                     State.Phase == ParentPhase::Closed) ||
-                    UseKind == StateKind::Other)) {
-                ProofCache[UseMI] = UseProof();
-                return UseProof();
-              }
-              if (!ReachingUseKind) {
-                ReachingUseKind = UseKind;
-                ReachingOtherDef = State.Def;
-              } else if (*ReachingUseKind != UseKind ||
-                         (UseKind == StateKind::Other &&
-                          ReachingOtherDef != State.Def)) {
-                ProofCache[UseMI] = UseProof();
-                return UseProof();
-              }
-              if (UseKind == StateKind::Parent) {
-                if (!ReachingParentDistance)
-                  ReachingParentDistance = State.Distance;
-                else if (*ReachingParentDistance != State.Distance) {
-                  ProofCache[UseMI] = UseProof();
-                  return UseProof();
-                }
-              }
+            observeUse(IndividualObservation, Requirement, State.Kind,
+                       State.Phase, State.Def, State.Distance, TrackedInit);
+            if (IndividualObservation.Failed) {
+              return saveProof(IndividualObservation.Result);
             }
             EndedAtUse = true;
             break;
           }
 
-          const bool IsParentRef =
-              LinxV5::getAssembleParentRef(MI) == Parent;
+          if (Neutral && ParentEpochDefinitions.count(&MI))
+            Neutral->VisitedEpochs.insert(&MI);
+          const bool IsParentRef = getParentRef(MI) == Parent;
           bool KillsTrackedParent = false;
           for (const MachineOperand &MO : MI.operands())
             if (MO.isReg() && MO.isUse() && !MO.isImplicit() &&
                 MO.getReg() == Parent)
               KillsTrackedParent |= MO.isKill();
           if (IsParentRef && State.Kind == StateKind::Parent) {
-            Optional<bool> Last =
-                LinxV5::getAssembleControlBit(MI, /*LastIdx=*/1);
+            Optional<bool> Last = getLast(MI);
             if (Last && *Last) {
               State.Phase = ParentPhase::Closed;
             }
@@ -4172,10 +4508,10 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
               Register Def = MO.getReg();
               if (!Def.isPhysical() || !ParentRC->contains(Def))
                 continue;
-              if (&MI == InitMI && Def == Parent) {
+              if (&MI == TrackedInit && Def == Parent) {
                 State.Kind = StateKind::Parent;
                 State.Phase = ParentPhase::Open;
-                State.Def = InitMI;
+                State.Def = TrackedInit;
                 State.Distance = 1;
               } else if (Def == Parent) {
                 // Even a bit-preserving self-copy publishes a new ordinary
@@ -4193,8 +4529,7 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
                                          << *UseMI << "from "
                                          << printMBBReference(*State.MBB)
                                          << " at " << MI;);
-                  ProofCache[UseMI] = UseProof();
-                  return UseProof();
+                  return saveProof(UseProof());
                 }
               }
             }
@@ -4307,50 +4642,216 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
           Worklist.push_back(std::move(Next));
         }
       }
-      UseProof Proof;
-      Proof.Proven = SawUse;
-      Proof.Reached = SawUse;
+      if (IsBatch) {
+        for (auto &Entry : *Batch) {
+          ProofObservation &O = Observations.find(Entry.first)->second;
+          Entry.second = O.Result;
+          if (!O.Failed) {
+            Entry.second.Complete = true;
+            Entry.second.Proven = Entry.second.Reached;
+          }
+        }
+        UseProof Complete;
+        Complete.Complete = true;
+        return Complete;
+      }
+      UseProof Proof = IndividualObservation.Result;
+      Proof.Proven = Proof.Reached;
       Proof.Complete = true;
-      if (ReachingParentDistance)
-        Proof.Distance = *ReachingParentDistance;
-      Proof.OtherAssemblyEpoch =
-          ReachingOtherDef && ParentEpochDefinitions.count(ReachingOtherDef);
-      ProofCache[UseMI] = Proof;
-      return Proof;
+      return saveProof(Proof);
     };
 
     if (CollectClosedTailProofs) {
-      for (MachineBasicBlock &MBB : MF) {
-        auto Before = MBB.end();
-        for (auto I = MBB.end(); I != MBB.begin(); --I) {
-          if (LinxV5::isTileOp(*std::prev(I))) {
-            Before = I;
-            break;
-          }
-          Before = MBB.begin();
-        }
-        // An end-of-block point has no stable instruction anchor.  Reject it
-        // conservatively instead of proving a different insertion position.
-        if (Before == MBB.end())
+      // Over-approximate where this exact INIT can still reach. Follow every
+      // CFG edge and ignore scalar conditions, LAST, kills and the queue
+      // window. Only a real redefinition of the same parent destroys the
+      // identity. If even this superset cannot reach an anchor, an exact
+      // CLOSED proof there is impossible; do not restart a path query there.
+      // Unlike successful CLOSED proofs this exclusion is valid inside SCCs.
+      DenseSet<MachineInstr *> MayReachEpoch;
+      SmallVector<std::pair<MachineBasicBlock *, bool>, 32> IdentityWorklist;
+      DenseMap<MachineBasicBlock *, unsigned> SeenIdentities;
+      if (EnableSharedTailProofs)
+        IdentityWorklist.emplace_back(&MF.front(), false);
+      while (!IdentityWorklist.empty()) {
+        auto Entry = IdentityWorklist.pop_back_val();
+        MachineBasicBlock *MBB = Entry.first;
+        bool Active = Entry.second;
+        unsigned Bit = Active ? 2u : 1u;
+        if (SeenIdentities[MBB] & Bit)
           continue;
-        UseProof Proof =
-            proveUse(&*Before, ProofRequirement::ExactClosed);
+        SeenIdentities[MBB] |= Bit;
+        for (MachineInstr &MI : *MBB) {
+          if (Active)
+            MayReachEpoch.insert(&MI);
+          if (MI.getOpcode() == LinxV5::PseudoEmptyTile)
+            continue;
+          for (const MachineOperand &MO : MI.operands()) {
+            if (!MO.isReg() || !MO.isDef() || MO.getReg() != Parent)
+              continue;
+            // Match the individual transfer's implicit-def handling, while
+            // ignoring ordinary implicit definitions as the old walk does.
+            if (MI.isImplicitDef())
+              Active = false;
+            else if (!MO.isImplicit())
+              Active = &MI == InitMI;
+          }
+        }
+        for (MachineBasicBlock *Succ : MBB->successors())
+          IdentityWorklist.emplace_back(Succ, Active);
+      }
+      DenseMap<MachineInstr *, UseProof> SharedProofs;
+      bool CompleteBatch = false;
+      if (!SharedTailAnchors.empty()) {
+        for (MachineInstr *Anchor : SharedTailAnchors)
+          SharedProofs.insert({Anchor, UseProof()});
+        UseProof BatchResult =
+            proveUse(nullptr, ProofRequirement::ExactClosed, &SharedProofs);
+        CompleteBatch = BatchResult.Complete;
+      }
+      for (MachineInstr *Anchor : TailAnchors) {
+        UseProof Proof;
+        auto Shared = SharedProofs.find(Anchor);
+        bool Excluded = EnableSharedTailProofs && !MayReachEpoch.count(Anchor);
+        if (Excluded) {
+          Proof.Complete = true;
+          if (Profile.Enabled)
+            ++Profile.ExcludedTails;
+        } else if (CompleteBatch && Shared != SharedProofs.end() &&
+                   Shared->second.Proven) {
+          Proof = Shared->second;
+          if (Profile.Enabled)
+            ++Profile.SharedTargets;
+        } else {
+          if (Profile.Enabled)
+            ++Profile.SharedFallbacks;
+          Proof = proveUse(Anchor, ProofRequirement::ExactClosed);
+        }
+        if (VerifySharedTailProofs &&
+            (Excluded || (CompleteBatch && Shared != SharedProofs.end() &&
+                          Shared->second.Proven))) {
+          UseProof Individual = proveUse(Anchor, ProofRequirement::ExactClosed);
+          bool SharedOK = Proof.Proven && Proof.Complete;
+          bool IndividualOK = Individual.Proven && Individual.Complete;
+          if (SharedOK != IndividualOK ||
+              (SharedOK && Proof.Distance != Individual.Distance))
+            report_fatal_error("shared B.ASSEMBLE tail proof disagrees with "
+                               "individual proof");
+        }
         if (Proof.Proven && Proof.Complete) {
-          ClosedAssembleParentsAtTail[&MBB].insert(InitMI);
+          MachineBasicBlock *MBB = Anchor->getParent();
+          ClosedAssembleParentsAtTail[MBB].insert(InitMI);
           LLVM_DEBUG(dbgs() << "proved CLOSED assembly epoch at tail of "
-                            << printMBBReference(MBB) << ": " << *InitMI);
+                            << printMBBReference(*MBB) << ": " << *InitMI);
         }
       }
       continue;
     }
+
+    DenseMap<MachineInstr *, UseProof> SharedOpenProofs, SharedPublishedProofs;
+    if (EnableSharedUseProofs) {
+      for (MachineBasicBlock &MBB : MF) {
+        if (CyclicBlocks.count(&MBB))
+          continue;
+        for (MachineInstr &MI : MBB) {
+          bool UsesParent =
+              llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
+                return MO.isReg() && MO.isUse() && !MO.isImplicit() &&
+                       MO.getReg() == Parent;
+              });
+          if (getParentRef(MI) == Parent)
+            SharedOpenProofs.insert({&MI, UseProof()});
+          else if (UsesParent)
+            SharedPublishedProofs.insert({&MI, UseProof()});
+        }
+      }
+      auto runBatch = [&](DenseMap<MachineInstr *, UseProof> &Proofs,
+                          ProofRequirement Requirement) {
+        if (Proofs.empty())
+          return;
+        UseProof Result = proveUse(nullptr, Requirement, &Proofs);
+        if (!Result.Complete)
+          Proofs.clear();
+      };
+      runBatch(SharedOpenProofs, ProofRequirement::OpenParent);
+      runBatch(SharedPublishedProofs, ProofRequirement::PublishedSource);
+    }
+    auto proveUseOrSharedBase = [&](MachineInstr *MI,
+                                    ProofRequirement Requirement) {
+      auto &Proofs = Requirement == ProofRequirement::OpenParent
+                         ? SharedOpenProofs
+                         : SharedPublishedProofs;
+      auto Position = Proofs.find(MI);
+      if (Position == Proofs.end() || !Position->second.Proven ||
+          !Position->second.Complete) {
+        if (Profile.Enabled)
+          ++Profile.SharedFallbacks;
+        return proveUse(MI, Requirement);
+      }
+      const UseProof &Shared = Position->second;
+      if (Profile.Enabled)
+        ++Profile.SharedTargets;
+      if (VerifySharedUseProofs) {
+        UseProof Old = proveUse(MI, Requirement);
+        if (Old.Proven != Shared.Proven || Old.Complete != Shared.Complete ||
+            Old.Reached != Shared.Reached || Old.Distance != Shared.Distance ||
+            Old.OtherAssemblyEpoch != Shared.OtherAssemblyEpoch)
+          report_fatal_error("shared B.ASSEMBLE use proof disagrees with "
+                             "individual proof");
+      }
+      return Shared;
+    };
+
+    auto proveUseOrShared = [&](MachineInstr *MI,
+                                ProofRequirement Requirement) {
+      if (EnableEpochProofReuse) {
+        auto Reaching = ReachingDefinitions.find(MI);
+        if (Reaching != ReachingDefinitions.end()) {
+          auto Definitions = Reaching->second.find(Parent);
+          if (Definitions != Reaching->second.end() &&
+              !Definitions->second.count(InitMI)) {
+            auto &Queries = Requirement == ProofRequirement::OpenParent
+                                ? NeutralOpen
+                                : NeutralPublished;
+            auto &ParentQueries = Queries[MI];
+            auto Found = ParentQueries.find(Parent);
+            if (Found == ParentQueries.end()) {
+              NeutralQuery Query;
+              Query.Proof = proveUse(MI, Requirement, nullptr, &Query);
+              Found = ParentQueries.insert({Parent, std::move(Query)}).first;
+            }
+            // Reaching-def absence alone is insufficient: the tracked INIT
+            // might change queue-window checks earlier on another path.
+            // Reuse only if the complete neutral search never visited it.
+            const NeutralQuery &Query = Found->second;
+            if (Query.Proof.Complete && !Query.VisitedEpochs.count(InitMI)) {
+              if (VerifyEpochProofReuse) {
+                UseProof Old = proveUse(MI, Requirement);
+                const UseProof &P = Query.Proof;
+                if (Old.Proven != P.Proven || Old.Complete != P.Complete ||
+                    Old.Reached != P.Reached || Old.Distance != P.Distance ||
+                    Old.OtherAssemblyEpoch != P.OtherAssemblyEpoch)
+                  report_fatal_error("reused B.ASSEMBLE epoch proof disagrees "
+                                     "with individual proof");
+              }
+              if (Profile.Enabled)
+                ++Profile.EpochReused;
+              return Query.Proof;
+            }
+          }
+        }
+        if (Profile.Enabled)
+          ++Profile.EpochFallbacks;
+      }
+      return proveUseOrSharedBase(MI, Requirement);
+    };
 
     auto transfer = [&](MachineBasicBlock &MBB, ParentState State,
                         bool RecordUses) -> ParentState {
       for (MachineInstr &MI : MBB) {
         // Resolve sources against the pre-instruction queue. INIT may reuse
         // the physical register number that still names an older source.
-        const bool UsesParentRef =
-            LinxV5::getAssembleParentRef(MI) == Parent;
+        const bool UsesParentRef = getParentRef(MI) == Parent;
         bool UsesParentRegister = false;
         bool KillsParent = false;
         for (const MachineOperand &MO : MI.operands()) {
@@ -4361,8 +4862,7 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
           KillsParent |= MO.isKill();
         }
         if (RecordUses && UsesParentRef) {
-          UseProof Proof =
-              proveUse(&MI, ProofRequirement::OpenParent);
+          UseProof Proof = proveUseOrShared(&MI, ProofRequirement::OpenParent);
           ++ParentRefAnalysisCounts[&MI];
           if (!Proof.Complete)
             IncompleteParentRefProofs.insert(&MI);
@@ -4398,7 +4898,7 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
         // that source for the child's old ParentRef epoch.
         if (RecordUses && UsesParentRegister && !UsesParentRef) {
           UseProof Proof =
-              proveUse(&MI, ProofRequirement::PublishedSource);
+              proveUseOrShared(&MI, ProofRequirement::PublishedSource);
           ++OrdinaryAnalysisCounts[&MI][Parent];
           if (Proof.Reached && !Proof.OtherAssemblyEpoch)
             ++OrdinaryReachedCounts[&MI][Parent];
@@ -4426,10 +4926,9 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
 
         // LAST consumes the OPEN parent at its pre-state distance and only
         // then publishes it as ordinary data.
-        if (LinxV5::getAssembleParentRef(MI) == Parent &&
-            State.Kind == StateKind::Parent &&
+        if (getParentRef(MI) == Parent && State.Kind == StateKind::Parent &&
             State.Phase != ParentPhase::Closed) {
-          Optional<bool> Last = LinxV5::getAssembleControlBit(MI, /*LastIdx=*/1);
+          Optional<bool> Last = getLast(MI);
           if (Last && *Last)
             State.Phase = ParentPhase::Closed;
         }
@@ -4514,14 +5013,23 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
       return State;
     };
 
-    bool Changed = true;
+    auto DataflowStart = Profile.Enabled
+                             ? AssembleParentProofProfile::Clock::now()
+                             : AssembleParentProofProfile::Clock::time_point();
+    std::set<unsigned> Current, Next;
+    for (unsigned I = 0; I != Layout.size(); ++I)
+      Current.insert(I);
     unsigned Iterations = 0;
-    while (Changed) {
+    while (!Current.empty()) {
       if (++Iterations > MF.size() * (ParentRC->getNumRegs() + 2))
         report_fatal_error(
             "B.ASSEMBLE parent relative-distance dataflow did not converge");
-      Changed = false;
-      for (MachineBasicBlock &MBB : MF) {
+      while (!Current.empty()) {
+        unsigned Index = *Current.begin();
+        Current.erase(Current.begin());
+        MachineBasicBlock &MBB = *Layout[Index];
+        if (Profile.Enabled)
+          ++Profile.DataflowBlocks;
         ParentState Joined = MBB.pred_empty() ? absentState() : unknownState();
         for (MachineBasicBlock *Pred : MBB.predecessors()) {
           ParentState PredState = OutState[Pred];
@@ -4545,14 +5053,27 @@ void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
             Joined = conflictState();
         }
         ParentState NewOut = transfer(MBB, Joined, /*RecordUses=*/false);
-        if (!sameState(InState[&MBB], Joined) ||
-            !sameState(OutState[&MBB], NewOut)) {
-          InState[&MBB] = Joined;
-          OutState[&MBB] = NewOut;
-          Changed = true;
+        bool OutputChanged = !sameState(OutState[&MBB], NewOut);
+        InState[&MBB] = Joined;
+        OutState[&MBB] = NewOut;
+        if (!EnableParentWorklist || OutputChanged) {
+          if (!EnableParentWorklist) {
+            for (unsigned I = 0; I != Layout.size(); ++I)
+              if (OutputChanged)
+                Next.insert(I);
+          } else {
+            for (MachineBasicBlock *Succ : MBB.successors()) {
+              unsigned Successor = LayoutIndex[Succ];
+              (Successor > Index ? Current : Next).insert(Successor);
+            }
+          }
         }
       }
+      Current.swap(Next);
     }
+    if (Profile.Enabled)
+      Profile.DataflowSeconds +=
+          AssembleParentProofProfile::secondsSince(DataflowStart);
 
     for (MachineBasicBlock &MBB : MF) {
       if (InState[&MBB].Kind == StateKind::Unknown ||
