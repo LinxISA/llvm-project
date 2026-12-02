@@ -210,6 +210,8 @@ void LinxV5EmitHeader::addKillInst(MachineBasicBlock &MBB) {
   unsigned ActiveRegBitsMap = 0x0;
   for (const auto &LI : MBB.liveins()) {
     unsigned Reg = LI.PhysReg;
+    if (!LinxV5::GRRegClass.contains(Reg))
+      continue;
     ActiveRegBitsMap |= (0b1 << (Reg - LinxV5::R0));
   }
   ActiveRegBitsMap |= (0b1 << (LinxV5::R0 - LinxV5::R0));  // zero

@@ -33,13 +33,14 @@ define void @pe0_last() {
 ; has one publishing PE. Each Local result is consumed only on the PEs that
 ; produced it. These compile-only checks verify masks and encoding agreement;
 ; they do not establish runtime transfer or lifetime correctness.
+; A partial PE read retains the Shared source even at its final MIR use.
 ; The ordinary blk.tstore intrinsic has no PE mask operand, so use explicit
 ; inline assembly to consume PE0-only results with the matching mask.
 ; CHECK-LABEL: <transfer_pe0>:
 ; CHECK: B.IOT mask=1111, last, ->t<512B>
 ; CHECK: B.IOS mask=1000, ->S0<512B>
 ; CHECK-NEXT: B.IOT {{.*}}mask=1000, last
-; CHECK: B.IOS S0, mask=1000
+; CHECK: B.IOS S0.reuse, mask=1000
 ; CHECK-NEXT: B.IOT mask=1000, last, ->t<512B>
 ; CHECK: BSTART.TSTORE FP32
 ; CHECK: B.IOT {{.*}}mask=1000, last

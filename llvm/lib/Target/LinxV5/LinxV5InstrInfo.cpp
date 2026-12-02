@@ -121,82 +121,90 @@ STATISTIC(NumTileReload, "Number of jcore-tile reg reloads");
 
 static inline MachineOperand *getAsmOperand(MachineInstr *MI, unsigned Val) {
   unsigned OpNo = InlineAsm::MIOp_FirstOperand;
-
-  // Scan to find the machine operand number for the operand.
-  for (; Val; --Val) {
-    if (OpNo >= MI->getNumOperands())
-      break;
-    unsigned OpFlags = MI->getOperand(OpNo).getImm();
-    OpNo += InlineAsm::getNumOperandRegisters(OpFlags) + 1;
+  while (OpNo < MI->getNumOperands() && MI->getOperand(OpNo).isImm()) {
+    unsigned Count =
+        InlineAsm::getNumOperandRegisters(MI->getOperand(OpNo).getImm());
+    if (Count >= MI->getNumOperands() - OpNo)
+      return nullptr;
+    if (!Val)
+      return Count ? &MI->getOperand(OpNo + 1) : nullptr;
+    --Val;
+    OpNo += Count + 1;
   }
-
-  // We may have a location metadata attached to the end of the
-  // instruction, and at no point should see metadata at any
-  // other point while processing. It's an error if so.
-  if (OpNo >= MI->getNumOperands() || MI->getOperand(OpNo).isMetadata()) {
-    return nullptr;
-  } else {
-    unsigned OpFlags = MI->getOperand(OpNo).getImm();
-    ++OpNo; // Skip over the ID number.
-    return &MI->getOperand(OpNo);
-  }
+  return nullptr;
 }
 
-static inline const char *parseAsmOperand(MachineInstr *MI, const char *p,
-                                          MachineOperand *&MO) {
-  if (*p != '$')
+MachineOperand *LinxV5::parseAsmOperand(MachineInstr *MI, StringRef &Text,
+                                       char *Modifier) {
+  StringRef Remainder = Text;
+  if (!Remainder.consume_front("$"))
     return nullptr;
-  ++p;
-  bool hasBraces = false;
-  if (*p == '{') {
-    hasBraces = true;
-    ++p;
+  bool Braced = Remainder.consume_front("{");
+  StringRef Digits = Remainder.take_while(isDigit);
+  unsigned Group;
+  if (Digits.getAsInteger(10, Group))
+    return nullptr;
+  Remainder = Remainder.drop_front(Digits.size());
+  char Code = 0;
+  if (Braced) {
+    if (Remainder.consume_front(":")) {
+      if (Remainder.empty() || Remainder.front() == '}')
+        return nullptr;
+      Code = Remainder.front();
+      Remainder = Remainder.drop_front();
+    }
+    if (!Remainder.consume_front("}"))
+      return nullptr;
   }
-  unsigned NumDigits = 0;
-  while (isDigit(p[NumDigits]))
-    ++NumDigits;
-  unsigned Val = 0;
-  if (StringRef(p, NumDigits).getAsInteger(10, Val))
-    report_fatal_error("Invalid inline asm operand number!");
-  MO = getAsmOperand(MI, Val);
+  Text = Remainder;
+  if (Modifier)
+    *Modifier = Code;
+  return getAsmOperand(MI, Group);
+}
 
-  p += NumDigits;
-
-  if (hasBraces) {
-    while (*p++ != '}')
-      ;
-  }
-  return p;
+static const char *parseAsmOperand(MachineInstr *MI, const char *Text,
+                                   MachineOperand *&MO) {
+  StringRef Remainder = Text;
+  MO = LinxV5::parseAsmOperand(MI, Remainder);
+  return Remainder.data() == Text ? nullptr : Remainder.data();
 }
 
 // parse '${1}<${2}>'
-static inline const char *
-parseTileDstWithSize(LinxV5::SingleAsm &SA, MachineInstr *MI, const char *p) {
-  MachineOperand *Dst = nullptr;
-  p = parseAsmOperand(MI, p, Dst);
-
-  if (!p || !Dst)
-    return nullptr;
+static bool parseTileDstWithSize(LinxV5::SingleAsm &SA, MachineInstr *MI,
+                                 StringRef &Text) {
+  MachineOperand *Dst = LinxV5::parseAsmOperand(MI, Text);
+  if (!Dst)
+    return false;
 
   // v5: "->$N" without <size> — size is now TSize=%c[N] earlier in the
   // string, not embedded in the dst operand. Record def with size=0
   // (implicit/unknown); callers handle size=0 by falling back to other
   // size sources (e.g. TileDType).
-  if (*p != '<') {
+  if (!Text.consume_front("<")) {
     // v5 form: ->dst without <size>
     SA.Defs.push_back(Dst);
     SA.Sizes.push_back(0);
-    return p;
+    return true;
   }
 
-  // v4 form: ->dst<size>
-  MachineOperand *Size = nullptr;
-  p = parseAsmOperand(MI, p + 1, Size);
-
-  if (!p)
-    return nullptr;
-  if (*p != '>')
-    return nullptr;
+  size_t End = Text.find('>');
+  if (End == StringRef::npos)
+    return false;
+  StringRef Field = Text.take_front(End);
+  unsigned SizeCode = 0;
+  if (Field.startswith("$")) {
+    MachineOperand *Size = LinxV5::parseAsmOperand(MI, Field);
+    if (!Field.empty())
+      return false;
+    if (Size && Size->isImm())
+      SizeCode = Size->getImm();
+  } else {
+    while (SizeCode <= LinxV5SizeCode::SharedMaxSizeCode &&
+           Field != LinxV5SizeCode::sizeCodeToString(SizeCode))
+      ++SizeCode;
+    if (SizeCode > LinxV5SizeCode::SharedMaxSizeCode)
+      return false;
+  }
   SA.Defs.push_back(Dst);
   // The <size> field is expected to bind an immediate TSize code ("i"
   // constraint).  If it resolves to a register (or cannot be resolved) instead
@@ -206,8 +214,9 @@ parseTileDstWithSize(LinxV5::SingleAsm &SA, MachineInstr *MI, const char *p) {
   // long before the AsmPrinter's :Z handler can emit its "0B" sentinel.  Record
   // an unknown size (0) and let downstream size resolution proceed, matching
   // the v5 no-<size> fallback above and the AsmPrinter's parallel :Z guard.
-  SA.Sizes.push_back(Size && Size->isImm() ? Size->getImm() : 0);
-  return p + 1;
+  SA.Sizes.push_back(SizeCode);
+  Text = Text.drop_front(End + 1);
+  return true;
 }
 
 static inline const char *skipSeparator(const char *p) {
@@ -341,7 +350,6 @@ static Optional<std::string> getActiveMatrixInlineAsm(MachineInstr &MI,
 }
 
 LinxV5::SingleAsm LinxV5::parseSingleAsm(MachineInstr *MI) {
-  LinxV5::SingleAsm SA;
   assert(MI->isInlineAsm() && "parseSingleAsm only works on inline asms");
 
   // Count the number of register definitions to find the asm string.
@@ -358,23 +366,19 @@ LinxV5::SingleAsm LinxV5::parseSingleAsm(MachineInstr *MI) {
   if (isMatrixInlineAsm(AsmStr)) {
     ActiveText = getActiveMatrixInlineAsm(*MI, AsmStr);
     if (!ActiveText)
-      return SA;
+      return {};
     AsmStr = ActiveText->c_str();
   }
-  const char *p = AsmStr;
-  while (*p) {
-    if (StringRef(p).startswith("->")) {
-      p += 2;
-      const char *n;
-      do {
-        n = parseTileDstWithSize(SA, MI, p);
-        if (!n)
-          break;
-        n = skipSeparator(n);
-        p = n;
-      } while (true);
-    }
-    ++p;
+  return parseSingleAsm(MI, AsmStr);
+}
+
+LinxV5::SingleAsm LinxV5::parseSingleAsm(MachineInstr *MI, StringRef Text) {
+  SingleAsm SA;
+  size_t Arrow;
+  while ((Arrow = Text.find("->")) != StringRef::npos) {
+    Text = Text.drop_front(Arrow + 2).ltrim(" \t");
+    while (parseTileDstWithSize(SA, MI, Text))
+      Text = Text.ltrim(", \t");
   }
   return SA;
 }
