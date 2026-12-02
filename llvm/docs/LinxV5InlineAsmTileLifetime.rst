@@ -22,16 +22,19 @@ vocabulary, without rewriting the assembly string. Constant equality ``.if`` /
 ``.elseif`` conditions with decimal or immediate ``${N:c}`` operands are
 interpreted only for safety classification, with a maximum nesting of sixteen.
 Repeated inputs, tied inputs, partial PE reads and unsupported consumer forms
-retain. Recognized full-PE TLSU TMOV, TMOV.S2L.BROADCAST,
-TMOV.S2L.EXTRACT and TSTORE sources may consume at their final use.
+retain. Recognized full-PE sources may consume at their final use in canonical
+``BSTART.TMOV`` and the supported TLSU TMOV, TMOV.S2L.BROADCAST,
+TMOV.S2L.EXTRACT and TSTORE forms.
 
 Calls, opaque assembly, literal Shared references, escaped Shared identities,
 unresolved conditions, inactive or partial Shared definitions, partial PE domains and
 generic-element mode conservatively disable inferred consumption for the
 function. ``INLINEASM_BR`` is also conservative. These limits protect whole-slot
 MIR liveness from architectural uses or definitions it cannot represent.
-An inline assembly definition can participate in whole-slot liveness when its
-active branch publishes that destination with a full PE mask.
+A TMOV publication can participate in whole-slot liveness when its active
+branch binds a Local source and Shared destination with the same single-PE
+mask, publishing the entire parent. The consumer still needs an all-PE mask.
+Multi-PE publications using ``B.ASSEMBLE`` remain conservative.
 
 The former ``InlineAsmTileLifetime`` pass, its enable/disable flag and internal
 ``P/Q`` modifiers have been removed. Public TileOP source needs no new modifier.

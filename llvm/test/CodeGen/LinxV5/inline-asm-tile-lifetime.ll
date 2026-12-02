@@ -88,14 +88,30 @@ define void @shared_broadcast_twice() {
   ret void
 }
 
-; CHECK-LABEL: shared_constant_publish
-; CHECK: B.IOS{{[ \t]+}}mask=1111, ->S0<128B>
+; CHECK-LABEL: shared_single_pe_publish
+; CHECK: B.IOS{{[ \t]+}}mask=0001, ->S0<128B>
 ; CHECK: B.IOS{{[ \t]+}}S0.reuse, mask=1111
 ; CHECK: B.IOS{{[ \t]+}}S0, mask=1111
-define void @shared_constant_publish() {
-  %local = call <32 x float> asm sideeffect "BSTART.TEPL 102, FP32\0AB.DATR NORM, RNONE\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 4, ->lb1\0AB.DIM zero, 4, ->lb2\0AB.IOT mask=1111, last, ->$0<${1:Z}>", "=@2Tr,i"(i64 1)
-  %shared = call i64 asm sideeffect "BSTART.TLSU TMOV.L2S.PUBLISH, FP32\0A.if ${2:c} == 1\0AB.IOS mask=0001, ->${0:S}<${3:Z}>\0A.elseif ${2:c} == 14\0AB.IOS mask=1110, ->${0:S}<${3:Z}>\0A.elseif ${2:c} == 15\0AB.IOS mask=1111, ->${0:S}<${3:Z}>\0A.endif\0A.if ${2:c} == 15\0AB.IOT $1, mask=1111, last\0A.endif", "=@2Sr,@2Tr,i,i,~{memory}"(<32 x float> %local, i64 15, i64 1)
-  call void asm sideeffect "B.IOS ${0:S}, mask=1111", "@2Sr"(i64 %shared)
-  call void asm sideeffect "B.IOS ${0:S}, mask=1111", "@2Sr"(i64 %shared)
+define void @shared_single_pe_publish() {
+  %local = call <32 x float> asm sideeffect "BSTART.TEPL 102, FP32\0AB.DATR NORM, RNONE\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 8, ->lb1\0AB.DIM zero, 4, ->lb2\0AB.IOT mask=1111, last, ->$0<${1:Z}>", "=@2Tr,i"(i64 1)
+  %shared = call i64 asm sideeffect "BSTART.TLSU TMOV.L2S.PUBLISH, FP32\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 8, ->lb1\0AB.DIM zero, 4, ->lb2\0AB.IOS mask=0001, ->${0:S}<128B>\0AB.IOT $1, mask=0001, last", "=@2Sr,@2Tr,~{memory}"(<32 x float> %local)
+  %first = call <32 x float> asm sideeffect "BSTART.TLSU TMOV.S2L.BROADCAST, FP32\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 8, ->lb1\0AB.DIM zero, 4, ->lb2\0AB.IOS ${1:S}, mask=1111\0AB.IOT mask=1111, last, ->$0<${2:Z}>", "=@2Tr,@2Sr,i,~{memory}"(i64 %shared, i64 1)
+  %last = call <32 x float> asm sideeffect "BSTART.TLSU TMOV.S2L.BROADCAST, FP32\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 8, ->lb1\0AB.DIM zero, 4, ->lb2\0AB.IOS ${1:S}, mask=1111\0AB.IOT mask=1111, last, ->$0<${2:Z}>", "=@2Tr,@2Sr,i,~{memory}"(i64 %shared, i64 1)
+  ret void
+}
+
+; Exercise the whole-parent TMOV_SHARED_ND_TO_CUBE template, including the
+; conditional layout and PE bindings and register operands for the dimensions.
+; CHECK-LABEL: shared_nd_to_cube_twice
+; CHECK: B.IOS{{[ \t]+}}mask=0001, ->S0<512B>
+; CHECK: BSTART.TMOV{{[ \t]+}}DTYPE_NONE
+; CHECK: B.IOS{{[ \t]+}}S0.reuse, mask=1111
+; CHECK: BSTART.TMOV{{[ \t]+}}DTYPE_NONE
+; CHECK: B.IOS{{[ \t]+}}S0, mask=1111
+define void @shared_nd_to_cube_twice() {
+  %local = call <128 x float> asm sideeffect "BSTART.TEPL 102, FP32\0AB.DATR NORM, RNONE\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.DIM zero, 4, ->lb2\0AB.IOT mask=1111, last, ->$0<${1:Z}>", "=@2Tr,i"(i64 3)
+  %shared = call i64 asm sideeffect "BSTART.TMOV DTYPE_NONE\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.DIM zero, 4, ->lb2\0AB.IOS mask=0001, ->${0:S}<512B>\0AB.IOT $1, mask=0001, last", "=@2Sr,@2Tr,~{memory}"(<128 x float> %local)
+  %first = call <128 x float> asm sideeffect "BSTART.TMOV DTYPE_NONE\0A.if ${2:c} == 21\0AB.DATR ND2M32, DTYPE_NONE, Zero\0A.else\0AB.DATR ND2M16, DTYPE_NONE, Zero\0A.endif\0AB.DIM $5, 0, ->lb0\0AB.DIM $6, 0, ->lb1\0A.if ${3:c} == 15\0AB.IOS ${1:S}, mask=1111\0AB.IOT mask=1111, last, ->$0<${4:Z}>\0A.endif", "=@2Tr,@2Sr,i,i,i,r,r,~{memory}"(i64 %shared, i64 21, i64 15, i64 3, i64 4, i64 32)
+  %last = call <128 x float> asm sideeffect "BSTART.TMOV DTYPE_NONE\0A.if ${2:c} == 21\0AB.DATR ND2M32, DTYPE_NONE, Zero\0A.else\0AB.DATR ND2M16, DTYPE_NONE, Zero\0A.endif\0AB.DIM $5, 0, ->lb0\0AB.DIM $6, 0, ->lb1\0A.if ${3:c} == 15\0AB.IOS ${1:S}, mask=1111\0AB.IOT mask=1111, last, ->$0<${4:Z}>\0A.endif", "=@2Tr,@2Sr,i,i,i,r,r,~{memory}"(i64 %shared, i64 21, i64 15, i64 3, i64 4, i64 32)
   ret void
 }

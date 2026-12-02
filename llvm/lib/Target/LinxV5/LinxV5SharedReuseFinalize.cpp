@@ -103,13 +103,71 @@ bool normalizeConditions(MachineInstr &MI, StringRef Text,
   return Conditions.empty();
 }
 
-static bool hasFullPEMask(StringRef Operands) {
+static StringRef getPEMask(StringRef Operands) {
   for (StringRef Field : llvm::split(Operands, ',')) {
     Field = Field.trim();
     if (Field.consume_front("mask="))
-      return Field.trim() == "1111";
+      return Field.trim();
   }
-  return false;
+  return {};
+}
+
+static bool hasFullPEMask(StringRef Operands) {
+  return getPEMask(Operands) == "1111";
+}
+
+static bool isSinglePEMask(StringRef Mask) {
+  return Mask == "0001" || Mask == "0010" || Mask == "0100" ||
+         Mask == "1000";
+}
+
+// A singleton TMOV writer publishes the entire parent without B.ASSEMBLE.
+// This is independent of the full-PE requirement for a consuming Shared read.
+static bool isSingletonPublish(MachineInstr &MI, ArrayRef<StringRef> Lines) {
+  bool HasHeader = false;
+  unsigned SharedDefs = 0, LocalSources = 0;
+  StringRef SharedMask, LocalMask;
+  for (StringRef Line : Lines) {
+    Line = Line.trim();
+    if (Line.empty())
+      continue;
+    StringRef Opcode = Line.take_until([](char C) { return isSpace(C); });
+    StringRef Operands = Line.drop_front(Opcode.size()).trim();
+    if (Opcode.startswith("BSTART.")) {
+      if (HasHeader ||
+          (Opcode != "BSTART.TMOV" &&
+           !Line.startswith("BSTART.TLSU TMOV,") &&
+           !Line.startswith("BSTART.TLSU TMOV.L2S.PUBLISH,")))
+        return false;
+      HasHeader = true;
+      continue;
+    }
+    if (!HasHeader)
+      return false;
+    if (Opcode == "B.IOS") {
+      if (++SharedDefs != 1 || !Operands.startswith("mask=") ||
+          !Operands.split(',').second.trim().startswith("->"))
+        return false;
+      SharedMask = getPEMask(Operands);
+    } else if (Opcode == "B.IOT") {
+      if (++LocalSources != 1 || Operands.contains("->"))
+        return false;
+      auto Fields = Operands.split(',');
+      StringRef Source = Fields.first.trim();
+      MachineOperand *Op = LinxV5::parseAsmOperand(&MI, Source);
+      Source.consume_front_insensitive(".reuse");
+      auto MaskAndLast = Fields.second.split(',');
+      if (!Op || !Op->isReg() || !Op->isUse() ||
+          !LinxV5::TILE_SRCRegClass.contains(Op->getReg()) || !Source.empty() ||
+          MaskAndLast.second.trim() != "last")
+        return false;
+      LocalMask = getPEMask(MaskAndLast.first);
+    } else if (Opcode != "B.DATR" && Opcode != "B.DIM") {
+      // In particular, subviews and assembly fragments are not whole parents.
+      return false;
+    }
+  }
+  return isSinglePEMask(SharedMask) && SharedMask == LocalMask;
 }
 
 // Recognize one operation; uncertainty always retains. This inspects operand
@@ -131,7 +189,8 @@ static bool safeInlineUse(MachineInstr &MI, MachineOperand &MO) {
     bool Binding = Opcode == "B.IOS";
     if (Opcode.startswith("BSTART.")) {
       if (++Headers > 1) return false;
-      if (!Line.startswith("BSTART.TLSU TMOV,") &&
+      if (Opcode != "BSTART.TMOV" &&
+          !Line.startswith("BSTART.TLSU TMOV,") &&
           !Line.startswith("BSTART.TLSU TMOV.S2L.BROADCAST,") &&
           !Line.startswith("BSTART.TLSU TMOV.S2L.EXTRACT,") &&
           !Line.startswith("BSTART.TLSU TSTORE,"))
@@ -188,19 +247,25 @@ static bool opaqueInline(MachineInstr &MI) {
   SmallVector<MachineOperand *, 2> AccountedDefs;
   SmallVector<StringRef, 16> Lines;
   StringRef(Normalized).split(Lines, '\n');
+  bool HasBundleHeader = false;
+  bool HasPartialLocalBinding = false;
+  StringRef PublishMask;
   for (StringRef Line : Lines) {
     Line = Line.trim();
     if (Line.empty()) continue;
     StringRef Opcode = Line.take_until([](char C) { return isSpace(C); });
-    if (!Opcode.startswith("BSTART.") && Opcode != "B.IOS" &&
-        Opcode != "B.IOT" && Opcode != "B.DIM" && Opcode != "B.DATR" &&
-        Opcode != "B.IOR")
-      return true;
+    if (Opcode.startswith("BSTART.")) {
+      HasBundleHeader = true;
+      continue;
+    }
     StringRef Operands = Line.drop_front(Opcode.size()).trim();
     if (Opcode == "B.IOS") {
       if (Operands.startswith("mask=")) {
-        if (!hasFullPEMask(Operands) ||
+        if (!PublishMask.empty() ||
             !Operands.split(',').second.trim().startswith("->"))
+          return true;
+        PublishMask = getPEMask(Operands);
+        if (PublishMask.empty())
           return true;
         LinxV5::SingleAsm Parsed = LinxV5::parseSingleAsm(&MI, Operands);
         if (Parsed.Defs.size() != 1 || !IsSharedDef(*Parsed.Defs.front()) ||
@@ -224,10 +289,19 @@ static bool opaqueInline(MachineInstr &MI) {
           AccountedDefs.push_back(Op);
         }
       }
-    } else if (HasDef && (Opcode == "B.IOT" || Opcode == "B.IOR")) {
-      if (!hasFullPEMask(Operands))
-        return true;
+    } else if (Opcode == "B.IOT" || Opcode == "B.IOR") {
+      HasPartialLocalBinding |= HasDef && !hasFullPEMask(Operands);
+    } else if (Opcode != "B.DIM" && Opcode != "B.DATR") {
+      return true;
     }
+  }
+  if (HasBundleHeader && !PublishMask.empty()) {
+    if (!isSingletonPublish(MI, Lines))
+      return true;
+  } else if ((!PublishMask.empty() && PublishMask != "1111") ||
+             HasPartialLocalBinding) {
+    // Standalone binding fragments cannot prove a singleton whole-parent write.
+    return true;
   }
   return llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
     return IsSharedDef(MO) && !llvm::is_contained(AccountedDefs, &MO);

@@ -62,6 +62,20 @@
 # CHECK: $shared_s0_ru{{$}}
 # CHECK-LABEL: name: conditional_partial_definition
 # CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: conditional_single_pe_publish
+# CHECK: def $shared_s0,
+# CHECK: $shared_s0_ru{{$}}
+# CHECK: killed $shared_s0{{$}}
+# CHECK-LABEL: name: mismatched_publish_masks
+# CHECK: def $shared_s0,
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: multi_pe_publish_without_assemble
+# CHECK: def $shared_s0,
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: canonical_tmov_partial_read
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: canonical_tmov_subview
+# CHECK: $shared_s0_ru{{$}}
 
 --- |
   define void @local_repeated() { ret void }
@@ -91,6 +105,11 @@
   define void @inactive_definition() { ret void }
   define void @unresolved_definition() { ret void }
   define void @conditional_partial_definition() { ret void }
+  define void @conditional_single_pe_publish() { ret void }
+  define void @mismatched_publish_masks() { ret void }
+  define void @multi_pe_publish_without_assemble() { ret void }
+  define void @canonical_tmov_partial_read() { ret void }
+  define void @canonical_tmov_subview() { ret void }
 ...
 ---
 name: local_repeated
@@ -368,5 +387,54 @@ body: |
     liveins: $shared_s0
     INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
     INLINEASM &".if ${1:c} == 1\0AB.IOS mask=0001, ->${0:S}<128B>\0A.elseif ${1:c} == 15\0AB.IOS mask=1111, ->${0:S}<128B>\0A.endif", 1, 720906, def $shared_s0, 13, 1
+    PseudoRET
+...
+---
+name: conditional_single_pe_publish
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $tile_t1
+    INLINEASM &"BSTART.TLSU TMOV.L2S.PUBLISH, FP32\0A.if ${2:c} == 1\0AB.IOS mask=0001, ->${0:S}<128B>\0AB.IOT $1, mask=0001, last\0A.else\0AB.IOS mask=1111, ->${0:S}<128B>\0AB.IOT $1, mask=1111, last\0A.endif", 1, 655370, def $shared_s0, 720905, $tile_t1, 13, 1
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: mismatched_publish_masks
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $tile_t1
+    INLINEASM &"BSTART.TMOV FP32\0AB.IOS mask=0001, ->${0:S}<128B>\0AB.IOT $1, mask=0010, last", 1, 655370, def $shared_s0, 720905, $tile_t1
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: multi_pe_publish_without_assemble
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $tile_t1
+    INLINEASM &"BSTART.TMOV FP32\0AB.IOS mask=1111, ->${0:S}<128B>\0AB.IOT $1, mask=1111, last", 1, 655370, def $shared_s0, 720905, $tile_t1
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: canonical_tmov_partial_read
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"BSTART.TMOV DTYPE_NONE\0AB.DATR ND2M32, DTYPE_NONE, Zero\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOS ${1:S}, mask=0001\0AB.IOT mask=0001, last, ->$0<512B>", 1, 720906, def $tile_t1, 655369, $shared_s0
+    PseudoRET
+...
+---
+name: canonical_tmov_subview
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"BSTART.TMOV DTYPE_NONE\0AB.DATR ND2M32, DTYPE_NONE, Zero\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOS ${1:S}, mask=1111\0AB.SUBVIEW 0, zero, 0, 3\0AB.IOT mask=1111, last, ->$0<512B>", 1, 720906, def $tile_t1, 655369, $shared_s0
     PseudoRET
 ...
