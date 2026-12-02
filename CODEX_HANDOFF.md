@@ -1,3 +1,5 @@
+> Historical implementation notes. The element framework and the legacy ew entries described here have been retired on 0.59. See llvm/docs/PTOElementRetiredEntries.rst.
+
 # Codex 工作交接记录
 
 > 最新状态日期：2026-09-22

@@ -44,25 +44,14 @@ the upper layer; there is no region sentinel, implicit owner or mask SSA pass.
 Independent instruction interfaces
 ----------------------------------
 
-The existing ``llvm.linx.experimental.ew.*`` Tile instruction interfaces
-(other than ``ew.mask.*``) remain available directly. Their historical ``ew``
-name does not enable a language mode. They carry explicit shape, dtype, layout,
-operation and predicate operands and are validated during instruction lowering.
-Examples include masked TADD/TSUB, binary Tile arithmetic, TLEA, comparisons,
-TSEL and indexed gather/scatter/atomic update. Clang's corresponding
-``ew_*`` builtins and inline assembly remain independent entry points.
+The remaining 13 legacy ``ew_*`` Clang builtins and 38
+``llvm.linx.experimental.ew.*`` instruction intrinsics are retired. The Tile
+contract verifier diagnoses old IR names. See ``PTOElementRetiredEntries.rst``
+for the caller inventory and the paired library release order.
 
-Indexed LLVM intrinsics consume byte displacements; C-facing indexed builtins
-insert explicit TLEA scaling from logical indices. GPR low/high execution-mask
-words and PredicateCell carriers obey each instruction's supported geometry,
-inversion and inactive-result controls. PE_MASK is a separate participant mask.
-An explicit mask must suppress inactive reads, faults and numerical status
-where that operation specifies suppression; masking a result after an
-unconditional access is not an equivalent lowering. Memory/atomic operations
-retain conservative effects and request scope. Atomic event counts, conflicting
-scatter order, and dependencies must be expressed by the producer, not inferred
-from a retired source loop. No numerical-status, publication or lifecycle
-contract is relaxed by this removal.
+Normal TileOP instruction selection and encoding remain available, including
+explicit PE_MASK, execution masks and indexed TLSU range forms. Use each
+operation's explicit shape, dtype, layout and supported mask operands.
 
 Migration
 ---------

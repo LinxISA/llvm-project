@@ -109,24 +109,17 @@ entry:
 }
 
 define internal inreg <128 x i32> @helper128(<128 x i32> %tile) #0 {
-  %p = call <32 x i32> @llvm.linx.experimental.ew.tcmp.row.v32i32.v128i32.v128i32(i64 1, i64 128, i64 25, i64 0, <128 x i32> %tile, <128 x i32> %tile, i64 0, i64 128)
-  %r = call <128 x i32> @llvm.linx.experimental.ew.tsel.row.v128i32.v32i32.v128i32.v128i32(i64 1, i64 128, i64 25, i64 0, <32 x i32> %p, <128 x i32> %tile, <128 x i32> %tile, i64 128)
+  %r = call <128 x i32> asm sideeffect "BSTART.TLSU TMOV, ${2:D}\0AB.DIM zero, ${3:c}, ->lb0\0AB.DIM zero, 1, ->lb1\0AB.DIM zero, ${4:c}, ->lb2\0AB.IOT $1, mask=1111, last, ->$0<${5:Z}>\0A", "=@2Tr,@2Tr,i,i,i,i"(<128 x i32> %tile, i32 25, i32 128, i32 128, i32 3)
   ret <128 x i32> %r
 }
 define internal inreg <128 x i32> @helper32(<128 x i32> %tile) #1 {
-  %p = call <32 x i32> @llvm.linx.experimental.ew.tcmp.row.v32i32.v128i32.v128i32(i64 1, i64 32, i64 25, i64 0, <128 x i32> %tile, <128 x i32> %tile, i64 0, i64 128)
-  %r = call <128 x i32> @llvm.linx.experimental.ew.tsel.row.v128i32.v32i32.v128i32.v128i32(i64 1, i64 32, i64 25, i64 0, <32 x i32> %p, <128 x i32> %tile, <128 x i32> %tile, i64 128)
+  %r = call <128 x i32> asm sideeffect "BSTART.TLSU TMOV, ${2:D}\0AB.DIM zero, ${3:c}, ->lb0\0AB.DIM zero, 1, ->lb1\0AB.DIM zero, ${4:c}, ->lb2\0AB.IOT $1, mask=1111, last, ->$0<${5:Z}>\0A", "=@2Tr,@2Tr,i,i,i,i"(<128 x i32> %tile, i32 25, i32 32, i32 128, i32 3)
   ret <128 x i32> %r
 }
 define internal inreg <2048 x i32> @helper2048(<2048 x i32> %tile) #2 {
-  %p = call <512 x i32> @llvm.linx.experimental.ew.tcmp.row.v512i32.v2048i32.v2048i32(i64 1, i64 2048, i64 25, i64 0, <2048 x i32> %tile, <2048 x i32> %tile, i64 0, i64 2048)
-  %r = call <2048 x i32> @llvm.linx.experimental.ew.tsel.row.v2048i32.v512i32.v2048i32.v2048i32(i64 1, i64 2048, i64 25, i64 0, <512 x i32> %p, <2048 x i32> %tile, <2048 x i32> %tile, i64 2048)
+  %r = call <2048 x i32> asm sideeffect "BSTART.TLSU TMOV, ${2:D}\0AB.DIM zero, ${3:c}, ->lb0\0AB.DIM zero, 1, ->lb1\0AB.DIM zero, ${4:c}, ->lb2\0AB.IOT $1, mask=1111, last, ->$0<${5:Z}>\0A", "=@2Tr,@2Tr,i,i,i,i"(<2048 x i32> %tile, i32 25, i32 2048, i32 2048, i32 7)
   ret <2048 x i32> %r
 }
-declare <32 x i32> @llvm.linx.experimental.ew.tcmp.row.v32i32.v128i32.v128i32(i64, i64, i64, i64, <128 x i32>, <128 x i32>, i64, i64)
-declare <128 x i32> @llvm.linx.experimental.ew.tsel.row.v128i32.v32i32.v128i32.v128i32(i64, i64, i64, i64, <32 x i32>, <128 x i32>, <128 x i32>, i64)
-declare <512 x i32> @llvm.linx.experimental.ew.tcmp.row.v512i32.v2048i32.v2048i32(i64, i64, i64, i64, <2048 x i32>, <2048 x i32>, i64, i64)
-declare <2048 x i32> @llvm.linx.experimental.ew.tsel.row.v2048i32.v512i32.v2048i32.v2048i32(i64, i64, i64, i64, <512 x i32>, <2048 x i32>, <2048 x i32>, i64)
 attributes #0 = { "linx-local-tile-abi"="0:128:128" }
 attributes #1 = { "linx-local-tile-abi"="0:128:32" }
 attributes #2 = { "linx-local-tile-abi"="0:2048:2048" }
@@ -164,12 +157,9 @@ define void @bad_descriptor() {
   ret void
 }
 define internal inreg <128 x i32> @bad_helper(<128 x i32> %tile) #0 {
-  %p = call <32 x i32> @llvm.linx.experimental.ew.tcmp.row.v32i32.v128i32.v128i32(i64 1, i64 32, i64 25, i64 0, <128 x i32> %tile, <128 x i32> %tile, i64 0, i64 128)
-  %r = call <128 x i32> @llvm.linx.experimental.ew.tsel.row.v128i32.v32i32.v128i32.v128i32(i64 1, i64 32, i64 25, i64 0, <32 x i32> %p, <128 x i32> %tile, <128 x i32> %tile, i64 128)
+  %r = call <128 x i32> asm sideeffect "BSTART.TLSU TMOV, ${2:D}\0AB.DIM zero, ${3:c}, ->lb0\0AB.DIM zero, 1, ->lb1\0AB.DIM zero, ${4:c}, ->lb2\0AB.IOT $1, mask=1111, last, ->$0<${5:Z}>\0A", "=@2Tr,@2Tr,i,i,i,i"(<128 x i32> %tile, i32 25, i32 32, i32 128, i32 3)
   ret <128 x i32> %r
 }
-declare <32 x i32> @llvm.linx.experimental.ew.tcmp.row.v32i32.v128i32.v128i32(i64, i64, i64, i64, <128 x i32>, <128 x i32>, i64, i64)
-declare <128 x i32> @llvm.linx.experimental.ew.tsel.row.v128i32.v32i32.v128i32.v128i32(i64, i64, i64, i64, <32 x i32>, <128 x i32>, <128 x i32>, i64)
 attributes #0 = { "linx-local-tile-abi"="0:128:32" }
 
 ;--- extra-live.ll
@@ -184,10 +174,7 @@ define void @extra_live() {
   ret void
 }
 define internal inreg <128 x i32> @live_helper(<128 x i32> %tile) #0 {
-  %p = call <32 x i32> @llvm.linx.experimental.ew.tcmp.row.v32i32.v128i32.v128i32(i64 1, i64 128, i64 25, i64 0, <128 x i32> %tile, <128 x i32> %tile, i64 0, i64 128)
-  %r = call <128 x i32> @llvm.linx.experimental.ew.tsel.row.v128i32.v32i32.v128i32.v128i32(i64 1, i64 128, i64 25, i64 0, <32 x i32> %p, <128 x i32> %tile, <128 x i32> %tile, i64 128)
+  %r = call <128 x i32> asm sideeffect "BSTART.TLSU TMOV, ${2:D}\0AB.DIM zero, ${3:c}, ->lb0\0AB.DIM zero, 1, ->lb1\0AB.DIM zero, ${4:c}, ->lb2\0AB.IOT $1, mask=1111, last, ->$0<${5:Z}>\0A", "=@2Tr,@2Tr,i,i,i,i"(<128 x i32> %tile, i32 25, i32 128, i32 128, i32 3)
   ret <128 x i32> %r
 }
-declare <32 x i32> @llvm.linx.experimental.ew.tcmp.row.v32i32.v128i32.v128i32(i64, i64, i64, i64, <128 x i32>, <128 x i32>, i64, i64)
-declare <128 x i32> @llvm.linx.experimental.ew.tsel.row.v128i32.v32i32.v128i32.v128i32(i64, i64, i64, i64, <32 x i32>, <128 x i32>, <128 x i32>, i64)
 attributes #0 = { "linx-local-tile-abi"="0:128:128" }

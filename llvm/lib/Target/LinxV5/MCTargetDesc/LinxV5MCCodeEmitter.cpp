@@ -236,14 +236,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
     return;
   }
   validateTilePEDomainInstruction(MI);
-  SmallVector<MCInst> CompareCommands;
-  if (expandIndexedTLSURange(MI, MCII, STI, Ctx, CompareCommands) ||
-      expandMaskedGPRCompare(MI, STI, Ctx, CompareCommands) ||
-      expandMaskedGPRTNeg(MI, STI, Ctx, CompareCommands)) {
-    unsigned Dummy = 0;
-    writeBinaryCodes(OS, Fixups, STI, MI.getFlags(), CompareCommands, Dummy);
-    return;
-  }
   const MCInstrDesc &Desc = MCII.get(MI.getOpcode());
   uint64_t TSFlags = Desc.TSFlags;
   if (MI.getOpcode() == LinxV5::PseudoV5GMOV ||
@@ -258,8 +250,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
       (MI.getOpcode() == LinxV5::PseudoTEXPANDS_SizeI ||
        MI.getOpcode() == LinxV5::PseudoTEXPANDS_Row_SizeI) ||
       MI.getOpcode() == LinxV5::PseudoTBinary_SizeI ||
-      MI.getOpcode() == LinxV5::PseudoTBinary_GPR_Masked_SizeI ||
-      MI.getOpcode() == LinxV5::PseudoTCVT_GPR_Masked_SizeI ||
       MI.getOpcode() == LinxV5::PseudoTLEA_SizeI ||
       (MI.getOpcode() == LinxV5::PseudoTCI_EW_SizeI ||
        MI.getOpcode() == LinxV5::PseudoTCI_EW_Row_SizeI) ||
@@ -297,8 +287,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
          (MI.getOpcode() == LinxV5::PseudoTEXPANDS_SizeI ||
           MI.getOpcode() == LinxV5::PseudoTEXPANDS_Row_SizeI) ||
          MI.getOpcode() == LinxV5::PseudoTBinary_SizeI ||
-         MI.getOpcode() == LinxV5::PseudoTBinary_GPR_Masked_SizeI ||
-         MI.getOpcode() == LinxV5::PseudoTCVT_GPR_Masked_SizeI ||
          MI.getOpcode() == LinxV5::PseudoTLEA_SizeI ||
          (MI.getOpcode() == LinxV5::PseudoTCI_EW_SizeI ||
           MI.getOpcode() == LinxV5::PseudoTCI_EW_Row_SizeI) ||
@@ -311,8 +299,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
          (MI.getOpcode() == LinxV5::PseudoTEXPANDS_SizeI ||
           MI.getOpcode() == LinxV5::PseudoTEXPANDS_Row_SizeI) ||
          MI.getOpcode() == LinxV5::PseudoTBinary_SizeI ||
-         MI.getOpcode() == LinxV5::PseudoTBinary_GPR_Masked_SizeI ||
-         MI.getOpcode() == LinxV5::PseudoTCVT_GPR_Masked_SizeI ||
          MI.getOpcode() == LinxV5::PseudoTLEA_SizeI ||
          (MI.getOpcode() == LinxV5::PseudoTCI_EW_SizeI ||
           MI.getOpcode() == LinxV5::PseudoTCI_EW_Row_SizeI) ||
@@ -320,8 +306,7 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
          MI.getOpcode() == LinxV5::PseudoTCMP_GPR ||
          MI.getOpcode() == LinxV5::PseudoTSEL_GPR_SizeI)) {
       unsigned Dummy = 0;
-      if (MI.getOpcode() == LinxV5::PseudoTBinary_SizeI ||
-          MI.getOpcode() == LinxV5::PseudoTBinary_GPR_Masked_SizeI) {
+      if (MI.getOpcode() == LinxV5::PseudoTBinary_SizeI) {
         if (!MI.getOperand(10).isImm())
           report_fatal_error(
               "element binary requires a constant PTO selector");
@@ -346,8 +331,7 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
           {MCInstBuilder(LinxV5::BSTART_TEPL_NoMode)
                .addOperand(MI.getOperand(5))
                .addOperand(
-                   (MI.getOpcode() == LinxV5::PseudoTBinary_SizeI ||
-                    MI.getOpcode() == LinxV5::PseudoTBinary_GPR_Masked_SizeI)
+                   (MI.getOpcode() == LinxV5::PseudoTBinary_SizeI)
                        ? MI.getOperand(10)
                        : MCOperand::createImm(
                              MI.getOpcode() == LinxV5::PseudoTSUB_Masked_SizeI
@@ -365,9 +349,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
                                  ? 59
                              : MI.getOpcode() == LinxV5::PseudoTLEA_SizeI
                                  ? LinxV5Op::TileOPTEPL::TLEA
-                             : MI.getOpcode() ==
-                                     LinxV5::PseudoTCVT_GPR_Masked_SizeI
-                                 ? 27
                              : (MI.getOpcode() == LinxV5::PseudoTCI_EW_SizeI ||
                                 MI.getOpcode() ==
                                     LinxV5::PseudoTCI_EW_Row_SizeI)
@@ -398,62 +379,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
                  .addOperand(MI.getOperand(7)).addImm(1)
                  .addOperand(MI.getOperand(8)).addOperand(MI.getOperand(9))},
             Dummy);
-        return;
-      }
-      if (MI.getOpcode() == LinxV5::PseudoTBinary_GPR_Masked_SizeI) {
-        writeBinaryCodes(OS, Fixups, STI, MI.getFlags(),
-            {MCInstBuilder(LinxV5::BDATR_EXEC_MASK)
-                 .addOperand(MI.getOperand(6)).addImm(0)
-                 .addImm(LinxV5Op::DataType::EMPTY_DataType)
-                 .addImm(LinxV5Op::PadValue::Null)
-                 .addImm(0).addImm(0).addImm(0).addImm(0)
-                 .addOperand(MI.getOperand(13))
-                 .addOperand(MI.getOperand(14))}, Dummy);
-        writeBinaryCodes(OS, Fixups, STI, MI.getFlags(),
-            compressMCInstVec(
-                {MCInstBuilder(LinxV5::B_DIM).addImm(0)
-                     .addOperand(MI.getOperand(3)).addOperand(MI.getOperand(4)),
-                 MCInstBuilder(LinxV5::B_DIM).addImm(1)
-                     .addOperand(MI.getOperand(1)).addOperand(MI.getOperand(2))},
-                STI, Ctx), Dummy);
-        writeBinaryCodes(OS, Fixups, STI, MI.getFlags(),
-            {MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
-                 .addOperand(MI.getOperand(0)).addImm(0b1111)
-                 .addOperand(MI.getOperand(7)).addImm(1)
-                 .addOperand(MI.getOperand(8)).addOperand(MI.getOperand(9))},
-            Dummy);
-        writeBinaryCodes(OS, Fixups, STI, MI.getFlags(),
-            {MCInstBuilder(LinxV5::B_IOR_EXEC_MASK)
-                 .addOperand(MI.getOperand(11)).addOperand(MI.getOperand(12))
-                 .addReg(LinxV5::R0)}, Dummy);
-        return;
-      }
-      if (MI.getOpcode() == LinxV5::PseudoTCVT_GPR_Masked_SizeI) {
-        // A CUBE_M32 source keeps its descriptor layout, but the normative
-        // TCVT schema encodes B.DATR.Layout=NORM for the operation view.
-        writeBinaryCodes(OS, Fixups, STI, MI.getFlags(),
-            {MCInstBuilder(LinxV5::BDATR_EXEC_MASK)
-                 .addImm(0).addImm(0).addOperand(MI.getOperand(6))
-                 .addImm(LinxV5Op::PadValue::Null).addImm(0)
-                 .addOperand(MI.getOperand(10)).addOperand(MI.getOperand(11))
-                 .addImm(0).addOperand(MI.getOperand(14))
-                 .addOperand(MI.getOperand(15))}, Dummy);
-        writeBinaryCodes(OS, Fixups, STI, MI.getFlags(),
-            compressMCInstVec(
-                {MCInstBuilder(LinxV5::B_DIM).addImm(0)
-                     .addOperand(MI.getOperand(3)).addOperand(MI.getOperand(4)),
-                 MCInstBuilder(LinxV5::B_DIM).addImm(1)
-                     .addOperand(MI.getOperand(1)).addOperand(MI.getOperand(2))},
-                STI, Ctx), Dummy);
-        writeBinaryCodes(OS, Fixups, STI, MI.getFlags(),
-            {MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
-                 .addOperand(MI.getOperand(0)).addImm(0b1111)
-                 .addOperand(MI.getOperand(8)).addImm(1)
-                 .addOperand(MI.getOperand(9))}, Dummy);
-        writeBinaryCodes(OS, Fixups, STI, MI.getFlags(),
-            {MCInstBuilder(LinxV5::B_IOR_EXEC_MASK)
-                 .addOperand(MI.getOperand(12)).addOperand(MI.getOperand(13))
-                 .addReg(LinxV5::R0)}, Dummy);
         return;
       }
       if ((MI.getOpcode() == LinxV5::PseudoTCI_EW_SizeI ||

@@ -31,7 +31,7 @@ static bool retiredName(StringRef Name) {
          Name.startswith("llvm.loop.linx.pto.element.") ||
          Name.startswith("pto.element.view:") ||
          Name.startswith("llvm.linx.experimental.element.") ||
-         Name.startswith("llvm.linx.experimental.ew.mask.");
+         Name.startswith("llvm.linx.experimental.ew.");
 }
 
 // Diagnostic only: never recover, transform or infer an element region.

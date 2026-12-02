@@ -559,12 +559,6 @@ unsigned LinxV5::getTileOpRegSize(MachineInstr &MI, Register Reg) {
     return MI.getOperand(7).getImm();
   } else if (MI.getOpcode() == LinxV5::PseudoTBinary_SizeI) {
     return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoTBinary_GPR_Masked_SizeI) {
-    return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoTNEG_GPR_Masked_SizeI) {
-    return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoTCVT_GPR_Masked_SizeI) {
-    return MI.getOperand(8).getImm();
   } else if ((MI.getOpcode() == LinxV5::PseudoTCMP_SizeI ||
               MI.getOpcode() == LinxV5::PseudoTCMP_Row_SizeI)) {
     return MI.getOperand(7).getImm();
@@ -581,21 +575,17 @@ unsigned LinxV5::getTileOpRegSize(MachineInstr &MI, Register Reg) {
   } else if ((MI.getOpcode() == LinxV5::PseudoTCI_EW_SizeI ||
               MI.getOpcode() == LinxV5::PseudoTCI_EW_Row_SizeI)) {
     return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_MASK_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMGATHER_MASK_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_MASK_SizeI) {
     return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_GPR_Masked_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMGATHER_GPR_Masked_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_GPR_Masked_SizeI) {
     return MI.getOperand(8).getImm();
   } else if (MI.getOpcode() == LinxV5::PseudoMSCATTER_MASK_SizeI) {
     return MI.getOperand(6).getImm();
   } else if (MI.getOpcode() == LinxV5::PseudoMSCATTER_GPR_Masked_SizeI) {
     return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_SizeI) {
     return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_Masked_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_Masked_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_Masked_SizeI) {
     return MI.getOperand(8).getImm();
   } else if (MI.getOpcode() == LinxV5::PseudoMSCATTER_ADD_SizeI) {
     return MI.getOperand(6).getImm();
@@ -2585,20 +2575,6 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
         PhysicalCols, static_cast<unsigned>(MI.getOperand(7).getImm()), true});
   }
 
-  if (MI.getOpcode() == LinxV5::PseudoTCVT_GPR_Masked_SizeI) {
-    if (!MI.getOperand(1).isReg() || MI.getOperand(1).getReg() != LinxV5::R0 ||
-        !MI.getOperand(3).isReg() || MI.getOperand(3).getReg() != LinxV5::R0)
-      return None;
-    // TCVT publishes the destination dtype and persistent Tile layout. The
-    // instruction's B.DATR layout is encoded separately by the MC emitter.
-    unsigned ValidCol = MI.getOperand(4).getImm();
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
-        static_cast<unsigned>(MI.getOperand(6).getImm()),
-        static_cast<unsigned>(MI.getOperand(7).getImm()),
-        static_cast<unsigned>(MI.getOperand(2).getImm()), ValidCol, ValidCol,
-        static_cast<unsigned>(MI.getOperand(8).getImm())});
-  }
-
   if (MI.getOpcode() == LinxV5::PseudoTMOV_SizeI) {
     LinxV5::TileDescriptor Descriptor{
         static_cast<unsigned>(MI.getOperand(7).getImm()),
@@ -2700,8 +2676,6 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
   case LinxV5::PseudoTADD_Masked_SizeI:
   case LinxV5::PseudoTSUB_Masked_SizeI:
   case LinxV5::PseudoTBinary_SizeI:
-  case LinxV5::PseudoTBinary_GPR_Masked_SizeI:
-  case LinxV5::PseudoTNEG_GPR_Masked_SizeI:
   case LinxV5::PseudoTSEL_Row_SizeI:
   case LinxV5::PseudoTSEL_SizeI:
   case LinxV5::PseudoTSEL_GPR_SizeI:
@@ -2748,8 +2722,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
     }
     LinxV5::TileDescriptor Result{
         DataType, Layout, ValidRow, ValidCol, PhysicalCol, SizeCode};
-    if (MI.getOpcode() == LinxV5::PseudoTBinary_SizeI ||
-        MI.getOpcode() == LinxV5::PseudoTBinary_GPR_Masked_SizeI) {
+    if (MI.getOpcode() == LinxV5::PseudoTBinary_SizeI) {
       unsigned Selector = MI.getOperand(10).getImm();
       if (Selector == LinxV5Op::TileOPTEPL::TAND ||
           Selector == LinxV5Op::TileOPTEPL::TOR ||

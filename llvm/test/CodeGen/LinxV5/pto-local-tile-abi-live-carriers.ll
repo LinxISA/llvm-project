@@ -26,9 +26,8 @@ attributes #0 = { "linx-local-tile-abi"="0:128:128" }
 ;--- predicate.ll
 ; The physical U32-word carrier contains packed Predicate storage.
 declare <128 x i32> @local_helper(<128 x i32>) #0
-declare <512 x i32> @llvm.linx.experimental.ew.tcmp.row.v512i32.v2048i32.v2048i32(i64, i64, i64, i64, <2048 x i32>, <2048 x i32>, i64, i64)
 define void @live_predicate(<2048 x i32> %a, <128 x i32> %arg) {
-  %p = call <512 x i32> @llvm.linx.experimental.ew.tcmp.row.v512i32.v2048i32.v2048i32(i64 1, i64 2048, i64 25, i64 0, <2048 x i32> %a, <2048 x i32> %a, i64 0, i64 2048)
+  %p = call <512 x i32> asm sideeffect "BSTART.TEPL TCMP, U32\0AB.DATR NORM, DTYPE_NONE, Zero, EQ, RNONE\0AB.DIM zero, 2048, ->LB0\0AB.DIM zero, 1, ->LB1\0AB.DIM zero, 2048, ->LB2\0AB.IOT $1, $2, mask=1111, last, ->$0<${3:Z}>", "=@2Tr,@2Tr,@2Tr,i"(<2048 x i32> %a, <2048 x i32> %a, i32 5)
   %r = call inreg <128 x i32> @local_helper(<128 x i32> %arg)
   call void asm sideeffect "", "@2Tr"(<512 x i32> %p)
   ret void

@@ -18,7 +18,9 @@ Workspace caller inventory
 --------------------------
 
 The adjacent 0.59 TileOP library retires TPARTELEMENT and view-only capability
-macros; storage/partition/assembly and explicit mask APIs remain. Hierarchical
+macros and both experimental predicate::atomic_add adapters. Independent
+storage, partition, assembly and mask APIs remain. The entry inventory and
+release order are in ``PTOElementRetiredEntries.rst``. Hierarchical
 loads and participant-mask examples use explicit Tile instructions. Its old
 pragma assembly fixture is covered by the existing explicit hierarchy fixture.
 
