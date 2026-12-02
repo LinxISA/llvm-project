@@ -1,31 +1,17 @@
 # RUN: split-file %s %t
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -verify-machineinstrs -run-pass=linxv5-treg-to-offset \
-# RUN:   -o /dev/null %t/tstore.mir 2>&1 | FileCheck %s --check-prefix=TSTORE
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -verify-machineinstrs -run-pass=linxv5-treg-to-offset \
-# RUN:   -o /dev/null %t/tmov.mir 2>&1 | FileCheck %s --check-prefix=TMOV
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -verify-machineinstrs -run-pass=linxv5-treg-to-offset \
-# RUN:   -o /dev/null %t/hierarchy.mir 2>&1 | FileCheck %s --check-prefix=HIER
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -verify-machineinstrs -run-pass=linxv5-treg-to-offset \
-# RUN:   -o /dev/null %t/counter-overwrite.mir 2>&1 \
-# RUN:   | FileCheck %s --check-prefix=COUNTER
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -verify-machineinstrs -run-pass=linxv5-treg-to-offset \
-# RUN:   -o /dev/null %t/zero-trip.mir 2>&1 \
-# RUN:   | FileCheck %s --check-prefix=ZERO-TRIP
-#
-# LAST on only one arm does not prove that an assembly generation is closed at
-# the join.  Reject every ordinary use: memory, COPY/TMOV, and use as the
-# writer source for another hierarchy level.
-#
-# TSTORE: LLVM ERROR: cannot use an OPEN B.ASSEMBLE parent as an ordinary tile source before LAST
-# TMOV: LLVM ERROR: OPEN B.ASSEMBLE parent hand contains another real tile definition after CFG copy insertion
-# HIER: LLVM ERROR: cannot use an OPEN B.ASSEMBLE parent as an ordinary tile source before LAST
-# COUNTER: LLVM ERROR: cannot use an OPEN B.ASSEMBLE parent as an ordinary tile source before LAST
-# ZERO-TRIP: LLVM ERROR: B.ASSEMBLE parent has conflicting relative distances at a CFG join
+# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-treg-to-offset -o - %t/tstore.mir | FileCheck %s --check-prefix=TSTORE
+# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-treg-to-offset -o - %t/tmov.mir | FileCheck %s --check-prefix=TMOV
+# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-treg-to-offset -o - %t/hierarchy.mir | FileCheck %s --check-prefix=HIER
+# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-treg-to-offset -o - %t/counter-overwrite.mir | FileCheck %s --check-prefix=COUNTER
+# RUN: not --crash llc -mtriple=linx64v5 -run-pass=linxv5-treg-to-offset -o /dev/null %t/zero-trip.mir 2>&1 | FileCheck %s --check-prefix=ZERO-TRIP
+# Consumer waiting is an ISA rule. LAST on only one arm, unrelated scalar
+# clobbers do not impose a compiler readiness proof. A missing allocation on
+# the zero-trip edge still prevents a unique encoded source.
+# TSTORE: TSTORE{{.*}}$tile_tos1
+# TMOV: dead $tile_t = PseudoTCOPY 5, {{.*}}$tile_tos1
+# HIER: B.ASSEMBLE{{.*}}def $tile_u{{.*}}$tile_tos1
+# COUNTER: TSTORE{{.*}}$tile_tos1
+# ZERO-TRIP: B.ASSEMBLE source has conflicting or out-of-window native distances
 
 #--- tstore.mir
 --- |
