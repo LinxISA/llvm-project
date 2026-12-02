@@ -46,7 +46,7 @@ body: |
   bb.3:
     successors: %bb.4, %bb.1
     liveins: $r2, $r4, $r5, $tile_u1, $tile_t1, $tile_t2
-    $tile_n1 = PseudoTCOPYDesc 2, $tile_t1, 2, 32, 2, 17, 29
+    $tile_n1 = PseudoTCOPYDesc 2, $tile_t1, 1, 32, 2, 17, 29
     $r4 = ADDI $r4, 1
     BEQ $r4, $r5, %bb.4
     PseudoBR %bb.1
@@ -87,8 +87,8 @@ body: |
   bb.3:
     successors: %bb.4, %bb.1
     liveins: $r2, $r4, $r5, $tile_u1, $tile_t1, $tile_t2
-    $tile_t1 = PseudoTCOPYDesc 2, $tile_t1, 2, 32, 2, 17, 29
-    $tile_n1 = PseudoTCOPYDesc 2, $tile_t1, 2, 32, 2, 17, 29
+    $tile_t1 = PseudoTCOPYDesc 2, $tile_t1, 1, 32, 2, 17, 29
+    $tile_n1 = PseudoTCOPYDesc 2, $tile_t1, 1, 32, 2, 17, 29
     $r4 = ADDI $r4, 1
     BEQ $r4, $r5, %bb.4
     PseudoBR %bb.1
