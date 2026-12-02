@@ -2661,11 +2661,13 @@ LinxV5AsmParser::parseSharedTID(OperandVector &Operands) {
   StringRef Str = Tok.getString();
   if (Str.empty())
     Str = Tok.getIdentifier();
-  bool Reuse = false;
-  while (Str.consume_back_insensitive(".reuse"))
-    Reuse = true;
   if (!Str.startswith_insensitive("s"))
     return MatchOperand_NoMatch;
+  bool Reuse = Str.consume_back_insensitive(".reuse");
+  if (Reuse && Str.endswith_insensitive(".reuse")) {
+    getParser().Error(S, "duplicate .reuse suffix on Shared source");
+    return MatchOperand_ParseFail;
+  }
   // Reject the retired "S#n" spelling.
   if (Str.size() > 1 && Str[1] == '#')
     return MatchOperand_NoMatch;
