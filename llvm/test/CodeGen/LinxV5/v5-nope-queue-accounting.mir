@@ -15,31 +15,26 @@
 # RUN:   -run-pass=linxv5-treg-to-offset -o - %t/ordinary-nope-pressure.mir \
 # RUN:   | FileCheck %s --check-prefix=ORDINARY-NOPE \
 # RUN:   --implicit-check-not=PseudoTCOPY
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -run-pass=linxv5-treg-to-offset -o /dev/null %t/same-reg.mir 2>&1 \
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl \
+# RUN:   -run-pass=linxv5-treg-to-offset -o - %t/same-reg.mir \
 # RUN:   | FileCheck %s --check-prefix=SAME-REG
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -run-pass=linxv5-treg-to-offset -o /dev/null %t/real-copy.mir 2>&1 \
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl \
+# RUN:   -run-pass=linxv5-treg-to-offset -o - %t/real-copy.mir \
 # RUN:   | FileCheck %s --check-prefix=REAL-COPY
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -run-pass=linxv5-treg-to-offset -o /dev/null \
-# RUN:   %t/cross-hand-parent-copy.mir 2>&1 \
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl \
+# RUN:   -run-pass=linxv5-treg-to-offset -o - \
+# RUN:   %t/cross-hand-parent-copy.mir \
 # RUN:   | FileCheck %s --check-prefix=CROSS-HAND-COPY
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -run-pass=linxv5-treg-to-offset -o /dev/null \
-# RUN:   %t/other-parent-last-spoof.mir 2>&1 \
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl \
+# RUN:   -run-pass=linxv5-treg-to-offset -o - \
+# RUN:   %t/other-parent-last-spoof.mir \
 # RUN:   | FileCheck %s --check-prefix=LAST-SPOOF
 # RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
 # RUN:   -run-pass=linxv5-treg-to-offset -o /dev/null %t/bound.mir 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=BOUND
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   \
-# RUN:   -run-pass=linxv5-treg-to-offset -o /dev/null \
-# RUN:   %t/open-before-later-last.mir 2>&1 \
-# RUN:   | FileCheck %s --check-prefix=OPEN-BEFORE-LAST
-# RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -run-pass=linxv5-treg-to-offset -o /dev/null \
-# RUN:   %t/open-before-later-last.mir 2>&1 \
+# RUN: llc -mtriple=linx64v5-unknown-linux-musl \
+# RUN:   -run-pass=linxv5-treg-to-offset -o - \
+# RUN:   %t/open-before-later-last.mir \
 # RUN:   | FileCheck %s --check-prefix=OPEN-BEFORE-LAST
 #
 # PseudoEmptyTile expands to a zero-mask NoPE and therefore does not allocate a
@@ -281,12 +276,12 @@ body:             |
     dead $tile_t15 = PseudoTCOPY 1, $tile_u1
     dead $tile_t16 = PseudoTCOPY 1, $tile_u1
     dead $tile_t2 = PseudoTCOPY 1, $tile_u1
+    INLINEASM &"BSTART.TEPL 27, 17\0AB.DATR 25, RNONE\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOT $1, $0, mask=1111, last\0AB.ASSEMBLE ${2:c}, ${3:c}, zero, 15, 1\0A", 1 /* sideeffect attdialect */, 720905 /* reguse:Tile_ABS */, $tile_t1, 720905 /* reguse:Tile_ABS */, $tile_u1, 13 /* imm */, 0, 13 /* imm */, 1
     PseudoRET
 ...
 #--- open-before-later-last.mir
-# The pre-Phase1 parent proof must reject pressure that would place another
-# real definition in an OPEN parent's hand.  The later LAST is deliberately
-# present: block-tail closure cannot authorize an earlier allocation/copy.
+# A real allocation between INIT and LAST ages the parent to T#2. This is
+# independent of consumer readiness and of whether a later LAST exists.
 --- |
   define dso_local void @open_parent_cannot_use_later_last_as_proof() {
     ret void
@@ -305,9 +300,12 @@ body:             |
     PseudoRET
 ...
 
-# SAME-REG: LLVM ERROR: OPEN B.ASSEMBLE parent register has a second real definition
-# REAL-COPY: LLVM ERROR: cannot copy an OPEN B.ASSEMBLE parent source before LAST
-# CROSS-HAND-COPY: LLVM ERROR: cannot copy an OPEN B.ASSEMBLE parent source before LAST
-# LAST-SPOOF: LLVM ERROR: cannot copy an OPEN B.ASSEMBLE parent source before LAST
-# BOUND: LLVM ERROR: B.ASSEMBLE parent relative distance exceeds the 16-entry Local tile window
-# OPEN-BEFORE-LAST: LLVM ERROR: OPEN B.ASSEMBLE parent hand contains another real tile definition after CFG copy insertion
+# SAME-REG: $tile_t = PseudoTCI_EW_SizeI
+# REAL-COPY: dead $tile_t = PseudoTCOPY 1, {{.*}}$tile_tos1
+# CROSS-HAND-COPY: dead $tile_u = PseudoTCOPY 5, {{.*}}$tile_tos1
+# LAST-SPOOF: B.ASSEMBLE{{.*}}$tile_uos1{{.*}}$tile_tos1
+# LAST-SPOOF: dead $tile_u = PseudoTCOPY 5, {{.*}}$tile_tos1
+# BOUND: B.ASSEMBLE ParentRef requires one reaching INIT allocation at a uniform in-window native distance
+# OPEN-BEFORE-LAST: B.ASSEMBLE{{.*}}def $tile_t
+# OPEN-BEFORE-LAST: dead $tile_t = PseudoTCI_EW_SizeI
+# OPEN-BEFORE-LAST: B.ASSEMBLE{{.*}}$tile_tos2
