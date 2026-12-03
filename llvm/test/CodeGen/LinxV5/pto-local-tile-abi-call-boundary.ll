@@ -47,6 +47,8 @@
 ; POSITIVE: B.IOT t#1.reuse, mask=1111, last, ->t<8KB>
 ; POSITIVE: BSTART.STD CALL, helper2048
 ; POSITIVE: BSTART.TLSU TSTORE, U32
+; POSITIVE: TLOAD.NORM {{.*}} ->t<512B>
+; POSITIVE: TSTORE.NORM {{.*}}, t#1,
 ; POSITIVE: ldi.intra
 ; POSITIVE: sdi.intra
 ; POSITIVE-LABEL: unused_result_caller:
@@ -95,6 +97,10 @@ entry:
   %c = call <2048 x i32> asm sideeffect "BSTART.TLSU TLOAD, ${2:D}\0AB.DIM zero, ${4:c}, ->lb0\0AB.DIM zero, ${5:c}, ->lb1\0AB.DIM zero, ${6:c}, ->lb2\0AB.IOT mask=1111, last, ->$0<${3:Z}>\0AB.IOR [$1], []\0A", "=@2Tr,r,i,i,i,i,i,~{memory}"(ptr @in2048, i32 25, i32 7, i32 2048, i32 1, i32 2048)
   %cr = call inreg <2048 x i32> @helper2048(<2048 x i32> %c)
   call void asm sideeffect "BSTART.TLSU TSTORE, ${2:D}\0AB.DIM zero, ${3:c}, ->lb0\0AB.DIM zero, ${4:c}, ->lb1\0AB.DIM zero, ${5:c}, ->lb2\0AB.IOT $1, mask=1111, last\0AB.IOR [$0], []\0A", "r,@2Tr,i,i,i,i,~{memory}"(ptr @out2048, <2048 x i32> %cr, i32 25, i32 2048, i32 1, i32 2048)
+  ; This 512 B Tile is loaded and stored after the final call and its result
+  ; store, so it is never live across a Local Tile ABI boundary.
+  %tile = load volatile <128 x i32>, ptr %src, align 128
+  store volatile <128 x i32> %tile, ptr %dst, align 128
   ; Ordinary vectors smaller than a Tile remain legal, even with volatile GM
   ; accesses after the last Local Tile call.
   %v = load volatile <2 x i32>, ptr %src, align 8

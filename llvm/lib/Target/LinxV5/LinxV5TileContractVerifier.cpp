@@ -209,16 +209,9 @@ static void verifyLocalTileCallBoundaries(Function &F, DominatorTree &DT) {
       }
   if (Calls.empty())
     return;
+  // Tile loads/stores are supported by normal lowering. Only values live
+  // across an actual ABI call need a preservation check.
   auto Carriers = collectTileCarriers(F);
-  for (Instruction &I : instructions(F)) {
-    if (auto *Load = dyn_cast<LoadInst>(&I)) {
-      if (Carriers.count(Load))
-        reject(F, Load, "Local Tile ABI left an unpromoted vector payload access");
-    } else if (auto *Store = dyn_cast<StoreInst>(&I)) {
-      if (Carriers.count(Store->getValueOperand()))
-        reject(F, Store, "Local Tile ABI left an unpromoted vector payload access");
-    }
-  }
   for (CallInst *Call : Calls)
     for (Value *Carrier : Carriers) {
       auto *Definition = dyn_cast<Instruction>(Carrier);
