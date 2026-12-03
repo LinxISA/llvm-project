@@ -4276,17 +4276,6 @@ public:
   llvm::Value *EmitLinxV5TLoad(const CallExpr *E);
   llvm::Value *EmitLinxV5TStore(const CallExpr *E);
   llvm::Value *EmitLinxV5ACCCVT(const CallExpr *E);
-  llvm::Value *EmitLinxV5ElementwiseTAddMasked(const CallExpr *E);
-  llvm::Value *EmitLinxV5ElementwiseTSubMasked(const CallExpr *E);
-  llvm::Value *EmitLinxV5ElementwiseTLEA(const CallExpr *E);
-  llvm::Value *EmitLinxV5TLEAForIndexedBuiltin(const Expr *Indices,
-                                                const Expr *TargetDataType,
-                                                llvm::Value *Rows,
-                                                llvm::Value *Cols);
-  llvm::Value *EmitLinxV5ElementwiseMGatherMasked(const CallExpr *E, bool Range = false);
-  llvm::Value *EmitLinxV5ElementwiseMScatterMasked(const CallExpr *E, bool Range = false);
-  llvm::Value *EmitLinxV5ElementwiseMGatherAdd(const CallExpr *E, bool Range = false);
-  llvm::Value *EmitLinxV5ElementwiseMScatterAdd(const CallExpr *E, bool Range = false);
   llvm::Value *EmitLinxV5FPArith(const CallExpr *E, llvm::Intrinsic::ID ID);
   llvm::Value *EmitLinxV5TwoSrcFloat(const CallExpr *E, llvm::Intrinsic::ID ID);
   llvm::Value *EmitLinxV5SHFL(const CallExpr *E, llvm::Intrinsic::ID ID);

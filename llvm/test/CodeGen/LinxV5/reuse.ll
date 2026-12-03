@@ -1,7 +1,7 @@
 ; RUN: split-file %s %t
 ; RUN: llc < %t/base.ll -enable-all-vector-as-tilereg=true -march=linx64v5be -O3 | FileCheck %s
 ; RUN: llc < %t/base.ll -enable-all-vector-as-tilereg=true -march=linx64v5be -O3 -linxv5-enable-reg-to-offset=false | FileCheck %s --check-prefix=ABS
-; RUN: llc < %t/base.ll -enable-all-vector-as-tilereg=true -march=linx64v5be -O3 -linxv5-enable-generic-element=true | FileCheck %s --check-prefix=GENERIC
+; RUN: llc < %t/base.ll -enable-all-vector-as-tilereg=true -march=linx64v5be -O3 | FileCheck %s --check-prefix=GENERIC
 ; RUN: llc < %t/loop.ll -enable-all-vector-as-tilereg=true -march=linx64v5be -O3 -linxv5-enable-reg-to-offset=false | FileCheck %s --check-prefix=LOOP
 
 

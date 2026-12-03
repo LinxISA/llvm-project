@@ -19,10 +19,11 @@ add_public_tablegen_target(LinxV5CommonTableGen)
 add_llvm_target(LinxV5CodeGen
   LinxV5MachineScheduler.cpp
   LinxV5AsmPrinter.cpp
-  LinxV5InlineAsmTileLifetime.cpp
+  LinxV5SharedReuseFinalize.cpp
   LinxV5ExpandPseudoInsts.cpp
   LinxV5FrameLowering.cpp
   LinxV5InstrInfo.cpp
+  LinxV5TileDimension.cpp
   LinxV5PrivateObjectPromotion.cpp
   LinxV5ScalarShareability.cpp
   LinxV5ISelDAGToDAG.cpp
@@ -46,13 +47,11 @@ add_llvm_target(LinxV5CodeGen
   LinxV5SharedCopyElim.cpp
   LinxV5EmitHeader.cpp
   LinxV5TileFixup.cpp
+  LinxV5TileContractVerifier.cpp
   LinxV5TileDefinedness.cpp
   LinxV5SIMTSpillFixup.cpp
   LinxV5StackSizeFixup.cpp
   LinxV5AnnotateControlFlow.cpp
-  LinxV5ElementwiseMask.cpp
-  LinxV5ElementRegion.cpp
-  LinxV5PEDomain.cpp
   LinxV5TileCarrierTransport.cpp
   LinxV5TargetTransformInfo.cpp
   LinxV5BaseInfo.cpp

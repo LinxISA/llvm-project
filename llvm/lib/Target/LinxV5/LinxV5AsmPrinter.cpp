@@ -64,7 +64,6 @@ class LinxV5AsmPrinter : public AsmPrinter {
   }
   const LinxV5Subtarget *STI;
   const LinxV5InstrInfo *TII;
-  unsigned CurrentTilePEDomain = LinxV5TilePEDomain::Default;
   MCRegister TilePEScratch;
 
 public:
@@ -122,9 +121,7 @@ void LinxV5AsmPrinter::EmitToStreamer(MCStreamer &S, const MCInst &Inst) {
     else if (LinxV5II::isFPInstr(II.TSFlags))
       ++NumVecFloats;
   }
-  MCInst Emitted = Res ? CInst : Inst;
-  LinxV5TilePEDomain::stamp(Emitted, CurrentTilePEDomain);
-  AsmPrinter::EmitToStreamer(*OutStreamer, Emitted);
+  AsmPrinter::EmitToStreamer(*OutStreamer, Res ? CInst : Inst);
 }
 
 MCRegister LinxV5AsmPrinter::getTilePEScratch() {
@@ -251,12 +248,6 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
                          .addOperand(TmpInst.getOperand(8))
                          .addReg(LinxV5::R0)
                          .addReg(LinxV5::R0));
-    return;
-  }
-  SmallVector<MCInst, 8> PredicateCommands;
-  if (expandPredicateScatterAdd(TmpInst, PredicateCommands)) {
-    for (const MCInst &Command : PredicateCommands)
-      EmitToStreamer(*OutStreamer, Command);
     return;
   }
   if (TmpInst.getOpcode() == LinxV5::PseudoTMOV_SizeI) {
@@ -404,15 +395,9 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
                    MCInstBuilder(LinxV5::BSTART_STD_WITHOUT_TARGET_32_FALL));
     return;
   }
-  SmallVector<MCInst> CompareCommands;
-  if (expandIndexedTLSURange(TmpInst, *TM.getMCInstrInfo(),
-                             *TM.getMCSubtargetInfo(),
-                             OutStreamer->getContext(), CompareCommands) ||
-      expandMaskedGPRCompare(TmpInst, *TM.getMCSubtargetInfo(),
-                             OutStreamer->getContext(), CompareCommands) ||
-      expandMaskedGPRTNeg(TmpInst, *TM.getMCSubtargetInfo(),
-                          OutStreamer->getContext(), CompareCommands)) {
-    for (const MCInst &Command : CompareCommands)
+  SmallVector<MCInst> Commands;
+  if (expandV5TLSU(TmpInst, OutStreamer->getContext(), Commands)) {
+    for (const MCInst &Command : Commands)
       EmitToStreamer(*OutStreamer, Command);
     return;
   }
@@ -448,40 +433,20 @@ bool LinxV5AsmPrinter::PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
                                        const char *ExtraCode, raw_ostream &OS) {
   const MachineOperand &MO = MI->getOperand(OpNo);
 
-  if (ExtraCode && ExtraCode[1] == 0 &&
-      (ExtraCode[0] == 'P' || ExtraCode[0] == 'Q')) {
-    if (!MO.isReg() ||
-        (!LinxV5::Shared_ABSRegClass.contains(MO.getReg()) &&
-         !LinxV5::TILE_SRCRegClass.contains(MO.getReg())))
-      return true;
-    StringRef Name = LinxV5InstPrinter::getRegisterName(
-        MO.getReg(), LinxV5::Shared_ABSRegClass.contains(MO.getReg())
-                         ? LinxV5::ABIRegAltName
-                         : 0);
-    bool AllocatorRetain = Name.consume_back(".reuse");
-    OS << Name;
-    if (ExtraCode[0] == 'P' || AllocatorRetain)
-      OS << ".reuse";
-    return false;
-  }
-
-  // Handle LinxV5-specific Shared modifiers before the generic printer:
-  //   %S: ordinary operand (definitions bare, inputs conservatively .reuse)
-  //   %K: one exact final-use source occurrence (bare)
-  //   %R: one exact retain source occurrence (.reuse), including a tied def
-  // MachineOperand::isKill applies to the whole INLINEASM operand, not to each
-  // textual placeholder occurrence, so it cannot safely select a bare source.
+  // SharedReuseFinalize selects the MIR alias. Explicit R forces retention;
+  // K requires a proven consuming input and must never print a reuse alias.
   if (ExtraCode && ExtraCode[1] == 0 &&
       (ExtraCode[0] == 'S' || ExtraCode[0] == 'K' || ExtraCode[0] == 'R')) {
     if (!MO.isReg() ||
-        !LinxV5::Shared_ABSRegClass.contains(MO.getReg()))
+        !LinxV5::Shared_SRCRegClass.contains(MO.getReg()))
       return true;
-    if (ExtraCode[0] == 'K' && (!MO.isUse() || MO.isDef() || !MO.isKill()))
+    if (ExtraCode[0] == 'K' && (!MO.isUse() || MO.isDef() || !MO.isKill() ||
+                                 !LinxV5::Shared_ABSRegClass.contains(MO.getReg())))
       return true;
     OS << LinxV5InstPrinter::getRegisterName(MO.getReg(),
                                              LinxV5::ABIRegAltName);
-    if (ExtraCode[0] == 'R' ||
-        (ExtraCode[0] == 'S' && MO.isUse() && !MO.isDef()))
+    if ((ExtraCode[0] == 'R' || (MO.isUse() && MO.isTied())) &&
+        LinxV5::Shared_ABSRegClass.contains(MO.getReg()))
       OS << ".reuse";
     return false;
   }
@@ -613,18 +578,6 @@ bool LinxV5AsmPrinter::runOnMachineFunction(MachineFunction &MF) {
 
 // SIMT Region for LLVM-MCA.
 void LinxV5AsmPrinter::emitFunctionBodyStart() {
-  CurrentTilePEDomain = LinxV5TilePEDomain::Default;
-  const Function &F = MF->getFunction();
-  if (F.hasFnAttribute("linx-tile-pe-domain")) {
-    StringRef Value =
-        F.getFnAttribute("linx-tile-pe-domain").getValueAsString();
-    if (Value.getAsInteger(10, CurrentTilePEDomain) ||
-        !LinxV5TilePEDomain::isNativeMask(CurrentTilePEDomain))
-      report_fatal_error("function '" + F.getName() +
-                         "' has invalid linx-tile-pe-domain; expected one of "
-                         "1,2,4,8,12,14,15");
-  }
-  getTargetStreamer().enterCompilerTilePEDomain(CurrentTilePEDomain);
   if (MF->getSubtarget<LinxV5Subtarget>().isSIMT())
     getTargetStreamer().emitRawText("# LLVM-MCA-BEGIN\n");
 }
@@ -635,8 +588,6 @@ void LinxV5AsmPrinter::emitFunctionBodyEnd() {
     getTargetStreamer().emitRawText("# LLVM-MCA-END\n");
     emitStackSizeGlobal(*MF);
   }
-  getTargetStreamer().leaveCompilerTilePEDomain();
-  CurrentTilePEDomain = LinxV5TilePEDomain::Default;
 }
 
 void LinxV5AsmPrinter::emitStartOfAsmFile(Module &M) {}

@@ -5478,31 +5478,6 @@ LValue CodeGenFunction::EmitCallExprLValue(const CallExpr *E) {
 
   llvm::Value *Pointer = RV.getScalarVal();
   if (const FunctionDecl *Callee = E->getDirectCallee()) {
-    for (const auto *Annotation : Callee->specific_attrs<AnnotateAttr>()) {
-      StringRef Contract = Annotation->getAnnotation();
-      if (!Contract.startswith("pto.element.view:v1;") &&
-          !Contract.startswith("pto.element.view:v2;"))
-        continue;
-
-      llvm::Type *OriginalType = Pointer->getType();
-      auto *OriginalPointerType = cast<llvm::PointerType>(OriginalType);
-      unsigned AddressSpace = OriginalPointerType->getAddressSpace();
-      llvm::PointerType *IntrinsicPointerType =
-          llvm::PointerType::getWithSamePointeeType(Int8PtrTy, AddressSpace);
-      llvm::Function *Intrinsic = CGM.getIntrinsic(
-          llvm::Intrinsic::ptr_annotation, IntrinsicPointerType);
-      llvm::Value *AnnotatedPointer = Pointer;
-      if (AnnotatedPointer->getType() != IntrinsicPointerType)
-        AnnotatedPointer =
-            Builder.CreateBitCast(AnnotatedPointer, IntrinsicPointerType);
-      AnnotatedPointer = EmitAnnotationCall(
-          Intrinsic, AnnotatedPointer, Contract, E->getExprLoc(), Annotation);
-      if (AnnotatedPointer->getType() != OriginalType)
-        AnnotatedPointer = Builder.CreateBitCast(AnnotatedPointer, OriginalType);
-      Pointer = AnnotatedPointer;
-      break;
-    }
-
     // pto::Tile<...>::data() returns a reference to the carrier member;
     // record the contract so boundary accesses keep the dtype and layout (see getLinxTileCarrierContract).
     if (const auto *Method = dyn_cast<CXXMethodDecl>(Callee)) {

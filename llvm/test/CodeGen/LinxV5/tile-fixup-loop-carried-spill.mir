@@ -1,5 +1,5 @@
 # RUN: llc -mtriple=linx64v5-unknown-linux-musl -run-pass=linxv5-tile-fixup \
-# RUN:   -linxv5-enable-generic-element=true %s -o - | FileCheck %s
+# RUN:   %s -o - | FileCheck %s
 
 --- |
   target triple = "linx64v5-unknown-linux-musl"

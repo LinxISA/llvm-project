@@ -1,4 +1,4 @@
-// RUN: %clang++ --target=linx64v5 -mlxbc -O2 -mllvm -linxv5-enable-generic-element=true -c %s -o %t.o
+// RUN: %clang++ --target=linx64v5 -mlxbc -O2 -c %s -o %t.o
 // RUN: llvm-objdump -d --no-show-raw-insn --disassembler-options=no-tile-macros %t.o | FileCheck %s
 
 extern "C" void opaque();

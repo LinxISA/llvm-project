@@ -1,3 +1,5 @@
+> Historical implementation notes. The element framework and the legacy ew entries described here have been retired on 0.59. See llvm/docs/PTOElementRetiredEntries.rst.
+
 # Element-if Compiler Handoff
 
 > 独立 agent 接手文档。最新状态以本文末尾为准。

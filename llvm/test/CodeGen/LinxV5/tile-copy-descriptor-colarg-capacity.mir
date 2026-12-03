@@ -1,8 +1,8 @@
 # RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -linxv5-enable-generic-element=true -run-pass=postrapseudos \
+# RUN:   -run-pass=postrapseudos \
 # RUN:   -o /dev/null %s 2>&1 | FileCheck %s
 # RUN: not --crash llc -mtriple=linx64v5-unknown-linux-musl \
-# RUN:   -linxv5-enable-generic-element=false -run-pass=postrapseudos \
+# RUN:   -run-pass=postrapseudos \
 # RUN:   -o /dev/null %s 2>&1 | FileCheck %s
 #
 # The FP16 source row fits 128 bytes; the 1 x 64 U32 index result does not.

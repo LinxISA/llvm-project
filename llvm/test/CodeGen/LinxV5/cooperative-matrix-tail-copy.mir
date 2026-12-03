@@ -1,5 +1,5 @@
 # RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -o - %s | FileCheck %s
-# RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -linxv5-enable-generic-element=true -o - %s | FileCheck %s
+# RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -o - %s | FileCheck %s
 # RUN: sed 's/zero, 32, ->lb0/zero, 64, ->lb0/' %s > %t.full.mir
 # RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=postrapseudos -o - %t.full.mir | FileCheck %s --check-prefix=FULL
 # RUN: sed 's/zero, 32, ->lb0/zero, 33, ->lb0/' %s > %t.partial.mir

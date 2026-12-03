@@ -13142,13 +13142,6 @@ private:
   bool CheckLinxV5BuiltinBLKCall(CallExpr *TheCall);
   bool CheckLinxV5BuiltinBLKMXCall(CallExpr *TheCall);
   bool CheckLinxV5BuiltinBLKACCCVT(CallExpr *TheCall);
-  bool CheckLinxV5BuiltinElementwiseTAddMasked(CallExpr *TheCall);
-  bool CheckLinxV5BuiltinElementwiseTSubMasked(CallExpr *TheCall);
-  bool CheckLinxV5BuiltinElementwiseTLEA(CallExpr *TheCall);
-  bool CheckLinxV5BuiltinElementwiseMGatherMasked(CallExpr *TheCall, bool Range = false);
-  bool CheckLinxV5BuiltinElementwiseMScatterMasked(CallExpr *TheCall, bool Range = false);
-  bool CheckLinxV5BuiltinElementwiseMGatherAdd(CallExpr *TheCall, bool Range = false);
-  bool CheckLinxV5BuiltinElementwiseMScatterAdd(CallExpr *TheCall, bool Range = false);
   bool CheckLinxV5BuiltinFPArith(CallExpr *TheCall);
   bool CheckLinxV5BuiltinSHFL(CallExpr *TheCall);
   bool CheckLinxV5BuiltinFunctionCall(const TargetInfo &TI, unsigned BuiltinID,

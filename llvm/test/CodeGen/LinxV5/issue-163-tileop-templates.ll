@@ -1,6 +1,6 @@
 ; RUN: llc -mtriple=linx64v5 -O2 -enable-all-vector-as-tilereg=true -o - %s | FileCheck %s --check-prefix=ASM
 ; RUN: llc -mtriple=linx64v5 -O2 -enable-all-vector-as-tilereg=true -filetype=obj -o %t.o %s
-; RUN: llc -mtriple=linx64v5 -O2 -enable-all-vector-as-tilereg=true -linxv5-enable-generic-element=true -filetype=obj -o %t.generic.o %s
+; RUN: llc -mtriple=linx64v5 -O2 -enable-all-vector-as-tilereg=true -filetype=obj -o %t.generic.o %s
 ; RUN: llvm-objdump -d --disassembler-options=no-tile-macros %t.o | FileCheck %s --check-prefix=OBJ
 ; RUN: llvm-objdump -d --disassembler-options=no-tile-macros %t.generic.o | FileCheck %s --check-prefix=OBJ
 ;

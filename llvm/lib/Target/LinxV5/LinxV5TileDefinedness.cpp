@@ -20,6 +20,52 @@
 
 using namespace llvm;
 namespace {
+enum class UndefPublication { Unsupported, Sequence, Broadcast, Load };
+
+// Keep the TCI and TEXPANDS ISA type sets independent. A storage type is
+// not necessarily a legal arithmetic/broadcast operation type.
+static UndefPublication getUndefPublication(const LinxV5::TileDescriptor &D) {
+  using namespace LinxV5Op;
+  switch (D.DataType) {
+  case S16:
+  case U16:
+  case S32:
+  case U32:
+  case S64:
+  case U64:
+    // The RowMajor TCI encoding only accepts a single row.
+    return D.Layout == ArgFormat::NORM && D.ValidRow != 1
+               ? UndefPublication::Broadcast
+               : UndefPublication::Sequence;
+  case FP64:
+  case FP32:
+  case TF32:
+  case HF32:
+  case FP16:
+  case BF16:
+  case e4m3:
+  case e5m2:
+  case S8:
+  case U8:
+    return UndefPublication::Broadcast;
+  case HiF8:
+  case e3m2:
+  case e2m3:
+  case e2m1x2:
+  case e1m2x2:
+  case e8m0:
+  case e6m2:
+  case S4x2:
+  case U4x2:
+    return UndefPublication::Load;
+  case HiF4x2:
+    return D.Layout == ArgFormat::NORM ? UndefPublication::Load
+                                       : UndefPublication::Unsupported;
+  default:
+    return UndefPublication::Unsupported;
+  }
+}
+
 class LinxV5TileDefinedness : public MachineFunctionPass {
 public:
   static char ID;
@@ -87,15 +133,17 @@ public:
            D.Layout != LinxV5Op::ArgFormat::CUBE_M16 &&
            D.Layout != LinxV5Op::ArgFormat::CUBE_M32))
         continue;
+      UndefPublication Publication = getUndefPublication(D);
+      if (Publication == UndefPublication::Unsupported)
+        continue;
       Register Target = Seed->getOperand(0).getReg();
       Register Published = MRI.getRegClass(Target) == &LinxV5::Tile_ABS_CGRegClass
                                ? MRI.createVirtualRegister(&LinxV5::Tile_ABSRegClass)
                                : Target;
-      // Packed FP4 has no scalar broadcast encoding. Load an all-zero raw
-      // payload with its original dtype and layout instead. The constant is
-      // immutable and shared by all PEs; no runtime/model changes are needed.
-      if (D.DataType == LinxV5Op::DataType::e2m1x2 ||
-          D.DataType == LinxV5Op::DataType::e1m2x2) {
+      // Types outside both instruction white lists use a raw zero encoding
+      // loaded with the original dtype and layout. For E8M0 this encoding is
+      // a valid nonzero number; undef does not require a numeric zero.
+      if (Publication == UndefPublication::Load) {
         uint64_t Bytes = LinxV5SizeCode::bytesForSizeCode(D.SizeCode);
         auto *Payload = ConstantAggregateZero::get(
             ArrayType::get(Type::getInt8Ty(MF.getFunction().getContext()), Bytes));
@@ -115,8 +163,9 @@ public:
             .addReg(Hi)
             .addSym(Label, LinxV5II::MO_TPCREL_LO);
         const auto *LinxTII = static_cast<const LinxV5InstrInfo *>(TII);
-        LinxTII->movImm(MBB, Position, DL, Stride,
-                       (uint64_t(D.PhysicalCol) * 4 + 7) / 8);
+        unsigned ElementBits = LinxV5::getTileDataTypeBits(D.DataType);
+        uint64_t StrideBytes = (uint64_t(D.PhysicalCol) * ElementBits + 7) / 8;
+        LinxTII->movImm(MBB, Position, DL, Stride, StrideBytes);
         unsigned Layout = D.Layout == LinxV5Op::ArgFormat::CUBE_M32
                               ? LinxV5Op::ArgFormat::ND2M32
                           : D.Layout == LinxV5Op::ArgFormat::CUBE_M16
@@ -145,13 +194,7 @@ public:
       // TCI only generates integer sequences. A floating undef may choose
       // zero too, but must publish it with a typed scalar broadcast rather
       // than an illegal floating TCI. Keep the complete storage descriptor.
-      const bool IntegerSequence =
-          D.DataType == LinxV5Op::DataType::S16 ||
-          D.DataType == LinxV5Op::DataType::U16 ||
-          D.DataType == LinxV5Op::DataType::S32 ||
-          D.DataType == LinxV5Op::DataType::U32 ||
-          D.DataType == LinxV5Op::DataType::S64 ||
-          D.DataType == LinxV5Op::DataType::U64;
+      const bool IntegerSequence = Publication == UndefPublication::Sequence;
       auto Publish = BuildMI(
           *Seed->getParent(), Seed->getIterator(), Seed->getDebugLoc(),
           TII->get(IntegerSequence ? LinxV5::PseudoTCI_EW_Row_SizeI

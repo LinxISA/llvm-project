@@ -1,49 +1,83 @@
-# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-inline-asm-tile-lifetime %s -o - | FileCheck %s
+# RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=linxv5-shared-reuse-finalize %s -o - | FileCheck %s
 
 # CHECK-LABEL: name: local_repeated
-# CHECK: B.IOT ${0:P}, mask=1111, last
-# CHECK-SAME: B.IOT ${0:Q}, mask=1111, last
+# CHECK: B.IOT $0, mask=1111
 # CHECK-LABEL: name: local_duplicate
-# CHECK: B.IOT ${0:P}, ${1:P}, mask=1111, last
+# CHECK: $tile_t1
 # CHECK-LABEL: name: loop_liveout
-# CHECK: B.IOS ${0:P}, mask=1111
-# CHECK: B.IOS ${0:Q}, mask=1111
+# CHECK: $shared_s0_ru
+# CHECK: killed $shared_s0
 # CHECK-LABEL: name: branch_liveout
-# CHECK: B.IOS ${0:P}, mask=1111
-# CHECK: B.IOS ${0:Q}, mask=1111
-# CHECK: B.IOS ${0:Q}, mask=1111
+# CHECK: $shared_s0_ru
+# CHECK: killed $shared_s0
+# CHECK: killed $shared_s0
 # CHECK-LABEL: name: tied_definition
-# CHECK: B.IOS ${0:R}, mask=1111
+# CHECK: $shared_s0(tied-def 3)
 # CHECK-LABEL: name: shared_copy_escape
-# CHECK: B.IOS ${0:P}, mask=1111
+# CHECK: $shared_s0_ru
 # CHECK-LABEL: name: literal_source
-# CHECK: B.IOS ${0:P}, mask=1111
-# CHECK-LABEL: name: partial_domain
-# CHECK: B.IOS ${0:P}, mask=1111
+# CHECK: $shared_s0_ru
+# CHECK-LABEL: name: literal_partial_mask
+# CHECK: B.IOS ${0:S}, mask=0001
+# CHECK-SAME: $shared_s0_ru
 # CHECK-LABEL: name: hidden_later_source
-# CHECK: B.IOS ${0:P}, mask=1111
-# CHECK: B.IOS S0, mask=1111
+# CHECK: $shared_s0_ru
 # CHECK-LABEL: name: constant_mask
-# CHECK: B.IOS ${0:Q}, mask=1111
-# CHECK-NOT: .elseif
+# CHECK: .elseif
+# CHECK-SAME: killed $shared_s0,
 # CHECK-LABEL: name: constant_partial_mask
-# CHECK: B.IOS ${0:P}, mask=0001
-# CHECK-NOT: .elseif
+# CHECK: $shared_s0_ru
 # CHECK-LABEL: name: nested_else
-# CHECK: B.IOS ${0:Q}, mask=1111
-# CHECK-NOT: .else
+# CHECK: killed $shared_s0,
 # CHECK-LABEL: name: unresolved_condition
-# CHECK: .if ${1:c} == 15
-# CHECK-SAME: B.IOS ${0:S}, mask=1111
+# CHECK: $shared_s0_ru
 # CHECK-LABEL: name: malformed_condition
-# CHECK: .if 1 == 1
-# CHECK-SAME: B.IOS ${0:S}, mask=1111
+# CHECK: $shared_s0_ru
 # CHECK-LABEL: name: exclusive_arms
-# CHECK: B.IOS ${0:Q}, mask=1111
-# CHECK-NOT: .else
+# CHECK: killed $shared_s0
 # CHECK-LABEL: name: octal_condition
-# CHECK: .if 010 == 10
-# CHECK-SAME: B.IOS ${0:S}, mask=1111
+# CHECK: $shared_s0_ru
+
+# CHECK-LABEL: name: redefined_slot
+# CHECK: killed $shared_s0
+# CHECK: killed $shared_s0
+# CHECK-LABEL: name: partial_definition
+# CHECK: $shared_s0_ru
+# CHECK-LABEL: name: literal_s37
+# CHECK: $shared_s0_ru
+# CHECK-LABEL: name: partial_then_full
+# CHECK: $shared_s0_ru
+# CHECK: killed $shared_s0
+# CHECK-LABEL: name: preexisting_retain
+# CHECK: $shared_s0_ru
+# CHECK-LABEL: name: duplicate_inputs
+# CHECK: $shared_s0_ru
+# CHECK-LABEL: name: generated_partial_definition
+# CHECK: $shared_s0_ru
+# CHECK: $shared_s0_ru
+# CHECK-LABEL: name: mixed_generated
+# CHECK: $shared_s0_ru, 15, 1{{$}}
+# CHECK: killed $shared_s0
+# CHECK-LABEL: name: inactive_definition
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: unresolved_definition
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: conditional_partial_definition
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: conditional_single_pe_publish
+# CHECK: def $shared_s0,
+# CHECK: $shared_s0_ru{{$}}
+# CHECK: killed $shared_s0{{$}}
+# CHECK-LABEL: name: mismatched_publish_masks
+# CHECK: def $shared_s0,
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: multi_pe_publish_without_assemble
+# CHECK: def $shared_s0,
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: canonical_tmov_partial_read
+# CHECK: $shared_s0_ru{{$}}
+# CHECK-LABEL: name: canonical_tmov_subview
+# CHECK: $shared_s0_ru{{$}}
 
 --- |
   define void @local_repeated() { ret void }
@@ -53,7 +87,7 @@
   define void @tied_definition() { ret void }
   define void @shared_copy_escape() { ret void }
   define void @literal_source() { ret void }
-  define void @partial_domain() "linx-tile-pe-domain"="1" { ret void }
+  define void @literal_partial_mask() { ret void }
   define void @hidden_later_source() { ret void }
   define void @constant_mask() { ret void }
   define void @constant_partial_mask() { ret void }
@@ -62,6 +96,22 @@
   define void @malformed_condition() { ret void }
   define void @exclusive_arms() { ret void }
   define void @octal_condition() { ret void }
+  define void @redefined_slot() { ret void }
+  define void @partial_definition() { ret void }
+  define void @literal_s37() { ret void }
+  define void @partial_then_full() { ret void }
+  define void @preexisting_retain() { ret void }
+  define void @duplicate_inputs() { ret void }
+  define void @generated_partial_definition() { ret void }
+  define void @mixed_generated() { ret void }
+  define void @inactive_definition() { ret void }
+  define void @unresolved_definition() { ret void }
+  define void @conditional_partial_definition() { ret void }
+  define void @conditional_single_pe_publish() { ret void }
+  define void @mismatched_publish_masks() { ret void }
+  define void @multi_pe_publish_without_assemble() { ret void }
+  define void @canonical_tmov_partial_read() { ret void }
+  define void @canonical_tmov_subview() { ret void }
 ...
 ---
 name: local_repeated
@@ -92,12 +142,12 @@ body: |
   bb.1:
     successors: %bb.1, %bb.2
     liveins: $shared_s0, $r2
-    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 4194313, $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
     BEQ $r2, $r0, %bb.1
     PseudoBR %bb.2
   bb.2:
     liveins: $shared_s0
-    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 4194313, $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
     PseudoRET
 ...
 ---
@@ -107,16 +157,16 @@ body: |
   bb.0:
     successors: %bb.1, %bb.2
     liveins: $shared_s0, $r2
-    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 4194313, $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
     BEQ $r2, $r0, %bb.2
     PseudoBR %bb.1
   bb.1:
     liveins: $shared_s0
-    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 4194313, $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
     PseudoRET
   bb.2:
     liveins: $shared_s0
-    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 4194313, $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
     PseudoRET
 ...
 ---
@@ -125,7 +175,7 @@ tracksRegLiveness: true
 body: |
   bb.0:
     liveins: $shared_s0
-    INLINEASM &"B.IOS ${0:R}, mask=1111", 1, 4194314, def $shared_s0, 2147483657, $shared_s0(tied-def 3)
+    INLINEASM &"B.IOS ${0:R}, mask=1111", 1, 720906, def $shared_s0, 2147483657, $shared_s0(tied-def 3)
     PseudoRET
 ...
 ---
@@ -149,12 +199,12 @@ body: |
     PseudoRET
 ...
 ---
-name: partial_domain
+name: literal_partial_mask
 tracksRegLiveness: true
 body: |
   bb.0:
     liveins: $shared_s0
-    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=0001", 1, 720905, $shared_s0
     PseudoRET
 ...
 ---
@@ -228,5 +278,165 @@ body: |
   bb.0:
     liveins: $shared_s0
     INLINEASM &".if 010 == 10\0AB.IOS ${0:S}, mask=1111\0A.else\0AB.IOS ${0:S}, mask=0001\0A.endif", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: redefined_slot
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &"B.IOS mask=1111, ->${0:S}<128B>", 1, 720906, def $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: partial_definition
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &"B.IOS mask=0001, ->${0:S}<128B>", 1, 720906, def $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: literal_s37
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &"B.IOS S37, mask=1111", 1
+    PseudoRET
+...
+---
+name: partial_then_full
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=0001", 1, 720905, $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: preexisting_retain
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0_ru
+    PseudoRET
+...
+---
+name: duplicate_inputs
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, ${1:S}, mask=1111", 1, 720905, $shared_s0, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: generated_partial_definition
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0, $tile_t1
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    $shared_s0 = PseudoV5SharedL2S 2, 3, 12, 1, $tile_t1
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: mixed_generated
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    $tile_t = PseudoV5SharedS2L 1, 3, $shared_s0, 15, 1
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: inactive_definition
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &".if ${1:c} == 15\0AB.IOS mask=1111, ->${0:S}<128B>\0A.endif", 1, 720906, def $shared_s0, 13, 0
+    PseudoRET
+...
+---
+name: unresolved_definition
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &".if 14 + 1 == 15\0AB.IOS mask=1111, ->${0:S}<128B>\0A.endif", 1, 720906, def $shared_s0
+    PseudoRET
+...
+---
+name: conditional_partial_definition
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &".if ${1:c} == 1\0AB.IOS mask=0001, ->${0:S}<128B>\0A.elseif ${1:c} == 15\0AB.IOS mask=1111, ->${0:S}<128B>\0A.endif", 1, 720906, def $shared_s0, 13, 1
+    PseudoRET
+...
+---
+name: conditional_single_pe_publish
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $tile_t1
+    INLINEASM &"BSTART.TLSU TMOV.L2S.PUBLISH, FP32\0A.if ${2:c} == 1\0AB.IOS mask=0001, ->${0:S}<128B>\0AB.IOT $1, mask=0001, last\0A.else\0AB.IOS mask=1111, ->${0:S}<128B>\0AB.IOT $1, mask=1111, last\0A.endif", 1, 655370, def $shared_s0, 720905, $tile_t1, 13, 1
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: mismatched_publish_masks
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $tile_t1
+    INLINEASM &"BSTART.TMOV FP32\0AB.IOS mask=0001, ->${0:S}<128B>\0AB.IOT $1, mask=0010, last", 1, 655370, def $shared_s0, 720905, $tile_t1
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: multi_pe_publish_without_assemble
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $tile_t1
+    INLINEASM &"BSTART.TMOV FP32\0AB.IOS mask=1111, ->${0:S}<128B>\0AB.IOT $1, mask=1111, last", 1, 655370, def $shared_s0, 720905, $tile_t1
+    INLINEASM &"B.IOS ${0:S}, mask=1111", 1, 720905, $shared_s0
+    PseudoRET
+...
+---
+name: canonical_tmov_partial_read
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"BSTART.TMOV DTYPE_NONE\0AB.DATR ND2M32, DTYPE_NONE, Zero\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOS ${1:S}, mask=0001\0AB.IOT mask=0001, last, ->$0<512B>", 1, 720906, def $tile_t1, 655369, $shared_s0
+    PseudoRET
+...
+---
+name: canonical_tmov_subview
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    INLINEASM &"BSTART.TMOV DTYPE_NONE\0AB.DATR ND2M32, DTYPE_NONE, Zero\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOS ${1:S}, mask=1111\0AB.SUBVIEW 0, zero, 0, 3\0AB.IOT mask=1111, last, ->$0<512B>", 1, 720906, def $tile_t1, 655369, $shared_s0
     PseudoRET
 ...
