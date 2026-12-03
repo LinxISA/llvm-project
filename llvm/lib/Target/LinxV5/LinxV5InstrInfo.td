@@ -3797,6 +3797,7 @@ class PseudoMTClImpl<dag outs, dag ins> : PseudoTileOplImpl<outs, ins> {
 def PseudoTLOAD_noDsrc_noDdst : PseudoMTClImpl<(outs TILE_DstWithArrow:$DstTile),
   (ins GPRPlusImm:$RegM, PlusImm17:$immM, GPRPlusImm:$RegN, PlusImm17:$immN, GPRPlusImm:$RegK, PlusImm17:$immK, BstartDataType:$DataType,
   TileSizeWithBracket:$TileSize, BArgFormat:$Layout, PadValue:$PadValue, GPRList:$List)> {
+    let mayLoad = 1;
     let AsmString = "TLOAD.$Layout\t<LB0: $RegM$immM, LB1: $RegN$immN, LB2: $RegK$immK, ${DataType}, ${PadValue}>" #"\t[$List], $DstTile$TileSize";
 }
 

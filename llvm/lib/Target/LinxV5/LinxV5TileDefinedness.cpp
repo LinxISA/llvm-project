@@ -8,11 +8,15 @@
 #include "MCTargetDesc/LinxV5BaseInfo.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/CodeGen/MachineConstantPool.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/InitializePasses.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/MC/MCContext.h"
 
 using namespace llvm;
 namespace {
@@ -87,6 +91,57 @@ public:
       Register Published = MRI.getRegClass(Target) == &LinxV5::Tile_ABS_CGRegClass
                                ? MRI.createVirtualRegister(&LinxV5::Tile_ABSRegClass)
                                : Target;
+      // Packed FP4 has no scalar broadcast encoding. Load an all-zero raw
+      // payload with its original dtype and layout instead. The constant is
+      // immutable and shared by all PEs; no runtime/model changes are needed.
+      if (D.DataType == LinxV5Op::DataType::e2m1x2 ||
+          D.DataType == LinxV5Op::DataType::e1m2x2) {
+        uint64_t Bytes = LinxV5SizeCode::bytesForSizeCode(D.SizeCode);
+        auto *Payload = ConstantAggregateZero::get(
+            ArrayType::get(Type::getInt8Ty(MF.getFunction().getContext()), Bytes));
+        unsigned Pool =
+            MF.getConstantPool()->getConstantPoolIndex(Payload, Align(32));
+        MCSymbol *Label = MF.getContext().createTempSymbol();
+        Register Hi = MRI.createVirtualRegister(&LinxV5::MixedGPRNoRARegClass);
+        Register Address = MRI.createVirtualRegister(&LinxV5::GRRegClass);
+        Register Stride = MRI.createVirtualRegister(&LinxV5::GRRegClass);
+        auto &MBB = *Seed->getParent();
+        auto Position = Seed->getIterator();
+        const auto &DL = Seed->getDebugLoc();
+        BuildMI(MBB, Position, DL, TII->get(LinxV5::PseudoADDTPC_HI), Hi)
+            .addSym(Label)
+            .addConstantPoolIndex(Pool, 0, LinxV5II::MO_TPCREL_HI);
+        BuildMI(MBB, Position, DL, TII->get(LinxV5::ADDI), Address)
+            .addReg(Hi)
+            .addSym(Label, LinxV5II::MO_TPCREL_LO);
+        const auto *LinxTII = static_cast<const LinxV5InstrInfo *>(TII);
+        LinxTII->movImm(MBB, Position, DL, Stride,
+                       (uint64_t(D.PhysicalCol) * 4 + 7) / 8);
+        unsigned Layout = D.Layout == LinxV5Op::ArgFormat::CUBE_M32
+                              ? LinxV5Op::ArgFormat::ND2M32
+                          : D.Layout == LinxV5Op::ArgFormat::CUBE_M16
+                              ? LinxV5Op::ArgFormat::ND2M16
+                              : LinxV5Op::ArgFormat::NORM;
+        BuildMI(MBB, Position, DL,
+                TII->get(LinxV5::PseudoTLOAD_noDsrc_noDdst), Published)
+            .addReg(LinxV5::R0).addImm(D.ValidCol)
+            .addReg(LinxV5::R0).addImm(D.ValidRow)
+            .addReg(LinxV5::R0)
+            .addImm(Layout == LinxV5Op::ArgFormat::NORM ? D.PhysicalCol : 1)
+            .addImm(D.DataType).addImm(D.SizeCode).addImm(Layout)
+            .addImm(LinxV5Op::PadValue::Zero)
+            .addReg(Address).addReg(Stride)
+            .addMemOperand(MF.getMachineMemOperand(
+                MachinePointerInfo::getConstantPool(MF),
+                MachineMemOperand::MOLoad | MachineMemOperand::MOInvariant,
+                Bytes, Align(32)));
+        if (Published != Target)
+          BuildMI(MBB, Position, DL, TII->get(TargetOpcode::COPY), Target)
+              .addReg(Published);
+        Seed->eraseFromParent();
+        Changed = true;
+        continue;
+      }
       // TCI only generates integer sequences. A floating undef may choose
       // zero too, but must publish it with a typed scalar broadcast rather
       // than an illegal floating TCI. Keep the complete storage descriptor.
