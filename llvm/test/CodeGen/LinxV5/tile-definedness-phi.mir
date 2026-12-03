@@ -3,11 +3,11 @@
   define void @typed_phi() { ret void }
   define void @integer_phi() { ret void }
   define void @half_phi() { ret void }
+  define void @unknown_seed() { ret void }
+  define void @conflicting_phi() { ret void }
   define void @s8_phi() { ret void }
   define void @u8_phi() { ret void }
   define void @integer_row_phi() { ret void }
-  define void @unknown_seed() { ret void }
-  define void @conflicting_phi() { ret void }
 ...
 ---
 name: typed_phi
