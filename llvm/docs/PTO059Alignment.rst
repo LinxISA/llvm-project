@@ -12,6 +12,10 @@ compiler implements every instruction or that a published release is certified.
 Implementation and validation status
 ------------------------------------
 
+The validation counts below are historical snapshots from before issue #195.
+The Linx element-region framework has since been removed; see
+``PTOElementFor.rst`` for the current interface boundary.
+
 L1 is a compatibility migration, not strict grammar replacement. The source
 projection, header mapping and 24 atomic TSTORE forms are checked; historical
 TEPL Layout, TCVT and MX emitter alternatives remain intentionally visible.
@@ -97,19 +101,11 @@ responsibilities; compilation does not establish their correctness.
 Predicate and calling-ABI boundaries
 -----------------------------------
 
-The GPR-predicate element path and experimental PredicateCell element path
-are distinct. PredicateCell atomic-add, unordered scatter, VP scatter and
-floating negation remain rejected by the element legalizer. Direct native
-PredicateTile indexed TLSU intrinsics are available separately; they do not
-implicitly make arbitrary scalar element effects legal. Rejection must not
-be replaced with unmasked memory accesses or speculative side effects.
-
-The Local Tile ``linx-local-tile-abi`` is restricted to its explicit U32 NORM
-profiles and markers. It is not a general SharedTile ABI. Shared handles must
-remain in Shared-aware SSA lifetimes; ordinary stack spills, GPR copies and
-ordinary C++ parameter/return transport are not supported. Noinline typed-view
-helpers require a separate storage/alias/lifetime contract. See
-``PTOElementHelpers.rst`` for the current inlining requirements.
+Element-region conversion and its helper ABI promotion have been retired.
+Explicit native PredicateTile/GPR-mask instructions remain independently
+available and enforce their instruction contracts. The explicit Local Tile
+``linx-local-tile-abi`` remains restricted to its validated U32 NORM profiles;
+it is not a general SharedTile ABI. See ``PTOElementHelpers.rst``.
 
 ELF identity admission
 ----------------------

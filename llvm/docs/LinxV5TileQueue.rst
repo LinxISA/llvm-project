@@ -6,12 +6,10 @@ They preserve capacity, backing type, layout, physical columns, completed
 valid rows and columns, and predicate basis where applicable. A clock-hand
 name or vector size alone is not a complete descriptor.
 
-These requirements apply to ordinary TileOP code as well as generic element
-code. They do not depend on ``-linxv5-enable-generic-element``. Before
-rewriting allocated registers to relative queue offsets, the backend snapshots
-descriptor-bearing identities and checks the source generation and its age
-on incoming CFG edges. A queue-alignment filler publishes a real copy of a
-closed value, not a zero-mask no-op.
+These requirements apply to ordinary explicit TileOP code. Descriptor and
+incoming-edge checks, source generations, and relative register ages are
+physical lifetime responsibilities independent of any source language region.
+A queue-alignment filler publishes a real copy of a closed value.
 
 When a live-out reordering attempt fails, its retry drains only the remaining
 live values. Replaying the old queue's holes can reproduce the same failed

@@ -1,38 +1,36 @@
-Element-region helper and predicate materialization limits
-========================================================
+Explicit Tile helpers and migration
+===================================
 
-An unsigned 32-bit result of a scalar comparison in an admitted 32- or
-64-element region is materialized with GPR-predicate ``TSEL`` selecting
-integer one or zero. This is a boolean-to-integer conversion, not an
-integer address-index extension. The predicate is evaluated only in the
-region's active domain; inactive values do not become unmasked memory
-accesses.
+Helpers must pass explicit Tile values, masks and dependencies using supported
+instruction interfaces. Inlining can simplify ordinary carrier transport, but
+does not establish an element region or recover a typed element view. LLVM no
+longer specializes helper calls to prove element-region ownership or aliasing.
 
-Factoring a typed element loop into a helper currently requires inlining
-that helper into the function owning its local Tile storage. Use
-``__attribute__((always_inline)) inline`` for such helpers, and keep the
-typed view and element pragma together inside the helper. Region ownership
-is specialized per inlined loop instance. Tile producers must dominate
-the region, and final typed publications must precede their consumers.
+Ordinary Tile carrier transport, private-object promotion, inline-assembly
+lifetime protection, physical descriptor checks, clockhands allocation and
+relative offset generation remain. The explicit ``linx-local-tile-abi`` contract
+is retained with its signature/descriptor validation and live-carrier rejection.
+The removed LocalTileABIPromotion implementation depended exclusively on
+``pto.element.view:v2`` and has no independent caller; it is not retained.
+Shared handles still require their supported Shared-aware lifetime interfaces.
 
-A ``noinline`` helper accepting Tile references does not establish distinct
-local backing storage: references may alias, and separate calls do not
-prove a callee's parameter storage, alignment, size, or publication lifetime.
-The current compiler rejects accessed reference-backed views rather than
-assuming those properties. Supporting this requires a separate interprocedural
-Tile storage/ABI contract; removing the local-allocation check is not safe.
+Workspace caller inventory
+--------------------------
 
-Ordinary Tile loads and element loops are not categorically incompatible.
-Raw vector loads must be promoted to typed Tile publications before region
-legalization; a remaining vector memory operation inside a region is not an
-admitted scalar predicated access. Loop bounds, single-latch structure and
-supported recurrence rules still apply after inlining.
+The adjacent 0.59 TileOP library retires TPARTELEMENT and view-only capability
+macros and both experimental predicate::atomic_add adapters. Independent
+storage, partition, assembly and mask APIs remain. The entry inventory and
+release order are in ``PTOElementRetiredEntries.rst``. Hierarchical
+loads and participant-mask examples use explicit Tile instructions. Its old
+pragma assembly fixture is covered by the existing explicit hierarchy fixture.
 
-Experimental PredicateCell options and 128/256/512-element typed integer
-views from PR #146 are separate features, not implied by this conversion
-support. They are integrated on the ``0.59`` branch; their absence on the
-stable mainline does not establish an ISA violation. On ``0.59``, predicate
-materialization uses Tile-predicate ``TSEL`` when the PredicateCell path is
-selected, and GPR-predicate ``TSEL`` otherwise.
-The full hash fixture and simulator timing require their pinned compiler,
-API, model, and data inputs; compile-only regressions are not runtime evidence.
+In the adjacent 0.59 SuperNPUBench tree, the hashtable element and SoA-wide
+reference kernels and the SIMT-style transpose reference used the retired
+framework. This repository is outside the current change scope and remains
+unmodified. Its maintainers must migrate those callers before building with
+the updated compiler and TileOP library. The hashtable directory provides
+independent TileOP masked/adaptive implementations; the transpose directory
+provides ``transpose_nd_v3_2_1.hpp``. Their layout, guard and tail contracts
+require separate review before migration. Archived evaluation sources under
+``eval/`` remain historical records; the updated compiler rejects their old
+pragma syntax when they are recompiled.

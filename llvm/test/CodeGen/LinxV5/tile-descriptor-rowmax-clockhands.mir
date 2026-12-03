@@ -1,4 +1,4 @@
-# RUN: llc -mtriple=linx64v5 -linxv5-enable-generic-element=true \
+# RUN: llc -mtriple=linx64v5 \
 # RUN:   -run-pass=linxv5-clockhands -o - %s \
 # RUN:   | FileCheck %s
 #

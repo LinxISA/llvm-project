@@ -346,7 +346,7 @@ public:
       }
     } while (Changed);
     SmallVector<MachineOperand *, 32> Retained;
-    bool Conservative = EnableGenericElement;
+    bool Conservative = false;
     // Opaque assembly and calls can hide architectural Shared slot accesses.
     for (MachineBasicBlock &B : MF)
       for (MachineInstr &MI : B) {

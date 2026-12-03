@@ -250,12 +250,6 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
                          .addReg(LinxV5::R0));
     return;
   }
-  SmallVector<MCInst, 8> PredicateCommands;
-  if (expandPredicateScatterAdd(TmpInst, PredicateCommands)) {
-    for (const MCInst &Command : PredicateCommands)
-      EmitToStreamer(*OutStreamer, Command);
-    return;
-  }
   if (TmpInst.getOpcode() == LinxV5::PseudoTMOV_SizeI) {
     // Runtime-dimension descriptor copy. PseudoTMOV_SizeI belongs to the
     // historical C-call pseudo family, whose generic expansion selects a
@@ -401,16 +395,9 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
                    MCInstBuilder(LinxV5::BSTART_STD_WITHOUT_TARGET_32_FALL));
     return;
   }
-  SmallVector<MCInst> CompareCommands;
-  if (expandV5TLSU(TmpInst, OutStreamer->getContext(), CompareCommands) ||
-      expandIndexedTLSURange(TmpInst, *TM.getMCInstrInfo(),
-                             *TM.getMCSubtargetInfo(),
-                             OutStreamer->getContext(), CompareCommands) ||
-      expandMaskedGPRCompare(TmpInst, *TM.getMCSubtargetInfo(),
-                             OutStreamer->getContext(), CompareCommands) ||
-      expandMaskedGPRTNeg(TmpInst, *TM.getMCSubtargetInfo(),
-                          OutStreamer->getContext(), CompareCommands)) {
-    for (const MCInst &Command : CompareCommands)
+  SmallVector<MCInst> Commands;
+  if (expandV5TLSU(TmpInst, OutStreamer->getContext(), Commands)) {
+    for (const MCInst &Command : Commands)
       EmitToStreamer(*OutStreamer, Command);
     return;
   }

@@ -7,13 +7,11 @@
 #include "LinxV5.h"
 #include "LinxV5TargetMachine.h"
 #include "llvm/Analysis/ConstantFolding.h"
-#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/AtomicExpandUtils.h"
 #include "llvm/IR/DiagnosticInfo.h"
-#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
@@ -64,9 +62,8 @@ INITIALIZE_PASS_END(LinxV5ScalarShareability, "linxv5-scalar-shareability",
 // calls (including nocapture Tile intrinsics), returns and inline asm all make
 // an alloca potentially shared. This deliberately uses no byte-range AA: one
 // object can be reached through GEP/PHI/select at several Tile request ranges.
-static bool
-isPrivateObject(Value *P, SmallDenseMap<const Value *, bool, 8> &Cache,
-                const SmallPtrSetImpl<const BasicBlock *> &TileBlocks) {
+static bool isPrivateObject(Value *P,
+                            SmallDenseMap<const Value *, bool, 8> &Cache) {
   const Value *Object = getUnderlyingObject(P);
   auto *Allocation = dyn_cast<AllocaInst>(Object);
   if (!Allocation)
@@ -83,11 +80,6 @@ isPrivateObject(Value *P, SmallDenseMap<const Value *, bool, 8> &Cache,
       if (!Seen.insert(V).second)
         continue;
       for (const User *U : V->users()) {
-        if (auto *I = dyn_cast<Instruction>(U))
-          if (TileBlocks.contains(I->getParent())) {
-            Private = false;
-            break;
-          }
         if (auto *C = dyn_cast<CallBase>(U)) {
           if (isa<MemIntrinsic>(C) ||
               (C->getCalledFunction() &&
@@ -184,39 +176,15 @@ static bool lowerScalarShareability(Function &F, const TargetTransformInfo &TTI,
         F, Twine("Scalar shareability: ") + Why, DebugLoc(), DS_Error));
     report_fatal_error("Scalar shareability lowering failed", false);
   };
-  // A marked element loop is an IndexedGenerated program. Its memory
-  // operations must remain recognizable by element predication/legalization;
-  // that pipeline verifies complete conversion to fixed-IntraCore requests.
-  // Scalar accesses outside these loops still require ordinary alias handling.
-  SmallPtrSet<const BasicBlock *, 32> TileBlocks;
-  if (!Explicit) {
-    DominatorTree DT(F);
-    LoopInfo LI(DT);
-    for (Loop *L : LI.getLoopsInPreorder()) {
-      MDNode *ID = L->getLoopID();
-      if (!ID)
-        continue;
-      for (const MDOperand &Operand : drop_begin(ID->operands())) {
-        auto *Property = dyn_cast_or_null<MDNode>(Operand.get());
-        if (!Property || Property->getNumOperands() == 0)
-          continue;
-        auto *Key = dyn_cast_or_null<MDString>(Property->getOperand(0));
-        if (Key && Key->getString() == "llvm.loop.linx.pto.element.region")
-          TileBlocks.insert(L->block_begin(), L->block_end());
-      }
-    }
-  }
   SmallDenseMap<const Value *, bool, 8> PrivateCache;
   auto NeedsScope = [&](Value *P) {
-    return Explicit || !isPrivateObject(P, PrivateCache, TileBlocks);
+    return Explicit || !isPrivateObject(P, PrivateCache);
   };
   SmallVector<MemIntrinsic *, 8> Mem;
   SmallVector<CallBase *, 8> Library;
   SmallVector<CallBase *, 4> VaCopies;
   SmallVector<Instruction *, 4> PrefetchHints;
   for (Instruction &I : instructions(F)) {
-    if (TileBlocks.contains(I.getParent()))
-      continue;
     if (auto *M = dyn_cast<MemIntrinsic>(&I)) {
       bool Shared = NeedsScope(M->getRawDest());
       if (auto *T = dyn_cast<MemTransferInst>(M))
@@ -379,14 +347,13 @@ static bool lowerScalarShareability(Function &F, const TargetTransformInfo &TTI,
   }
   SmallVector<AtomicRMWInst *, 8> Expand;
   for (Instruction &I : instructions(F))
-    if (!TileBlocks.contains(I.getParent()))
-      if (auto *R = dyn_cast<AtomicRMWInst>(&I))
-        if (NeedsScope(R->getPointerOperand()) &&
-            (R->getOperation() == AtomicRMWInst::Nand ||
-             R->isFloatingPointOperation() ||
-             (DL.getTypeStoreSize(R->getType()) < 4 &&
-              R->getOperation() != AtomicRMWInst::Xchg)))
-          Expand.push_back(R);
+    if (auto *R = dyn_cast<AtomicRMWInst>(&I))
+      if (NeedsScope(R->getPointerOperand()) &&
+          (R->getOperation() == AtomicRMWInst::Nand ||
+           R->isFloatingPointOperation() ||
+           (DL.getTypeStoreSize(R->getType()) < 4 &&
+            R->getOperation() != AtomicRMWInst::Xchg)))
+        Expand.push_back(R);
   for (AtomicRMWInst *R : Expand)
     expandAtomicRMWToCmpXchg(R, [](IRBuilder<> &B, Value *P, Value *Old,
                                    Value *New, Align A, AtomicOrdering O,
@@ -410,8 +377,6 @@ static bool lowerScalarShareability(Function &F, const TargetTransformInfo &TTI,
   // Struct padding is not a value and must not be turned into scalar data.
   SmallVector<Instruction *, 8> Aggregates;
   for (Instruction &I : instructions(F)) {
-    if (TileBlocks.contains(I.getParent()))
-      continue;
     if (auto *L = dyn_cast<LoadInst>(&I)) {
       if (L->getType()->isAggregateType() && NeedsScope(L->getPointerOperand()))
         Aggregates.push_back(L);
@@ -466,8 +431,6 @@ static bool lowerScalarShareability(Function &F, const TargetTransformInfo &TTI,
   }
   SmallVector<Instruction *, 32> Work;
   for (Instruction &I : instructions(F)) {
-    if (TileBlocks.contains(I.getParent()))
-      continue;
     Value *P = nullptr;
     if (auto *L = dyn_cast<LoadInst>(&I))
       P = L->getPointerOperand();
@@ -479,7 +442,7 @@ static bool lowerScalarShareability(Function &F, const TargetTransformInfo &TTI,
       P = C->getPointerOperand();
     // Native vectors of at least 128 bytes use BLK_TLOAD/TSTORE, whose
     // requests are fixed IntraCore. Preserve carriers for inlining, SROA
-    // and element-region legalization instead of extracting Scalar lanes.
+    // and explicit Tile lowering instead of extracting Scalar lanes.
     Type *AccessTy = nullptr;
     if (auto *L = dyn_cast<LoadInst>(&I))
       AccessTy = L->getType();

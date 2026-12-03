@@ -1605,6 +1605,22 @@ findLoopInvariantN8Tiles(MachineFunction &MF, MachineLoopInfo &MLI) {
         !MRI.hasOneDef(Reg))
       continue;
     MachineInstr *Def = MRI.getOneDef(Reg)->getParent();
+    bool LoopInvariant = llvm::any_of(
+        MRI.use_instructions(Reg), [&](const MachineInstr &Use) {
+          MachineLoop *Loop = MLI.getLoopFor(Use.getParent());
+          return Loop && !Loop->contains(Def->getParent());
+        });
+    if (!LoopInvariant)
+      continue;
+    // Only inspect identifiable N8 producers. Opaque inline assembly has no
+    // descriptor contract and must not acquire one from its register size.
+    if (Def->isInlineAsm()) {
+      StringRef Text = Def->getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+      if (!Text.contains("ND2N8") && !Text.contains("CUBE_N8"))
+        continue;
+    } else {
+      continue;
+    }
     Optional<LinxV5::TileDescriptor> Descriptor =
         LinxV5::tryGetTileRegDescriptor(
             *Def->getParent(), std::next(Def->getIterator()), Reg);
@@ -1612,11 +1628,6 @@ findLoopInvariantN8Tiles(MachineFunction &MF, MachineLoopInfo &MLI) {
         LinxV5Op::tileDataLayoutCubeLayout(Descriptor->Layout) !=
             LinxV5Op::CubeLayoutClass::N8)
       continue;
-    bool LoopInvariant = llvm::any_of(
-        MRI.use_instructions(Reg), [&](const MachineInstr &Use) {
-          MachineLoop *Loop = MLI.getLoopFor(Use.getParent());
-          return Loop && !Loop->contains(Def->getParent());
-        });
     if (LoopInvariant)
       Tiles.push_back(Reg);
   }
@@ -1625,9 +1636,7 @@ findLoopInvariantN8Tiles(MachineFunction &MF, MachineLoopInfo &MLI) {
 
 void LinxV5ClockhandsColoring::assignTileReg(MachineFunction &MF) {
   SmallVector<Register> OpenParents = findOpenAssembleParents(MF);
-  SmallVector<Register> LoopInvariantN8;
-  if (EnableGenericElement)
-    LoopInvariantN8 = findLoopInvariantN8Tiles(MF, *MLI);
+  SmallVector<Register> LoopInvariantN8 = findLoopInvariantN8Tiles(MF, *MLI);
   if (!EnableTileClockHand && OpenParents.empty() &&
       LoopInvariantN8.empty()) {
     assignMultiOutput(MF);

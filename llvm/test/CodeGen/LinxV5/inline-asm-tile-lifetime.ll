@@ -1,11 +1,7 @@
 ; RUN: llc -mtriple=linx64v5 -mcpu=janus -enable-all-vector-as-tilereg=true -linxv5-enable-clock-hand-opt=false %s -o - | FileCheck %s
 ; RUN: llc -mtriple=linx64v5 -mcpu=janus -enable-all-vector-as-tilereg=true -linxv5-enable-clock-hand-opt=false -filetype=obj %s -o %t
 ; RUN: llvm-objdump --disassembler-options=no-tile-macros -d --no-show-raw-insn %t | FileCheck %s
-; RUN: llc -mtriple=linx64v5 -mcpu=janus -enable-all-vector-as-tilereg=true -linxv5-enable-clock-hand-opt=false -linxv5-enable-generic-element=true %s -o - | FileCheck %s --check-prefix=OFF
 
-; OFF-LABEL: shared_live_then_dead
-; OFF: B.IOS{{[ \t]+}}S0.reuse, mask=1111
-; OFF: B.IOS{{[ \t]+}}S0.reuse, mask=1111
 
 ; CHECK-LABEL: shared_live_then_dead
 ; CHECK: B.IOS{{[ \t]+}}S0.reuse, mask=1111
