@@ -4620,7 +4620,6 @@ def HL_CCAT  : V5Inst_48_Contat<0b001, "hl.ccat">;
 def HL_CCATW : V5Inst_48_Contat<0b010, "hl.ccatw">;
 }
 
-// The hl.qmt/hl.qpush instruction output register currently only accepts local registers(t/u).
 class V5Inst_48_Queue<bits<4> Mask, bits<3> Opcode, string opcstr>
     : V5Inst_48_M_A<Opcode, (outs DstRWithArrow:$Dst), (ins GPRSrc:$SrcL, GPRSrc:$SrcR), opcstr> {
       let Inst{47-45} =0b000;
@@ -4654,6 +4653,23 @@ def HL_QPUSH_HR  : V5Inst_48_Queue<0b0110, 0b001, "hl.qpush.hr">;
 def HL_QPUSH_ER  : V5Inst_48_Queue<0b0011, 0b001, "hl.qpush.er">;
 def HL_QPUSH_HER : V5Inst_48_Queue<0b0111, 0b001, "hl.qpush.her">;
 }
+
+// In QMT forms without the i bit, SrcR is ignored by the architecture.  Keep
+// the physical three-operand spelling and full decode space for binary
+// compatibility, while providing the canonical two-operand aliases with the
+// ignored field encoded as zero.
+def : InstAlias<"hl.qmt $SrcL, $Dst",
+                (HL_QMT DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+def : InstAlias<"hl.qmt.s $SrcL, $Dst",
+                (HL_QMT_S DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+def : InstAlias<"hl.qmt.r $SrcL, $Dst",
+                (HL_QMT_R DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+def : InstAlias<"hl.qmt.e $SrcL, $Dst",
+                (HL_QMT_E DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+def : InstAlias<"hl.qmt.es $SrcL, $Dst",
+                (HL_QMT_ES DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+def : InstAlias<"hl.qmt.er $SrcL, $Dst",
+                (HL_QMT_ER DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
 
 class V5Inst_48_Queue_Qpop<bits<2> Mask, string opcstr>
     : V5Inst_48_M_A<0b010, (outs DstRWithArrow:$Dst, GPRSrc:$Dst1), (ins GPRSrc:$SrcL), opcstr> {
