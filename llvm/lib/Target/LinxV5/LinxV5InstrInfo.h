@@ -195,6 +195,11 @@ struct TileDescriptor {
   }
 };
 
+// The optional spill operands retain PredicateCell basis and publication mask.
+TileDescriptor getTileSpillDescriptor(const MachineInstr &MI);
+void addTileSpillDescriptor(MachineInstrBuilder &MI, const TileDescriptor &D);
+TileDescriptor getPredicateSpillCarrier(const TileDescriptor &D);
+
 void addTileCopyDimensions(
     MachineInstrBuilder &Copy, const TileDescriptor &Descriptor,
     const MachineInstr *LocalQueuePublication = nullptr,

@@ -1,6 +1,6 @@
 # RUN: llc -mtriple=linx64v5 -run-pass=linxv5-tile-definedness %s -o - | FileCheck %s
-# A PredicateCell with one distant consumer must be saved as numeric 0/1,
-# preserving the U16 basis on reconstruction. No new post-RA temporary.
+# Predicate transport is inserted only for an actual RA spill/reload.
+# Definedness must leave each comparison and its original consumers intact.
 --- |
   define void @predicate_lifetime() { ret void }
   define void @partial_pe() { ret void }
@@ -19,13 +19,10 @@ body: |
     INLINEASM &"BSTART.TEPL TSEL, U16\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, $2, mask=1111\0AB.IOT $3, mask=1111, last, ->$0<${4:Z}>\0A", 1, 786442, def %3:tile_abs, 786441, %1, 786441, %0, 786441, %0, 13, 1
     PseudoRET
 # CHECK-LABEL: name: predicate_lifetime
-# CHECK: PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1
-# CHECK: INLINEASM &"BSTART.TEPL TCMPS, U16
-# CHECK: PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1
-# CHECK: PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1
-# CHECK: INLINEASM &"BSTART.TEPL TSEL, 26
-# CHECK: INLINEASM &"BSTART.TEPL TCMPS, 26\0AB.DATR Zero, NE
-# CHECK: INLINEASM &"BSTART.TEPL TSEL, U16
+# CHECK: %0:tile_abs = PseudoTEXPANDS_Row_SizeI
+# CHECK-NEXT: INLINEASM &"BSTART.TEPL TCMPS, U16
+# CHECK-NEXT: %2:gr = ADDI $r0, 123
+# CHECK-NEXT: INLINEASM &"BSTART.TEPL TSEL, U16{{.*}}%1,
 ...
 ---
 name: partial_pe
