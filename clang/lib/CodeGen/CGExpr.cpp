@@ -4317,13 +4317,17 @@ static bool getLinxTileCarrierContract(ASTContext &Ctx, QualType BaseTy,
     return false;
 
   const TemplateArgumentList &Args = Spec->getTemplateArgs();
-  // Region accessors return the complete parent carrier. Their SubTile
-  // geometry belongs to B.SUBVIEW, never to the memory transport.
+  // A source range forwards the parent's complete carrier. Its data()
+  // result retains the parent storage contract; B.SUBVIEW applies the range
+  // only after the source has been bound.
   std::string QualifiedName = Spec->getQualifiedNameAsString();
-  if (QualifiedName == "pto::region::SubTileView" ||
-      QualifiedName == "pto::region::ReductionPrefixView") {
-    if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
-        Args[1].getKind() != TemplateArgument::Type)
+  bool IsRegionView = QualifiedName == "pto::region::SubTileView" ||
+                      QualifiedName == "pto::region::ReductionPrefixView";
+  if (IsRegionView || Spec->getName() == "Subview" ||
+      Spec->getName() == "Assemble") {
+    if (Args.size() == 0 || Args[0].getKind() != TemplateArgument::Type ||
+        (IsRegionView &&
+         (Args.size() != 2 || Args[1].getKind() != TemplateArgument::Type)))
       return false;
     return getLinxTileCarrierContract(Ctx, Args[0].getAsType(), Contract);
   }
