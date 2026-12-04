@@ -4317,6 +4317,16 @@ static bool getLinxTileCarrierContract(ASTContext &Ctx, QualType BaseTy,
     return false;
 
   const TemplateArgumentList &Args = Spec->getTemplateArgs();
+  // Region accessors return the complete parent carrier. Their SubTile
+  // geometry belongs to B.SUBVIEW, never to the memory transport.
+  std::string QualifiedName = Spec->getQualifiedNameAsString();
+  if (QualifiedName == "pto::region::SubTileView" ||
+      QualifiedName == "pto::region::ReductionPrefixView") {
+    if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
+        Args[1].getKind() != TemplateArgument::Type)
+      return false;
+    return getLinxTileCarrierContract(Ctx, Args[0].getAsType(), Contract);
+  }
   // A reference returned by ReinterpretedTileView::data() is loaded in its
   // caller. Mark that returned pointer too: annotating only the forwarding
   // Tile::data() call inside the accessor cannot describe the caller's load.
@@ -4422,6 +4432,9 @@ bool CodeGenFunction::tryEmitLinxTileAggregateCopy(LValue Dest, LValue Src,
       Src.isVolatileQualified())
     return false;
   const auto *RD = cast<CXXRecordDecl>(Ty->getAs<RecordType>()->getDecl());
+  const auto *Owner = dyn_cast<ClassTemplateSpecializationDecl>(RD);
+  if (!Owner || Owner->getQualifiedNameAsString() != "pto::Tile")
+    return false;
   // Tile owns its masks and carrier directly. A user record with bases or
   // special copying semantics must keep the ordinary C++ copy path.
   if (RD->getNumBases() || !RD->isTriviallyCopyable())

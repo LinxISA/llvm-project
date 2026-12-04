@@ -3894,6 +3894,19 @@ bool LinxV5InstrInfo::verifyInstruction(const MachineInstr &MI,
   MCInstrDesc const &Desc = MCII->get(MI.getOpcode());
 
   const MachineRegisterInfo &MRI = MI.getParent()->getParent()->getRegInfo();
+  if (MI.getOpcode() == LinxV5::PseudoTCI_EW_Row_SizeI ||
+      MI.getOpcode() == LinxV5::PseudoTCI_EW_SizeI) {
+    unsigned Type = MI.getOperand(5).getImm();
+    if (Type != LinxV5Op::DataType::S16 &&
+        Type != LinxV5Op::DataType::S32 &&
+        Type != LinxV5Op::DataType::S64 &&
+        Type != LinxV5Op::DataType::U16 &&
+        Type != LinxV5Op::DataType::U32 &&
+        Type != LinxV5Op::DataType::U64) {
+      ErrInfo = "TCI requires S16/S32/S64/U16/U32/U64";
+      return false;
+    }
+  }
   auto rejectCrossFileCopy = [&](Register Dst, Register Src) {
     return (isLocalTileReg(MRI, Dst) && isSharedTileReg(MRI, Src)) ||
            (isSharedTileReg(MRI, Dst) && isLocalTileReg(MRI, Src));

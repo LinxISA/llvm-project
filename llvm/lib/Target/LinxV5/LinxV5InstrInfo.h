@@ -136,6 +136,8 @@ struct SingleAsm {
 [[noreturn]] void reportTileDescriptorError(MachineBasicBlock &MBB,
                                             const Twine &Message);
 
+enum class TileStorageKind { Numeric, PackedPredicate, PredicateCell };
+
 struct TileDescriptor {
   unsigned DataType = 0;
   unsigned Layout = 0;
@@ -163,6 +165,14 @@ struct TileDescriptor {
   bool HasRuntimeDimensions = false;
   MachineInstr *RuntimeDimensionProducer = nullptr;
   unsigned PEMask = 0b1111;
+
+  // Existing producer encodings are canonical: retain the predicate basis
+  // rather than duplicating a mutable storage-kind flag that can go stale.
+  TileStorageKind getStorageKind() const {
+    return PackedPredicate ? TileStorageKind::PackedPredicate
+           : PredicateBasisType != 31 ? TileStorageKind::PredicateCell
+                                      : TileStorageKind::Numeric;
+  }
 
   bool operator==(const TileDescriptor &Other) const {
     return DataType == Other.DataType && Layout == Other.Layout &&

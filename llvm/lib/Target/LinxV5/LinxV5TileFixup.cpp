@@ -124,6 +124,9 @@ bool LinxV5TileFixup::AnnotateTileSpillDescriptors(MachineFunction &MF) {
   bool Changed = false;
 
   auto CapacityBytes = [](const LinxV5::TileDescriptor &D) -> uint64_t {
+    if (D.getStorageKind() == LinxV5::TileStorageKind::PredicateCell)
+      report_fatal_error(
+          "PredicateCell spill requires pre-RA numeric predicate transport");
     if (D.PackedPredicate)
       report_fatal_error(
           "packed Predicate Tile spilling has no storage-kind-preserving reload");
