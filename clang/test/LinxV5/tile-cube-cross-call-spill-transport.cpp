@@ -1,4 +1,4 @@
-// RUN: %clang -target linx64v5-unknown-linux-musl -mlxbc -fenable-matrix -O2 \
+// RUN: %clang -target linx64v5-unknown-linux-musl -mlxbc -mlinx-runtime-intra-abi -fenable-matrix -O2 \
 // RUN:     -mllvm -enable-all-vector-as-tilereg=true -std=c++20 -D__linx \
 // RUN:     -isystem %S/Inputs -S %s -o - | FileCheck %s
 
@@ -43,8 +43,27 @@ extern "C" void kernel(void) {
 
 // The slot round-trip uses the M322ND store / ND2M32 load transports with
 // the static shape (256 columns, 32 rows, 4-byte elements => 1024-byte
-// stride) and the original backing type for the private slot.
+// stride) and the exact persistent FP32 dtype for the private slot.
 // CHECK: TSTORE.M322ND <LB0: 256, LB1: 32, LB2: 1, FP32>
 // CHECK: TLOAD.ND2M32 <LB0: 256, LB1: 32, LB2: 1, FP32, Zero>
 // No raw S64/NORM spill remains anywhere.
 // CHECK-NOT: S64
+// CHECK-NOT: TSTORE.M322ND {{.*}}S32
+
+// Two equal-width floating storage types must keep distinct transport dtypes.
+extern "C" void bf16_roundtrip(void *source) {
+  using T = short tile_size(64);
+  T value;
+  asm volatile("BSTART.TLSU TLOAD, %D2\n"
+               "B.DATR ND2M32, DTYPE_NONE, Zero\n"
+               "B.DIM %4, 0, ->lb0\nB.DIM %5, 0, ->lb1\n"
+               "B.IOT mask=1111, last, ->%0<%Z3>\n"
+               "B.IOR [%1], []\n"
+               : "=Tr"(value) : "r"(source), "i"(5), "i"(1), "r"(1), "r"(32), "i"(29) : "memory");
+  opaque();
+  asm volatile("" : : "Tr"(value) : "memory");
+}
+// CHECK-LABEL: bf16_roundtrip:
+// CHECK: TSTORE.M322ND <LB0: 1, LB1: 32, LB2: 1, BF16>
+// CHECK: TLOAD.ND2M32 <LB0: 1, LB1: 32, LB2: 1, BF16, Zero>
+// CHECK-NOT: TSTORE.M322ND {{.*}}U16

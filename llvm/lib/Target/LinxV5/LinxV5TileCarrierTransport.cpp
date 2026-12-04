@@ -686,9 +686,9 @@ class TileCallCrossing {
 
     if (!ElemBytes)
       return;
-    // Preserve the backing dtype as well as layout. CUBE transport preflight
-    // checks the source's persistent descriptor; equal-width scalar bitcasts
-    // do not retag a Tile. Reload must publish the same descriptor too.
+    // CUBE transport requires the persistent carrier's exact dtype. An
+    // equal-width integer view is legal for some TEPL operations, but cannot
+    // replace BF16/FP16/FP32 in a descriptor-preserving TSTORE/TLOAD pair.
 
     BasicBlock &Entry = F.getEntryBlock();
     AllocaInst *Slot = new AllocaInst(

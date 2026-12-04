@@ -1,0 +1,45 @@
+# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-treg-to-offset %s -o - | FileCheck %s
+# A Local source survives a scalar-only CFG edge even when no precomputed
+# liveout list names it. The final consumer can still consume that generation.
+--- |
+  define void @cfg_lifetime() { ret void }
+  define void @redefined_lifetime() { ret void }
+...
+---
+name: cfg_lifetime
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    $tile_t1 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 1, 25, 29, 1, $r0, 1
+    INLINEASM &"first $0", 1, 786441, $tile_t1
+    PseudoBR %bb.1
+  bb.1:
+    liveins: $tile_t1
+    successors: %bb.2
+    $r2 = ADDI $r0, 7
+    PseudoBR %bb.2
+  bb.2:
+    liveins: $tile_t1
+    INLINEASM &"last $0", 1, 786441, $tile_t1
+    PseudoRET
+# CHECK-LABEL: name: cfg_lifetime
+# CHECK: INLINEASM &"first $0"{{.*}}$tile_tos1_ru
+# CHECK: INLINEASM &"last $0"{{.*}}killed $tile_tos1{{$}}
+...
+---
+name: redefined_lifetime
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    $tile_t1 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 1, 25, 29, 1, $r0, 1
+    INLINEASM &"old $0", 1, 786441, $tile_t1
+    PseudoBR %bb.1
+  bb.1:
+    $tile_t1 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 1, 25, 29, 1, $r0, 1
+    INLINEASM &"new $0", 1, 786441, $tile_t1
+    PseudoRET
+# CHECK-LABEL: name: redefined_lifetime
+# CHECK: INLINEASM &"old $0"{{.*}}killed $tile_tos1{{$}}
+# CHECK: INLINEASM &"new $0"{{.*}}killed $tile_tos1{{$}}

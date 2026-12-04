@@ -3686,6 +3686,9 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
     }
   };
 
+  for (const auto &Entry : AssembleParentRefs)
+    Entry.second->setIsKill(false);
+
   // So that we can use absolute register for LLVM-MCA to build DEF-USE Chain.
   if (!EnableReg2Offset) {
     if (!UseDescriptorQueueIdentities) {
@@ -3812,43 +3815,72 @@ void LinxV5TRegToOffsetOpt::markTileLastUses(MachineFunction &MF) {
     if (!isTileReg(RC) || RC == &LinxV5::TILE_ABS_ACCRegClass)
       continue;
 
-    for (MachineBasicBlock &MBB : MF) {
-      DenseSet<Register> Live;
-      DenseSet<Register> SeenUse;
-      for (const auto &LiveOut : MBB.liveouts())
-        if (isRC(LiveOut.PhysReg, RC, MRI))
-          Live.insert(LiveOut.PhysReg);
+    using RegisterSet = DenseSet<Register>;
+    DenseMap<const MachineBasicBlock *, RegisterSet> LiveIns;
+    auto LiveOut = [&](const MachineBasicBlock &MBB) {
+      RegisterSet Live;
+      for (const auto &Out : MBB.liveouts())
+        if (isRC(Out.PhysReg, RC, MRI))
+          Live.insert(Out.PhysReg);
+      for (const MachineBasicBlock *Successor : MBB.successors())
+        Live.insert(LiveIns[Successor].begin(), LiveIns[Successor].end());
+      return Live;
+    };
+    auto Transfer = [&](const MachineInstr &MI, RegisterSet &Live) {
+      if (MI.isDebugInstr() || MI.isKill())
+        return;
+      // A physical redefinition ends the old value's lifetime. Propagating
+      // uses only until that definition keeps distinct queue generations
+      // separate, including a reused physical slot on a loop backedge.
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.isDef() && isRC(MO.getReg(), RC, MRI))
+          Live.erase(MO.getReg());
+        if (MO.isRegMask())
+          for (auto It = Live.begin(); It != Live.end();) {
+            Register Reg = *It++;
+            if (MO.clobbersPhysReg(Reg))
+              Live.erase(Reg);
+          }
+      }
+      for (const MachineOperand &MO : MI.operands())
+        if (MO.isReg() && MO.isUse() && isRC(MO.getReg(), RC, MRI))
+          Live.insert(MO.getReg());
+    };
 
-      for (MachineInstr &MI : MBB)
+    // MBB.liveouts() alone does not describe every successor use after
+    // physical Tile allocation. Solve CFG liveness before assigning any
+    // last-use bits, so a distant matrix consumer retains its source.
+    bool Changed;
+    do {
+      Changed = false;
+      for (MachineBasicBlock &MBB : reverse(MF)) {
+        RegisterSet Live = LiveOut(MBB);
+        for (const MachineInstr &MI : reverse(MBB))
+          Transfer(MI, Live);
+        if (Live != LiveIns[&MBB]) {
+          LiveIns[&MBB] = std::move(Live);
+          Changed = true;
+        }
+      }
+    } while (Changed);
+
+    for (MachineBasicBlock &MBB : MF) {
+      RegisterSet Live = LiveOut(MBB);
+      for (MachineInstr &MI : reverse(MBB)) {
+        if (MI.isDebugInstr() || MI.isKill())
+          continue;
+        // A definition publishes a new generation even when allocation uses
+        // the same physical name as an input. Its later uses must not retain
+        // the old source generation. Tied operands remain conservative.
+        RegisterSet SourceLive = Live;
+        for (const MachineOperand &MO : MI.operands())
+          if (MO.isReg() && MO.isDef() && isRC(MO.getReg(), RC, MRI))
+            SourceLive.erase(MO.getReg());
         for (MachineOperand &MO : MI.operands())
           if (MO.isReg() && MO.isUse() && !MO.isDef() &&
               isRC(MO.getReg(), RC, MRI))
-            MO.setIsKill(false);
-
-      for (auto MII = MBB.rbegin(), MIE = MBB.rend(); MII != MIE; ++MII) {
-        MachineInstr &MI = *MII;
-        if (canSkipMI(MI))
-          continue;
-
-        for (MachineOperand &MO : MI.defs()) {
-          if (!MO.isReg() || !isRC(MO.getReg(), RC, MRI))
-            continue;
-          Live.erase(MO.getReg());
-          SeenUse.erase(MO.getReg());
-        }
-
-        DenseMap<Register, SmallVector<MachineOperand *, 2>> Uses;
-        for (MachineOperand &MO : MI.uses()) {
-          if (MO.isReg() && !MO.isDef() && isRC(MO.getReg(), RC, MRI))
-            Uses[MO.getReg()].push_back(&MO);
-        }
-        for (auto &Use : Uses) {
-          Register Reg = Use.first;
-          if (!Live.count(Reg) && !SeenUse.count(Reg))
-            for (MachineOperand *MO : Use.second)
-              MO->setIsKill(true);
-          SeenUse.insert(Reg);
-        }
+            MO.setIsKill(!SourceLive.count(MO.getReg()) && !MO.isTied());
+        Transfer(MI, Live);
       }
     }
   }
@@ -4034,11 +4066,14 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
                                "native distance");
           unsigned Distance = Use->second.lookup(MO.getReg());
           if (Distance < 1 || Distance > RC->getNumRegs())
-            report_fatal_error("reserved B.ASSEMBLE hand use exceeds its window");
-          Register NewReg = OffsetBase + Distance - 1;
+            report_fatal_error(
+                "reserved B.ASSEMBLE hand use exceeds its window");
+          Register Relative = OffsetBase + Distance - 1;
           if (&MO == ParentRef || !MO.isKill())
-            NewReg = getTileReuseReg(NewReg);
-          MO.setReg(NewReg);
+            Relative = getTileReuseReg(Relative);
+          MO.setReg(Relative);
+          if (&MO == ParentRef)
+            MO.setIsKill(false);
         }
         for (MachineOperand *Def : Defs)
           Def->setReg(RCInfo.second[0]);
@@ -4085,10 +4120,12 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
             report_fatal_error(
                 "Local tile synchronization conflict use lacks a proved "
                 "native distance");
-          Register NewReg = OffsetBase + *Distance - 1;
-          if (isTileReg(RC) && (&MO == ParentRef || !MO.isKill()))
-            NewReg = getTileReuseReg(NewReg);
-          MO.setReg(NewReg);
+          Register Relative = OffsetBase + *Distance - 1;
+          if (&MO == ParentRef || !MO.isKill())
+            Relative = getTileReuseReg(Relative);
+          MO.setReg(Relative);
+          if (&MO == ParentRef)
+            MO.setIsKill(false);
         }
         if (getTSlotOccupation(MI, RC) != 0)
           for (MachineOperand *Def : Defs)
@@ -4235,7 +4272,11 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB,
             if (Distance < 1 || Distance > RC->getNumRegs())
               report_fatal_error(
                   "compiler-inserted Local tile copy source exceeds window");
-            MO.setReg(OffsetBase + (Distance - 1));
+            Register Relative = OffsetBase + (Distance - 1);
+            if (isTileReg(RC) && RC != &LinxV5::TILE_ABS_ACCRegClass &&
+                !MO.isKill())
+              Relative = getTileReuseReg(Relative);
+            MO.setReg(Relative);
             continue;
           }
           auto UseIt = AssembleParentUseDistances.find(&MI);
@@ -4246,7 +4287,10 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB,
             if (DistanceIt != UseIt->second.end()) {
               unsigned Distance = DistanceIt->second;
               assert(Distance >= 1 && Distance <= RC->getNumRegs());
-              MO.setReg(OffsetBase + (Distance - 1));
+              // A continuation names the OPEN generation; even LAST must
+              // retain ParentRef rather than consume its payload as data.
+              MO.setReg(getTileReuseReg(OffsetBase + (Distance - 1)));
+              MO.setIsKill(false);
               continue;
             }
           }
@@ -4259,10 +4303,11 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB,
             if (DistanceIt != OrdinaryUseIt->second.end()) {
               unsigned Distance = DistanceIt->second;
               assert(Distance >= 1 && Distance <= RC->getNumRegs());
-              Register NewReg = OffsetBase + (Distance - 1);
-              if (!MO.isKill())
-                NewReg = getTileReuseReg(NewReg);
-              MO.setReg(NewReg);
+              Register Relative = OffsetBase + (Distance - 1);
+              if (isTileReg(RC) && RC != &LinxV5::TILE_ABS_ACCRegClass &&
+                  !MO.isKill())
+                Relative = getTileReuseReg(Relative);
+              MO.setReg(Relative);
               continue;
             }
           }

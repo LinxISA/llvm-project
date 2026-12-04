@@ -1543,6 +1543,56 @@ checkedTileDescriptor(LinxV5::TileDescriptor Descriptor,
   return Descriptor;
 }
 
+LinxV5::TileDescriptor LinxV5::getTileSpillDescriptor(const MachineInstr &MI) {
+  if (MI.getNumExplicitOperands() != 8 && MI.getNumExplicitOperands() != 10)
+    report_fatal_error("invalid Tile spill descriptor operands");
+  TileDescriptor D{static_cast<unsigned>(MI.getOperand(5).getImm()),
+                   static_cast<unsigned>(MI.getOperand(6).getImm()),
+                   static_cast<unsigned>(MI.getOperand(3).getImm()),
+                   static_cast<unsigned>(MI.getOperand(2).getImm()),
+                   static_cast<unsigned>(MI.getOperand(4).getImm()),
+                   static_cast<unsigned>(MI.getOperand(7).getImm())};
+  if (MI.getNumExplicitOperands() > 8) {
+    D.PredicateBasisType = MI.getOperand(8).getImm();
+    D.PEMask = MI.getOperand(9).getImm();
+  }
+  return D;
+}
+
+void LinxV5::addTileSpillDescriptor(MachineInstrBuilder &MI,
+                                  const TileDescriptor &D) {
+  MI.addImm(D.ValidCol).addImm(D.ValidRow).addImm(D.PhysicalCol)
+      .addImm(D.DataType).addImm(D.Layout).addImm(D.SizeCode);
+  if (D.getStorageKind() == TileStorageKind::PredicateCell)
+    MI.addImm(D.PredicateBasisType).addImm(D.PEMask);
+}
+
+LinxV5::TileDescriptor
+LinxV5::getPredicateSpillCarrier(const TileDescriptor &D) {
+  // Only fully published static integer CUBE predicates are supported. The
+  // numeric carrier owns its own capacity; a PredicateCell's U8 allocation
+  // cannot be reused as the allocation size of its 16/32-bit representation.
+  if (D.PackedPredicate || D.HasRuntimeDimensions || D.ValidRowReg ||
+      D.ValidColReg || D.PhysicalColReg || D.PEMask != 15 ||
+      (D.Layout != LinxV5Op::ArgFormat::CUBE_M16 &&
+       D.Layout != LinxV5Op::ArgFormat::CUBE_M32) ||
+      (D.PredicateBasisType != LinxV5Op::DataType::S16 &&
+       D.PredicateBasisType != LinxV5Op::DataType::U16 &&
+       D.PredicateBasisType != LinxV5Op::DataType::S32 &&
+       D.PredicateBasisType != LinxV5Op::DataType::U32))
+    report_fatal_error("PredicateCell spill requires a static S16/U16/S32/U32 "
+                       "CUBE_M16/M32 descriptor with full PE mask");
+  unsigned Rows = D.Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 16 : 32;
+  unsigned Bits = getTileDataTypeBits(D.PredicateBasisType);
+  uint64_t Bytes = PowerOf2Ceil(std::max<uint64_t>(
+      128, uint64_t(Rows) * D.ValidCol * Bits / 8));
+  if (!D.ValidRow || D.ValidRow > Rows || !D.ValidCol || Bytes > 64 * 1024)
+    report_fatal_error("PredicateCell spill numeric carrier exceeds capacity");
+  return TileDescriptor{D.PredicateBasisType, D.Layout, D.ValidRow, D.ValidCol,
+                        static_cast<unsigned>(Bytes * 8 / (Rows * Bits)),
+                        static_cast<unsigned>(Log2_64(Bytes) - 6)};
+}
+
 // These reductions encode source geometry in B.DIM but publish a different
 // result rectangle (PTO spec 8f589b7, row/column reduction contracts).
 static Optional<unsigned> getInlineAsmReductionSelector(MachineInstr &MI,
@@ -2462,6 +2512,17 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
         LinxV5Op::DataType::U8, *Layout, *ValidRow, *ValidCol, *PhysicalCol,
         *SizeCode};
     Descriptor.PredicateBasisType = *DataType;
+    size_t Binding = Text.rfind("B.IOT");
+    if (Binding != StringRef::npos) {
+      StringRef Line = Text.drop_front(Binding).split('\n').first;
+      size_t Mask = Line.find("mask=");
+      unsigned Value;
+      if (Mask == StringRef::npos ||
+          Line.drop_front(Mask + 5).split(',').first.trim()
+              .getAsInteger(2, Value) || Value > 15)
+        return None;
+      Descriptor.PEMask = Value;
+    }
     return checkedTileDescriptor(WithDimensions(Descriptor));
   }
   bool IsLogical = Text.startswith("BSTART.TEPL TAND,") ||
@@ -2639,14 +2700,15 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
       MI.getOpcode() == LinxV5::PseudoTCMP_SizeI) {
     // The pseudo retains source layout for typed copies; MC encodes the
     // TCMP operation view with Layout=0 as required by the ISA.
-    if (MI.getOpcode() == LinxV5::PseudoTCMP_SizeI &&
-        MI.getOperand(1).getReg() == LinxV5::R0 &&
+    if (MI.getOperand(1).getReg() == LinxV5::R0 &&
         MI.getOperand(3).getReg() == LinxV5::R0 &&
-        MI.getOperand(6).getImm() == LinxV5Op::ArgFormat::CUBE_M32) {
+        (MI.getOperand(6).getImm() == LinxV5Op::ArgFormat::CUBE_M16 ||
+         MI.getOperand(6).getImm() == LinxV5Op::ArgFormat::CUBE_M32)) {
       LinxV5::TileDescriptor Result{
-          LinxV5Op::DataType::U8, LinxV5Op::ArgFormat::CUBE_M32,
+          LinxV5Op::DataType::U8,
+          static_cast<unsigned>(MI.getOperand(6).getImm()),
           static_cast<unsigned>(MI.getOperand(2).getImm()),
-          static_cast<unsigned>(MI.getOperand(4).getImm()), 4,
+          static_cast<unsigned>(MI.getOperand(4).getImm()), 1,
           static_cast<unsigned>(MI.getOperand(7).getImm())};
       Result.PredicateBasisType = MI.getOperand(5).getImm();
       return checkedTileDescriptor(Result);
@@ -2764,13 +2826,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
         static_cast<unsigned>(MI.getOperand(16).getImm())});
 
   if (MI.getOpcode() == LinxV5::PseudoTReloadDesc)
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
-        static_cast<unsigned>(MI.getOperand(5).getImm()),
-        static_cast<unsigned>(MI.getOperand(6).getImm()),
-        static_cast<unsigned>(MI.getOperand(3).getImm()),
-        static_cast<unsigned>(MI.getOperand(2).getImm()),
-        static_cast<unsigned>(MI.getOperand(4).getImm()),
-        static_cast<unsigned>(MI.getOperand(7).getImm())});
+    return checkedTileDescriptor(LinxV5::getTileSpillDescriptor(MI));
 
   switch (MI.getOpcode()) {
   case LinxV5::PseudoTADD_Masked_SizeI:
@@ -3328,8 +3384,8 @@ void LinxV5InstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
     // Tile_ABS is a 64-bit handle register class, while the smallest legal
     // tile spill fragment is 128 B. FastRA creates the stack object from the
     // register class width, so establish the tile ABI minimum here before
-    // frame layout. The spill payload is always encoded as S64/NORM; its
-    // source tile datatype is intentionally irrelevant.
+    // frame layout. TileFixup subsequently derives the actual payload and
+    // transport, including numeric encoding for PredicateCell values.
     if (MFI.getObjectSize(FI) < 128) {
       MFI.setObjectSize(FI, 128);
       MFI.setObjectAlignment(FI, Align(256));
@@ -3898,6 +3954,19 @@ bool LinxV5InstrInfo::verifyInstruction(const MachineInstr &MI,
   MCInstrDesc const &Desc = MCII->get(MI.getOpcode());
 
   const MachineRegisterInfo &MRI = MI.getParent()->getParent()->getRegInfo();
+  if (MI.getOpcode() == LinxV5::PseudoTCI_EW_Row_SizeI ||
+      MI.getOpcode() == LinxV5::PseudoTCI_EW_SizeI) {
+    unsigned Type = MI.getOperand(5).getImm();
+    if (Type != LinxV5Op::DataType::S16 &&
+        Type != LinxV5Op::DataType::S32 &&
+        Type != LinxV5Op::DataType::S64 &&
+        Type != LinxV5Op::DataType::U16 &&
+        Type != LinxV5Op::DataType::U32 &&
+        Type != LinxV5Op::DataType::U64) {
+      ErrInfo = "TCI requires S16/S32/S64/U16/U32/U64";
+      return false;
+    }
+  }
   auto rejectCrossFileCopy = [&](Register Dst, Register Src) {
     return (isLocalTileReg(MRI, Dst) && isSharedTileReg(MRI, Src)) ||
            (isSharedTileReg(MRI, Dst) && isLocalTileReg(MRI, Src));

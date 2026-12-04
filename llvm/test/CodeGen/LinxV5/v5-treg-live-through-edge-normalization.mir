@@ -545,7 +545,7 @@ body: |
     PseudoBR %bb.21
   bb.20:
     successors: %bb.21
-    $tile_u3 = PseudoTCI_EW_SizeI $r0, 32, $r0, 1, 1, 29, 1, $r0, $r0
+    $tile_u3 = PseudoTEXPANDS_SizeI $r0, 32, $r0, 1, 1, 29, 1, $r0
     $tile_u4 = PseudoTCI_EW_SizeI $r0, 32, $r0, 1, 25, 29, 1, $r0, $r0
     PseudoBR %bb.21
   bb.21:
@@ -1383,7 +1383,7 @@ body: |
     PseudoBR %bb.3
   bb.2:
     successors: %bb.3
-    $tile_u3 = PseudoTCI_EW_SizeI $r0, 32, $r0, 1, 1, 29, 1, $r0, $r0
+    $tile_u3 = PseudoTEXPANDS_SizeI $r0, 32, $r0, 1, 1, 29, 1, $r0
     $tile_u4 = PseudoTCI_EW_SizeI $r0, 32, $r0, 1, 25, 29, 1, $r0, $r0
     PseudoBR %bb.3
   bb.3:

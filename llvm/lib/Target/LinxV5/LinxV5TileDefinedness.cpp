@@ -127,7 +127,8 @@ public:
       if (Conflict || !Descriptor)
         continue;
       const auto &D = *Descriptor;
-      if (D.PackedPredicate || D.HasRuntimeDimensions || D.ValidRowReg ||
+      if (D.PredicateBasisType != 31 ||
+          D.PackedPredicate || D.HasRuntimeDimensions || D.ValidRowReg ||
           D.ValidColReg || D.PhysicalColReg || D.PEMask != 0b1111 ||
           (D.Layout != LinxV5Op::ArgFormat::NORM &&
            D.Layout != LinxV5Op::ArgFormat::CUBE_M16 &&

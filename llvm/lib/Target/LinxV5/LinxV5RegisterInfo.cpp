@@ -23,6 +23,7 @@
 #include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
@@ -402,15 +403,20 @@ void LinxV5RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     bool IsSpill = MI.getOpcode() == LinxV5::PseudoTSpillDesc;
 
     int FI = MI.getOperand(1).getIndex();
-    unsigned RegSizeCode = MI.getOperand(7).getImm();
+    LinxV5::TileDescriptor Original = LinxV5::getTileSpillDescriptor(MI);
+    bool IsPredicate = Original.getStorageKind() ==
+                       LinxV5::TileStorageKind::PredicateCell;
+    LinxV5::TileDescriptor Carrier =
+        IsPredicate ? LinxV5::getPredicateSpillCarrier(Original) : Original;
+    unsigned RegSizeCode = Carrier.SizeCode;
     if (RegSizeCode < 1 || RegSizeCode > 10)
       report_fatal_error("raw Tile spill SizeCode must be 1..10");
     unsigned RegSize = 1u << (RegSizeCode + 6);
-    unsigned ValidCol = MI.getOperand(2).getImm();
-    unsigned ValidRow = MI.getOperand(3).getImm();
-    unsigned PhysicalCol = MI.getOperand(4).getImm();
-    unsigned DataType = MI.getOperand(5).getImm();
-    unsigned Layout = MI.getOperand(6).getImm();
+    unsigned ValidCol = Carrier.ValidCol;
+    unsigned ValidRow = Carrier.ValidRow;
+    unsigned PhysicalCol = Carrier.PhysicalCol;
+    unsigned DataType = Carrier.DataType;
+    unsigned Layout = Carrier.Layout;
     unsigned TypeBits = LinxV5::getTileDataTypeBits(DataType);
     if (!TypeBits || !ValidCol || !ValidRow || PhysicalCol < ValidCol)
       report_fatal_error("invalid Tile spill transport geometry");
@@ -462,6 +468,52 @@ void LinxV5RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       errs() << "TSPILL-DIAG: size=" << RegSize << " MI=" << MI << "\n";
       llvm::report_fatal_error("tile spill size " + Twine(RegSize));
     }
+    // These Tile handles are already reserved by getReservedRegs. Keep all
+    // scratch lifetimes within this spill bundle, where queue lowering can
+    // account for their publications. No post-RA Tile vregs are introduced.
+    Register Numeric = LinxV5::Tile_M16;
+    Register Zero = LinxV5::Tile_T16, One = LinxV5::Tile_U16;
+    if (IsPredicate && IsSpill) {
+      Register ScalarOne = MRI.createVirtualRegister(&LinxV5::GRRegClass);
+      BuildMI(MBB, II, DL, TII->get(LinxV5::ADDI), ScalarOne)
+          .addReg(LinxV5::R0).addImm(1);
+      auto Fill = [&](Register Dst, Register Scalar, bool Kill) {
+        BuildMI(MBB, II, DL,
+                TII->get(LinxV5::PseudoTEXPANDS_Row_SizeI), Dst)
+            .addReg(LinxV5::R0).addImm(ValidRow)
+            .addReg(LinxV5::R0).addImm(ValidCol)
+            .addImm(DataType).addImm(Layout).addImm(RegSizeCode)
+            .addReg(Scalar, getKillRegState(Kill)).addImm(PhysicalCol);
+      };
+      Fill(Zero, LinxV5::R0, false);
+      Fill(One, ScalarOne, true);
+      std::string Select =
+          ("BSTART.TEPL TSEL, " + Twine(DataType) +
+           "\n.if ${5:c} == 29\nB.DATR NORM, Null\n"
+           ".elseif ${5:c} == 31\nB.DATR NORM, Null\n.endif\n"
+           "B.DIM zero, " + Twine(ValidCol) +
+           ", ->lb0\nB.DIM zero, " + Twine(ValidRow) +
+           ", ->lb1\nB.DIM zero, " + Twine(PhysicalCol) +
+           ", ->lb2\nB.IOT $1, $2, mask=1111\n"
+           "B.IOT $3, mask=1111, last, ->$0<${4:Z}>\n").str();
+      auto Encode = BuildMI(MBB, II, DL, TII->get(TargetOpcode::INLINEASM))
+          .addExternalSymbol(MF.createExternalSymbolName(Select))
+          .addImm(InlineAsm::Extra_HasSideEffects);
+      auto Flag = [](unsigned Kind) {
+        return InlineAsm::getFlagWordForRegClass(
+            InlineAsm::getFlagWord(Kind, 1), LinxV5::Tile_ABSRegClassID);
+      };
+      Encode.addImm(Flag(InlineAsm::Kind_RegDef))
+          .addReg(Numeric, RegState::Define)
+          .addImm(Flag(InlineAsm::Kind_RegUse)).add(MI.getOperand(0))
+          .addImm(Flag(InlineAsm::Kind_RegUse)).addReg(One, RegState::Kill)
+          .addImm(Flag(InlineAsm::Kind_RegUse)).addReg(Zero, RegState::Kill)
+          .addImm(InlineAsm::getFlagWord(InlineAsm::Kind_Imm, 1))
+          .addImm(RegSizeCode)
+          .addImm(InlineAsm::getFlagWord(InlineAsm::Kind_Imm, 1))
+          .addImm(Layout);
+    }
+
     Register AddrReg = MRI.createVirtualRegister(&LinxV5::GRRegClass);
     if (isUInt<12>(Offset) || isUInt<12>(-Offset)) {
       // addi with small imm
@@ -492,7 +544,10 @@ void LinxV5RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 
     if (IsSpill)
       BuildMI(MBB, II, DL, TII->get(LinxV5::PseudoTSTORE_noDsrc_noDdst))
-          .add(MI.getOperand(0))
+          .add(IsPredicate
+                   ? MachineOperand::CreateReg(Numeric, /*isDef=*/false,
+                                               /*isImp=*/false, /*isKill=*/true)
+                   : MI.getOperand(0))
           .addReg(LinxV5::R0).addImm(ValidCol)
           .addReg(LinxV5::R0).addImm(ValidRow)
           .addReg(LinxV5::R0).addImm(TransportCol)
@@ -503,7 +558,9 @@ void LinxV5RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
           .cloneMemRefs(MI);                        // GPR
     else
       BuildMI(MBB, II, DL, TII->get(LinxV5::PseudoTLOADSpillDesc))
-          .add(MI.getOperand(0))
+          .add(IsPredicate
+                   ? MachineOperand::CreateReg(Numeric, /*isDef=*/true)
+                   : MI.getOperand(0))
           .addReg(LinxV5::R0).addImm(ValidCol)
           .addReg(LinxV5::R0).addImm(ValidRow)
           .addReg(LinxV5::R0).addImm(TransportCol)
@@ -511,16 +568,38 @@ void LinxV5RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
           .addImm(RegSizeCode)                      // RegSizeCode
           .addImm(TransportLayout)
           .addImm(LinxV5Op::PadValue::Zero)         // PadValue
-          .addImm(MI.getOperand(2).getImm())         // Original ValidCol
-          .addImm(MI.getOperand(3).getImm())         // Original ValidRow
-          .addImm(MI.getOperand(4).getImm())         // Original PhysicalCol
-          .addImm(MI.getOperand(5).getImm())         // Original DataType
-          .addImm(MI.getOperand(6).getImm())         // Original Layout
-          .addImm(MI.getOperand(7).getImm())         // Original SizeCode
+          .addImm(Carrier.ValidCol)
+          .addImm(Carrier.ValidRow)
+          .addImm(Carrier.PhysicalCol)
+          .addImm(Carrier.DataType)
+          .addImm(Carrier.Layout)
+          .addImm(Carrier.SizeCode)
           .addReg(AddrReg, RegState::Kill)
           .addReg(StrideReg, RegState::Kill)
           .cloneMemRefs(MI);                        // GPR
 
+    if (IsPredicate && !IsSpill) {
+      // Only scalar temporaries created above need allocation; PEI's existing
+      // frame-vreg scavenging handles them. Rebuild the original PredicateCell
+      // capacity, not the wider numeric carrier capacity.
+      std::string Text =
+          ("BSTART.TEPL TCMPS, " + Twine(DataType) +
+           "\nB.DATR Zero, NE\nB.DIM zero, " + Twine(ValidCol) +
+           ", ->lb0\nB.DIM zero, " + Twine(ValidRow) +
+           ", ->lb1\nB.DIM zero, " + Twine(PhysicalCol) +
+           ", ->lb2\nB.IOT $1, mask=1111, last, ->$0<${2:Z}>\n").str();
+      auto Compare = BuildMI(MBB, II, DL, TII->get(TargetOpcode::INLINEASM))
+          .addExternalSymbol(MF.createExternalSymbolName(Text))
+          .addImm(InlineAsm::Extra_HasSideEffects);
+      auto Flag = [](unsigned Kind) {
+        return InlineAsm::getFlagWordForRegClass(
+            InlineAsm::getFlagWord(Kind, 1), LinxV5::Tile_ABSRegClassID);
+      };
+      Compare.addImm(Flag(InlineAsm::Kind_RegDef)).add(MI.getOperand(0))
+          .addImm(Flag(InlineAsm::Kind_RegUse)).addReg(Numeric, RegState::Kill)
+          .addImm(InlineAsm::getFlagWord(InlineAsm::Kind_Imm, 1))
+          .addImm(Original.SizeCode);
+    }
     MI.eraseFromParent();
     return;
   }

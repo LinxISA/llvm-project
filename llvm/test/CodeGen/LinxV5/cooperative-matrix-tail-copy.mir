@@ -51,8 +51,8 @@ tracksRegLiveness: true
 body: |
   bb.0:
     liveins: $shared_s0
-    $tile_u1 = PseudoTCI_EW_Row_SizeI $r0, 16, $r0, 64, 4, 31, 5, $r0, $r0, 64
-    $tile_n1 = PseudoTCI_EW_Row_SizeI $r0, 16, $r0, 128, 1, 31, 7, $r0, $r0, 128
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 64, 4, 31, 5, $r0, 64
+    $tile_n1 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 128, 1, 31, 7, $r0, 128
     INLINEASM &"BSTART.CUBE TMATMUL.ACC, FP16\0AB.DATR FP16, byte0, Zero, RNONE, NOSAT\0AB.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\0AB.DIM zero, 32, ->lb0\0AB.DIM zero, 128, ->lb1\0AB.DIM zero, 64, ->lb2\0AB.IOS ${3:S}, mask=1111\0AB.IOT $1, $2, mask=1111, last, ->$0<${4:Z}>\0A", 25, 786443, def early-clobber $tile_t1, 786441, $tile_n1, 786441, $tile_u1, 655369, $shared_s0, 13, 7
     $tile_t2 = COPY $tile_t1
     BSTOP

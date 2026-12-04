@@ -4318,12 +4318,16 @@ static bool getLinxTileCarrierContract(ASTContext &Ctx, QualType BaseTy,
 
   const TemplateArgumentList &Args = Spec->getTemplateArgs();
   // A source range forwards the parent's complete carrier. Its data()
-  // result must retain the parent storage contract, not the subview's shape:
-  // B.SUBVIEW applies the range only after the source has been bound.
-  if (Spec->getName() == "Subview" || Spec->getName() == "Assemble" ||
-      Spec->getName() == "SubTileView" ||
-      Spec->getName() == "ReductionPrefixView") {
-    if (Args.size() == 0 || Args[0].getKind() != TemplateArgument::Type)
+  // result retains the parent storage contract; B.SUBVIEW applies the range
+  // only after the source has been bound.
+  std::string QualifiedName = Spec->getQualifiedNameAsString();
+  bool IsRegionView = QualifiedName == "pto::region::SubTileView" ||
+                      QualifiedName == "pto::region::ReductionPrefixView";
+  if (IsRegionView || Spec->getName() == "Subview" ||
+      Spec->getName() == "Assemble") {
+    if (Args.size() == 0 || Args[0].getKind() != TemplateArgument::Type ||
+        (IsRegionView &&
+         (Args.size() != 2 || Args[1].getKind() != TemplateArgument::Type)))
       return false;
     return getLinxTileCarrierContract(Ctx, Args[0].getAsType(), Contract);
   }
@@ -4432,6 +4436,9 @@ bool CodeGenFunction::tryEmitLinxTileAggregateCopy(LValue Dest, LValue Src,
       Src.isVolatileQualified())
     return false;
   const auto *RD = cast<CXXRecordDecl>(Ty->getAs<RecordType>()->getDecl());
+  const auto *Owner = dyn_cast<ClassTemplateSpecializationDecl>(RD);
+  if (!Owner || Owner->getQualifiedNameAsString() != "pto::Tile")
+    return false;
   // Tile owns its masks and carrier directly. A user record with bases or
   // special copying semantics must keep the ordinary C++ copy path.
   if (RD->getNumBases() || !RD->isTriviallyCopyable())

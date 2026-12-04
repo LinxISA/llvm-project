@@ -3765,11 +3765,13 @@ def PseudoTReload : PseudoMCalllImpl<(outs TILE_DstWithArrow:$DstTile), (ins GPR
   let mayLoad = 1;
 }
 
+// Optional trailing PredicateBasisType and PEMask retain a PredicateCell
+// descriptor until frame-index elimination expands its numeric transport.
 def PseudoTSpillDesc : PseudoMCalllImpl<(outs),
     (ins TILE_Src_Reg:$SrcTile, GPRSrc:$SrcR,
          uimm17:$ValidCol, uimm17:$ValidRow, uimm17:$PhysicalCol,
          BstartDataType:$DataType, BArgFormat:$Layout,
-         TileSizeWithBracket:$TileSize)> {
+         TileSizeWithBracket:$TileSize, variable_ops)> {
   let isCodeGenOnly = 1;
   let mayStore = 1;
 }
@@ -3777,7 +3779,7 @@ def PseudoTSpillDesc : PseudoMCalllImpl<(outs),
 def PseudoTReloadDesc : PseudoMCalllImpl<(outs TILE_DstWithArrow:$DstTile),
     (ins GPRSrc:$SrcR, uimm17:$ValidCol, uimm17:$ValidRow,
          uimm17:$PhysicalCol, BstartDataType:$DataType, BArgFormat:$Layout,
-         TileSizeWithBracket:$TileSize)> {
+         TileSizeWithBracket:$TileSize, variable_ops)> {
   let isCodeGenOnly = 1;
   let mayLoad = 1;
 }
