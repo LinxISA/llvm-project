@@ -74,6 +74,8 @@ void LinxV5TargetInfo::getTargetDefines(const LangOptions &Opts,
   Builder.defineMacro("__linx_v5");
   Builder.defineMacro("__linx_xlen", "64");
   Builder.defineMacro("__linx_indexed_tlsu_range", "1");
+  if (HasGQMPair)
+    Builder.defineMacro("__linx_gqm_pair", "1");
   StringRef CodeModel = getTargetOpts().CodeModel;
   if (CodeModel == "default")
     CodeModel = "small";
@@ -117,6 +119,7 @@ bool LinxV5TargetInfo::hasFeature(StringRef Feature) const {
   return llvm::StringSwitch<bool>(Feature)
       .Case("linx64v5", true)
       .Case("m", HasM)
+      .Case("gqm-pair", HasGQMPair)
       .Default(false);
 }
 
@@ -126,6 +129,10 @@ bool LinxV5TargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
   for (const auto &Feature : Features) {
     if (Feature == "+m")
       HasM = true;
+    else if (Feature == "+gqm-pair")
+      HasGQMPair = true;
+    else if (Feature == "-gqm-pair")
+      HasGQMPair = false;
   }
   return true;
 }

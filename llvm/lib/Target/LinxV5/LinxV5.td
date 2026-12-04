@@ -31,6 +31,10 @@ def FeatureRelax
     : SubtargetFeature<"relax", "EnableLinkerRelax", "true",
                        "Enable Linker relaxation.">;
 
+def FeatureGQMPair
+    : SubtargetFeature<"gqm-pair", "HasGQMPair", "true",
+                       "Select the paired General Queue Manager ABI">;
+
 def isScalar : Predicate<"Subtarget->isScalar()">,
                           AssemblerPredicate<(all_of Feature64Bit),
                           "'Scalar' (LinxV5 All Scalar)">;
@@ -44,6 +48,11 @@ def hasCSel : Predicate<"Subtarget->hasCSel()">;
 
 def useVBXISel : Predicate<"Subtarget->enableLegacyISel()">;
 def useDAGISel : Predicate<"!Subtarget->enableLegacyISel()">;
+
+def hasGQMPair : Predicate<"Subtarget->hasGQMPair()">,
+    AssemblerPredicate<(all_of FeatureGQMPair), "paired GQM ABI">;
+def noGQMPair : Predicate<"!Subtarget->hasGQMPair()">,
+    AssemblerPredicate<(all_of (not FeatureGQMPair)), "legacy GQM ABI">;
 
 defvar RV32 = DefaultMode;
 def RV64           : HwMode<"+64bit">;
