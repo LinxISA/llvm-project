@@ -126,6 +126,18 @@ void LinxV5InstPrinter::printInst(const MCInst *MI, uint64_t Address,
     printAnnotation(O, Annot);
     return;
   }
+  if (MI->getOpcode() == LinxV5::GQM_PAIR_QPUSH) {
+    O << "\thl.qpush\t[";
+    printOperand(MI, 1, STI, O);
+    O << "], ";
+    printOperand(MI, 2, STI, O);
+    O << ", ";
+    printOperand(MI, 3, STI, O);
+    O << ", ";
+    printDstRWithArrow(MI, 0, STI, O);
+    printAnnotation(O, Annot);
+    return;
+  }
   if (NoAliases || !printAliasInstr(MI, Address, STI, O)) {
     printInstruction(MI, Address, STI, O);
   }

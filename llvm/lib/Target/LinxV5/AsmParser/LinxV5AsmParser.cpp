@@ -4169,6 +4169,15 @@ bool LinxV5AsmParser::parseFPATRNamedOperands(OperandVector &Operands) {
 bool LinxV5AsmParser::ParseInstruction(ParseInstructionInfo &Info,
                                        StringRef Name, SMLoc NameLoc,
                                        OperandVector &Operands) {
+  if (getSTI().getFeatureBits()[LinxV5::FeatureGQMPair] &&
+      Name.startswith_insensitive("hl.qmt"))
+    return Error(NameLoc, "HL.QMT is unavailable with +gqm-pair");
+  if (Name.equals_insensitive("hl.qpush")) {
+    if (getSTI().getFeatureBits()[LinxV5::FeatureGQMPair])
+      Name = "hl.qpush.pair";
+    else if (getLexer().is(AsmToken::LBrac))
+      return Error(NameLoc, "paired HL.QPUSH requires +gqm-pair");
+  }
   PendingTileMacro.reset();
   bool IsLegacyColonSyntax = false;
   if (getLexer().is(AsmToken::Less)) {

@@ -119,6 +119,17 @@ def GPRDstWithOptionalArrow : RegisterOperand<MCSrc> {
   let ParserMatchClass = GPRDstWithOptionalArrowAsmOperand;
 }
 
+// GQM status/results use the broad scalar register set, including zero, but
+// retain an explicit destination arrow in canonical assembly.
+def GQMDstWithArrow : RegisterOperand<MCSrc> {
+  let ParserMatchClass = GPRDstWithOptionalArrowAsmOperand;
+  let PrintMethod = "printDstRWithArrow";
+}
+
+def GQMResultReg : RegisterOperand<MCDst> {
+  let ParserMatchClass = DstRWithArrowAsmOperand;
+}
+
 def RegDepSrcAsmOperand : AsmOperandClass {
   let Name = "RegDepSrc";
   let ParserMethod = "parseRegDepSrc";
@@ -194,6 +205,17 @@ def SrcRUW : RegWithSrcRType<"UW", 0b10>;
 def SrcRNEG : RegWithSrcRType<"NEG", 0b11>;
 def SrcRNOT : RegWithSrcRType<"NOT", 0b11>;
 
+// PTO v0.58 assigns a separate SrcRType encoding to the binary ALU family:
+// 00=.sw, 01=.uw, 10=.neg/.not, 11=unmodified.  Address, comparison and
+// select instructions keep the operand encodings above.  Reusing their
+// parser/print traits preserves the public suffix spelling while making the
+// instruction family own the encoded value.
+def BinarySrcRNONE : RegWithSrcRType<"NONE", 0b11>;
+def BinarySrcRSW : RegWithSrcRType<"SW", 0b00>;
+def BinarySrcRUW : RegWithSrcRType<"UW", 0b01>;
+def BinarySrcRNEG : RegWithSrcRType<"NEG", 0b10>;
+def BinarySrcRNOT : RegWithSrcRType<"NOT", 0b10>;
+
 def ShamtImmAsmOperand : AsmOperandClass {
   let Name = "ShamtImm";
   let ParserMethod = "parseShamtImm";
@@ -216,10 +238,10 @@ class ALUri_Base<bits<3> Func, LinxV5InstOpcode opc, Operand Imm, string opcstr,
     LinxV5Inst_E<type, opc, Func,(outs DstRWithArrow:$DstR), (ins GPRSrc:$SrcL, Imm:$Imm12), opcstr>;
 
 multiclass ALUarith<bits<3> Func, string opcstr, LinxV5InstOpcode opc, LinxV5InstType type> {
-  def ""   : ALUrr_Base<Func, opc, type, SrcRNONE, opcstr>;
-  def _SW  : ALUrr_Base<Func, opc, type, SrcRSW, opcstr>;
-  def _UW  : ALUrr_Base<Func, opc, type, SrcRUW, opcstr>;
-  def _NEG : ALUrr_Base<Func, opc, type, SrcRNEG, opcstr>;
+  def ""   : ALUrr_Base<Func, opc, type, BinarySrcRNONE, opcstr>;
+  def _SW  : ALUrr_Base<Func, opc, type, BinarySrcRSW, opcstr>;
+  def _UW  : ALUrr_Base<Func, opc, type, BinarySrcRUW, opcstr>;
+  def _NEG : ALUrr_Base<Func, opc, type, BinarySrcRNEG, opcstr>;
 }
 
 defm ADD : ALUarith<0b000, "add", OPC_Arithmetic_Operation_64, Type_010>;
@@ -244,10 +266,10 @@ let isReMaterializable = 1, isAsCheapAsAMove = 1 in
 defm SUBI : ALUarithI<0b001, "subi", Type_010>;
 
 multiclass ALUlogic<bits<3> Func, string opcstr, LinxV5InstOpcode opc, LinxV5InstType type> {
-  def ""  :  ALUrr_Base<Func, opc, type, SrcRNONE, opcstr>;
-  def _SW  : ALUrr_Base<Func, opc, type, SrcRSW, opcstr>;
-  def _UW  : ALUrr_Base<Func, opc, type, SrcRUW, opcstr>;
-  def _NOT : ALUrr_Base<Func, opc, type, SrcRNOT, opcstr>;
+  def ""  :  ALUrr_Base<Func, opc, type, BinarySrcRNONE, opcstr>;
+  def _SW  : ALUrr_Base<Func, opc, type, BinarySrcRSW, opcstr>;
+  def _UW  : ALUrr_Base<Func, opc, type, BinarySrcRUW, opcstr>;
+  def _NOT : ALUrr_Base<Func, opc, type, BinarySrcRNOT, opcstr>;
 }
 
 defm AND : ALUlogic<0b010, "and", OPC_Arithmetic_Operation_64, Type_010>;
@@ -2394,7 +2416,7 @@ def FenceFlag : Operand<OtherVT> {
   let DecoderMethod = "decodeUImmOperand<4>";
 }
 
-let PE = PET_SYS in {
+let PE = PET_SYS, Predicates = [noGQMPair] in {
   def FENCE_D : FENCE_BASE<(ins FenceFlag:$PRED, FenceFlag:$SUCC), 0, "fence.d", "$PRED, $SUCC">;
   def FENCE_I : FENCE_BASE<(ins), 1, "fence.i", ""> {
     let PRED = 0b0000;
@@ -4620,7 +4642,6 @@ def HL_CCAT  : V5Inst_48_Contat<0b001, "hl.ccat">;
 def HL_CCATW : V5Inst_48_Contat<0b010, "hl.ccatw">;
 }
 
-// The hl.qmt/hl.qpush instruction output register currently only accepts local registers(t/u).
 class V5Inst_48_Queue<bits<4> Mask, bits<3> Opcode, string opcstr>
     : V5Inst_48_M_A<Opcode, (outs DstRWithArrow:$Dst), (ins GPRSrc:$SrcL, GPRSrc:$SrcR), opcstr> {
       let Inst{47-45} =0b000;
@@ -4655,6 +4676,25 @@ def HL_QPUSH_ER  : V5Inst_48_Queue<0b0011, 0b001, "hl.qpush.er">;
 def HL_QPUSH_HER : V5Inst_48_Queue<0b0111, 0b001, "hl.qpush.her">;
 }
 
+// In QMT forms without the i bit, SrcR is ignored by the architecture.  Keep
+// the physical three-operand spelling and full decode space for binary
+// compatibility, while providing the canonical two-operand aliases with the
+// ignored field encoded as zero.
+let Predicates = [noGQMPair] in {
+def : InstAlias<"hl.qmt $SrcL, $Dst",
+                (HL_QMT DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+def : InstAlias<"hl.qmt.s $SrcL, $Dst",
+                (HL_QMT_S DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+def : InstAlias<"hl.qmt.r $SrcL, $Dst",
+                (HL_QMT_R DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+def : InstAlias<"hl.qmt.e $SrcL, $Dst",
+                (HL_QMT_E DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+def : InstAlias<"hl.qmt.es $SrcL, $Dst",
+                (HL_QMT_ES DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+def : InstAlias<"hl.qmt.er $SrcL, $Dst",
+                (HL_QMT_ER DstRWithArrow:$Dst, GPRSrc:$SrcL, R0), 1>;
+}
+
 class V5Inst_48_Queue_Qpop<bits<2> Mask, string opcstr>
     : V5Inst_48_M_A<0b010, (outs DstRWithArrow:$Dst, GPRSrc:$Dst1), (ins GPRSrc:$SrcL), opcstr> {
       bits<5> Dst1;
@@ -4668,11 +4708,191 @@ class V5Inst_48_Queue_Qpop<bits<2> Mask, string opcstr>
       let AsmString =  opcstr # "\t$SrcL, $Dst, $Dst1";
     }
 
-let PE = PET_SYS in {
+let PE = PET_SYS, Predicates = [noGQMPair] in {
 def HL_QPOP    : V5Inst_48_Queue_Qpop<0b00, "hl.qpop">;
 def HL_QPOP_R  : V5Inst_48_Queue_Qpop<0b10, "hl.qpop.r">;
 def HL_QPOP_E  : V5Inst_48_Queue_Qpop<0b01, "hl.qpop.e">;
 def HL_QPOP_ER : V5Inst_48_Queue_Qpop<0b11, "hl.qpop.er">;
+}
+
+// Paired GQM ABI.  The feature is mutually exclusive with the legacy
+// QMT/QPUSH/QPOP interpretation of this root.
+class V5Inst_48_GQMPair<bits<3> Func, bits<1> AQ, bits<1> RL,
+                        dag outs, dag ins, string opcstr>
+    : V5Inst_48_base<outs, ins, opcstr, ""> {
+  bits<5> Base;
+  bits<5> Low;
+  bits<5> High;
+  bits<5> Status;
+
+  let Inst{47-44} = 0b0000;
+  let Inst{43} = 0b0;
+  let Inst{42} = AQ;
+  let Inst{41} = RL;
+  let Inst{40-36} = Low;
+  let Inst{35-31} = Base;
+  let Inst{30-28} = Func;
+  let Inst{27-23} = Status;
+  let Inst{22-20} = 0b111;
+  let Inst{19-17} = 0b110;
+  let Inst{16} = 0b1;
+  let Inst{15-11} = High;
+  let Inst{10-4} = 0b0000000;
+  let Inst{3-1} = 0b111;
+  let Inst{0} = 0b0;
+  let hasSideEffects = 1;
+}
+
+class V5Inst_48_GQMPush<bits<1> AQ, bits<1> RL, string opcstr>
+    : V5Inst_48_GQMPair<0b001, AQ, RL,
+        (outs GQMDstWithArrow:$Status),
+        (ins GPRSrc:$Base, GPRSrc:$Low, GPRSrc:$High), opcstr> {
+  let AsmString = opcstr # "\t[$Base], $Low, $High, $Status";
+  let mayStore = 1;
+}
+
+class V5Inst_48_GQMPop<bits<1> AQ, bits<1> RL, string opcstr>
+    : V5Inst_48_GQMPair<0b010, AQ, RL,
+        (outs GQMDstWithArrow:$Status, GQMResultReg:$Low,
+              GQMResultReg:$High),
+        (ins GPRSrc:$Base), opcstr> {
+  let Inst{40-36} = High;
+  let Inst{15-11} = Low;
+  let AsmString = opcstr # "\t[$Base], $Status, $Low, $High";
+  let mayLoad = 1;
+}
+
+class V5Inst_48_GQMInit<bits<1> AQ, bits<1> RL, string opcstr>
+    : V5Inst_48_GQMPair<0b100, AQ, RL,
+        (outs GQMDstWithArrow:$Status),
+        (ins GPRSrc:$Base, GPRSrc:$Low), opcstr> {
+  let High = 0;
+  let AsmString = opcstr # "\t[$Base], $Low, $Status";
+  let mayLoad = 1;
+  let mayStore = 1;
+}
+
+class V5Inst_48_GQMRemaining<bits<1> AQ, bits<1> RL, string opcstr>
+    : V5Inst_48_GQMPair<0b101, AQ, RL,
+        (outs GQMDstWithArrow:$Status, GQMResultReg:$High),
+        (ins GPRSrc:$Base), opcstr> {
+  let Low = 0;
+  let AsmString = opcstr # "\t[$Base], $Status, $High";
+  let mayLoad = 1;
+}
+
+multiclass GQMPushPair<string opcstr> {
+  // Internal matcher name avoids the legacy bare-QPUSH operand parser.  The
+  // parser and printer expose the architectural spelling `hl.qpush`.
+  def ""    : V5Inst_48_GQMPush<0, 0, opcstr # ".pair">;
+  def _AQ   : V5Inst_48_GQMPush<1, 0, opcstr # ".aq">;
+  def _RL   : V5Inst_48_GQMPush<0, 1, opcstr # ".rl">;
+  def _AQRL : V5Inst_48_GQMPush<1, 1, opcstr # ".aqrl">;
+}
+multiclass GQMPopPair<string opcstr> {
+  def ""    : V5Inst_48_GQMPop<0, 0, opcstr>;
+  def _AQ   : V5Inst_48_GQMPop<1, 0, opcstr # ".aq">;
+  def _RL   : V5Inst_48_GQMPop<0, 1, opcstr # ".rl">;
+  def _AQRL : V5Inst_48_GQMPop<1, 1, opcstr # ".aqrl">;
+}
+multiclass GQMInitPair<string opcstr> {
+  def ""    : V5Inst_48_GQMInit<0, 0, opcstr>;
+  def _AQ   : V5Inst_48_GQMInit<1, 0, opcstr # ".aq">;
+  def _RL   : V5Inst_48_GQMInit<0, 1, opcstr # ".rl">;
+  def _AQRL : V5Inst_48_GQMInit<1, 1, opcstr # ".aqrl">;
+}
+multiclass GQMRemainingPair<string opcstr> {
+  def ""    : V5Inst_48_GQMRemaining<0, 0, opcstr>;
+  def _AQ   : V5Inst_48_GQMRemaining<1, 0, opcstr # ".aq">;
+  def _RL   : V5Inst_48_GQMRemaining<0, 1, opcstr # ".rl">;
+  def _AQRL : V5Inst_48_GQMRemaining<1, 1, opcstr # ".aqrl">;
+}
+
+// InterCore shareability carrier.  Low halfword 0x0a1f selects a 48-bit
+// inner instruction with InterCore scope; the inner GQM word occupies bits
+// 63:16 unchanged.
+class V5Inst_64_GQMPair<bits<3> Func, bits<1> AQ, bits<1> RL,
+                        dag outs, dag ins, string opcstr>
+    : V5Inst_64_base<outs, ins, opcstr, ""> {
+  bits<5> Base;
+  bits<5> Low;
+  bits<5> High;
+  bits<5> Status;
+  let PE = PET_SYS;
+  let Inst{63-60} = 0b0000;
+  let Inst{59} = 0b0;
+  let Inst{58} = AQ;
+  let Inst{57} = RL;
+  let Inst{56-52} = Low;
+  let Inst{51-47} = Base;
+  let Inst{46-44} = Func;
+  let Inst{43-39} = Status;
+  let Inst{38-36} = 0b111;
+  let Inst{35-33} = 0b110;
+  let Inst{32} = 0b1;
+  let Inst{31-27} = High;
+  let Inst{26-16} = 0b00000001110;
+  let Inst{15-0} = 0x0a1f;
+  let hasSideEffects = 1;
+}
+
+class V5Inst_64_GQMPush<bits<1> AQ, bits<1> RL, string opcstr>
+    : V5Inst_64_GQMPair<0b001, AQ, RL,
+        (outs GQMDstWithArrow:$Status),
+        (ins GPRSrc:$Base, GPRSrc:$Low, GPRSrc:$High), opcstr> {
+  let AsmString = opcstr # "\t[$Base], $Low, $High, $Status";
+  let mayStore = 1;
+}
+class V5Inst_64_GQMPop<bits<1> AQ, bits<1> RL, string opcstr>
+    : V5Inst_64_GQMPair<0b010, AQ, RL,
+        (outs GQMDstWithArrow:$Status, GQMResultReg:$Low,
+              GQMResultReg:$High),
+        (ins GPRSrc:$Base), opcstr> {
+  let Inst{56-52} = High;
+  let Inst{31-27} = Low;
+  let AsmString = opcstr # "\t[$Base], $Status, $Low, $High";
+  let mayLoad = 1;
+}
+class V5Inst_64_GQMInit<bits<1> AQ, bits<1> RL, string opcstr>
+    : V5Inst_64_GQMPair<0b100, AQ, RL,
+        (outs GQMDstWithArrow:$Status),
+        (ins GPRSrc:$Base, GPRSrc:$Low), opcstr> {
+  let High = 0;
+  let AsmString = opcstr # "\t[$Base], $Low, $Status";
+  let mayLoad = 1;
+  let mayStore = 1;
+}
+class V5Inst_64_GQMRemaining<bits<1> AQ, bits<1> RL, string opcstr>
+    : V5Inst_64_GQMPair<0b101, AQ, RL,
+        (outs GQMDstWithArrow:$Status, GQMResultReg:$High),
+        (ins GPRSrc:$Base), opcstr> {
+  let Low = 0;
+  let AsmString = opcstr # "\t[$Base], $Status, $High";
+  let mayLoad = 1;
+}
+
+let Predicates = [hasGQMPair] in {
+defm GQM_PAIR_QPUSH : GQMPushPair<"hl.qpush">;
+defm GQM_PAIR_QPOP : GQMPopPair<"hl.qpop">;
+defm GQM_PAIR_QINIT : GQMInitPair<"hl.qinit">;
+defm GQM_PAIR_QRMNCNT : GQMRemainingPair<"hl.qrmncnt">;
+
+def GQM_PAIR_QPUSH_INTER : V5Inst_64_GQMPush<0, 0, "hl.qpush.inter">;
+def GQM_PAIR_QPUSH_INTER_AQ : V5Inst_64_GQMPush<1, 0, "hl.qpush.inter.aq">;
+def GQM_PAIR_QPUSH_INTER_RL : V5Inst_64_GQMPush<0, 1, "hl.qpush.inter.rl">;
+def GQM_PAIR_QPUSH_INTER_AQRL : V5Inst_64_GQMPush<1, 1, "hl.qpush.inter.aqrl">;
+def GQM_PAIR_QPOP_INTER : V5Inst_64_GQMPop<0, 0, "hl.qpop.inter">;
+def GQM_PAIR_QPOP_INTER_AQ : V5Inst_64_GQMPop<1, 0, "hl.qpop.inter.aq">;
+def GQM_PAIR_QPOP_INTER_RL : V5Inst_64_GQMPop<0, 1, "hl.qpop.inter.rl">;
+def GQM_PAIR_QPOP_INTER_AQRL : V5Inst_64_GQMPop<1, 1, "hl.qpop.inter.aqrl">;
+def GQM_PAIR_QINIT_INTER : V5Inst_64_GQMInit<0, 0, "hl.qinit.inter">;
+def GQM_PAIR_QINIT_INTER_AQ : V5Inst_64_GQMInit<1, 0, "hl.qinit.inter.aq">;
+def GQM_PAIR_QINIT_INTER_RL : V5Inst_64_GQMInit<0, 1, "hl.qinit.inter.rl">;
+def GQM_PAIR_QINIT_INTER_AQRL : V5Inst_64_GQMInit<1, 1, "hl.qinit.inter.aqrl">;
+def GQM_PAIR_QRMNCNT_INTER : V5Inst_64_GQMRemaining<0, 0, "hl.qrmncnt.inter">;
+def GQM_PAIR_QRMNCNT_INTER_AQ : V5Inst_64_GQMRemaining<1, 0, "hl.qrmncnt.inter.aq">;
+def GQM_PAIR_QRMNCNT_INTER_RL : V5Inst_64_GQMRemaining<0, 1, "hl.qrmncnt.inter.rl">;
+def GQM_PAIR_QRMNCNT_INTER_AQRL : V5Inst_64_GQMRemaining<1, 1, "hl.qrmncnt.inter.aqrl">;
 }
 //===--------------------------------------LinxV5 64bits Scalar inst-----------------------------------------------===
 

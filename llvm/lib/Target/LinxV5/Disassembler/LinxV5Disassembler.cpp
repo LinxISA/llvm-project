@@ -638,6 +638,71 @@ static DecodeStatus decodeOneLinxV5Instruction(MCInst &MI, uint64_t &Size,
     }
   }
 
+  if (Result != MCDisassembler::Fail &&
+      STI.getFeatureBits()[LinxV5::FeatureGQMPair]) {
+    auto RemapLegacyPush = [&](unsigned Opcode) {
+      // The paired High field occupies bits that legacy QPUSH fixed to zero.
+      MI.setOpcode(Opcode);
+      MI.addOperand(MCOperand::createReg(LinxV5::R0));
+    };
+    auto RemapLegacyPop = [&](unsigned Opcode) {
+      // Legacy operand order is status, low, base.  Paired order adds High
+      // between Low and Base; the overlapping legacy High field is zero.
+      MCInst Pair;
+      Pair.setOpcode(Opcode);
+      Pair.addOperand(MI.getOperand(0));
+      Pair.addOperand(MI.getOperand(1));
+      Pair.addOperand(MCOperand::createReg(LinxV5::R0));
+      Pair.addOperand(MI.getOperand(2));
+      MI = Pair;
+    };
+    switch (MI.getOpcode()) {
+    case LinxV5::HL_QMT:
+    case LinxV5::HL_QMT_I:
+    case LinxV5::HL_QMT_S:
+    case LinxV5::HL_QMT_R:
+    case LinxV5::HL_QMT_E:
+    case LinxV5::HL_QMT_IS:
+    case LinxV5::HL_QMT_IR:
+    case LinxV5::HL_QMT_IE:
+    case LinxV5::HL_QMT_ES:
+    case LinxV5::HL_QMT_ER:
+    case LinxV5::HL_QMT_IES:
+    case LinxV5::HL_QMT_IER:
+    case LinxV5::HL_QPUSH_H:
+    case LinxV5::HL_QPUSH_HE:
+    case LinxV5::HL_QPUSH_HR:
+    case LinxV5::HL_QPUSH_HER:
+      return MCDisassembler::Fail;
+    case LinxV5::HL_QPUSH:
+      RemapLegacyPush(LinxV5::GQM_PAIR_QPUSH);
+      break;
+    case LinxV5::HL_QPUSH_R:
+      RemapLegacyPush(LinxV5::GQM_PAIR_QPUSH_AQ);
+      break;
+    case LinxV5::HL_QPUSH_E:
+      RemapLegacyPush(LinxV5::GQM_PAIR_QPUSH_RL);
+      break;
+    case LinxV5::HL_QPUSH_ER:
+      RemapLegacyPush(LinxV5::GQM_PAIR_QPUSH_AQRL);
+      break;
+    case LinxV5::HL_QPOP:
+      RemapLegacyPop(LinxV5::GQM_PAIR_QPOP);
+      break;
+    case LinxV5::HL_QPOP_R:
+      RemapLegacyPop(LinxV5::GQM_PAIR_QPOP_AQ);
+      break;
+    case LinxV5::HL_QPOP_E:
+      RemapLegacyPop(LinxV5::GQM_PAIR_QPOP_RL);
+      break;
+    case LinxV5::HL_QPOP_ER:
+      RemapLegacyPop(LinxV5::GQM_PAIR_QPOP_AQRL);
+      break;
+    default:
+      break;
+    }
+  }
+
   return Result;
 }
 
