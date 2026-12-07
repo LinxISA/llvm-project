@@ -1,7 +1,7 @@
 bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
                                              const MCSubtargetInfo &STI,
                                              raw_ostream &O) {
-  if (MI->getNumOperands() < 3 ||
+  if (MI->getNumOperands() < 4 ||
       llvm::any_of(*MI, [](const MCOperand &Op) { return !Op.isImm(); }))
     return false;
   unsigned FormIndex = MI->getOperand(0).getImm();
@@ -10,7 +10,10 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
   const TileMacroFormDesc &Form = TileMacroForms[FormIndex];
   unsigned HeaderType = MI->getOperand(1).getImm();
   unsigned NumCommands = MI->getOperand(2).getImm();
-  unsigned OperandIndex = 3;
+  unsigned Compaction = MI->getOperand(3).getImm();
+  if (Compaction > 1)
+    return false;
+  unsigned OperandIndex = 4;
   SmallVector<MCInst, 24> Commands;
   for (unsigned I = 0; I != NumCommands; ++I) {
     if (OperandIndex + 2 > MI->getNumOperands())
@@ -336,7 +339,8 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
       // MGATHER.MASK offset, predicate and destination. Merge those expected
       // roles; the decoder below accepts either one compact record or several
       // ordinary records.
-      for (unsigned Next = C + 1; Next != Form.NumCommands; ++Next) {
+      for (unsigned Next = C + 1;
+           Compaction && Next != Form.NumCommands; ++Next) {
         const auto &Adjacent =
             TileMacroCommands[Form.FirstCommand + Next];
         if (StringRef(Form.FormID).contains("-range") ||

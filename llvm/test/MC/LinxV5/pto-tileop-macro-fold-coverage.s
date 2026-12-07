@@ -5,6 +5,8 @@
 
 # Regression coverage for the TileOp macro folding gaps fixed together with
 # the binder compaction work:
+#  * Prefer an exact catalog IOT grouping before trying the legacy adjacent-role
+#    compaction fallback, so split and compact TMOV forms stay unambiguous.
 #  * PTO #291 elementwise carrier layouts: B.DATR CUBE_M32/CUBE_M16 with an
 #    ordinary elementwise op must still fold (the catalog form now carries an
 #    optional Layout configuration).
@@ -80,6 +82,24 @@ B.IOT t#2, t#10, mask=1111, last, ->t<4>
 B.IOR [a0], []
 BSTOP
 
-# CHECK: MGATHER_MASK <Col=4, ValidRow=32, U64, Zero, CUBE_M32>, [base=a0], T#2, T#10, ->T<1KB>
+# LB2 is absent and defaults to one; preserve that physical column count rather
+# than replacing it with LB0 (the valid column count).
+# CHECK: MGATHER_MASK <Encoding=E1, Col=1, ValidRow=32, ValidCol=4, U64, Zero, CUBE_M32>, [base=a0], T#2, T#10, ->T<1KB>
+
+# A split TMOV uses the unencoded two-command catalog form.
+BSTART.TLSU TMOV, FP32
+B.IOT t#1, mask=1111
+B.IOT mask=1111, last, ->u<8KB>
+BSTOP
+
+# CHECK: TMOV <{{(Encoding=E1, )?}}FP32>, T#1, ->U<8KB>
+
+# A compact TMOV uses the separately encoded combined catalog form. It must not
+# also match the split form after compatibility compaction.
+BSTART.TLSU TMOV, FP32
+B.IOT t#1, mask=1111, last, ->u<8KB>
+BSTOP
+
+# CHECK: TMOV <{{(Encoding=E1, )?}}FP32>, T#1, ->U<8KB>
 
 
