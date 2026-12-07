@@ -228,6 +228,9 @@ int getPseudoMap(uint16_t Opcode);
 bool isRAInstrOfInlineASMBlock(MachineInstr &MI);
 
 bool isTileOp(const MachineInstr &MI);
+/// Return whether MI starts an independent dynamic block when block headers
+/// are emitted. Keep condition setup placement consistent with this boundary.
+bool isHeaderIsolationInstr(MachineInstr &MI);
 /// Return a destination-free B.ASSEMBLE continuation's Local ParentRef, or
 /// NoRegister when the inline-asm bundle has no such source-form binder.
 Register getAssembleParentRef(const MachineInstr &MI);

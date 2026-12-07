@@ -72,7 +72,7 @@ private:
 char LinxV5ExpandPseudo::ID = 0;
 
 static bool isLinxV5BlockTerminator(MachineInstr *MI) {
-  return MI->isTerminator() || LinxV5::isIsolateInstr(*MI);
+  return MI->isTerminator() || LinxV5::isHeaderIsolationInstr(*MI);
 }
 
 template <typename T> inline T prev_nodbg_cfi(T It, T Begin) {
@@ -267,6 +267,10 @@ static MachineInstr *matchOpc(unsigned Opc, Register Reg, Register Clobber,
     return nullptr;
   for (auto MBBI = Before, MBBB = MBB.begin(); MBBI != MBBB; --MBBI) {
     MachineInstr &MI = *std::prev(MBBI);
+    // Folding a compare into its producer also moves SETC. Do not undo the
+    // block boundary respected by calcSETCPos.
+    if (isLinxV5BlockTerminator(&MI))
+      return nullptr;
     if (MI.getOpcode() == Opc && MI.getOperand(0).getReg() == Reg) {
       return hasOnlyOneUse(Reg, MBB, &MI);
     } else if (MI.definesRegister(Reg) || MI.definesRegister(Clobber) ||
@@ -673,7 +677,7 @@ LinxV5ExpandPseudo::calcSETCPos(MachineBasicBlock::iterator UseMI) {
   for (; MBBI != MBBB;) {
     MachineInstr &MI = *(--MBBI);
 
-    if (LinxV5::isIsolateInstr(MI))
+    if (isLinxV5BlockTerminator(&MI))
       return std::next(MI.getIterator());
 
     for (auto &DefMO : MI.defs()) {
