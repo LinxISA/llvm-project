@@ -1,0 +1,40 @@
+# RUN: llc -mtriple=linx64v5 -verify-machineinstrs -run-pass=linxv5-shared-reuse-finalize,linxv5-emit-header -linxv5-kill-insert=all -linxv5-kill-exclude-csr=false -linxv5-kill-exclude-argreg=false %s -o - | FileCheck %s
+
+# The scalar block uses R2. S0 and S10 are live across it and must not affect
+# the mask. The mask sets all bits except the live R2 and reserved R0/R1/R10.
+# CHECK-LABEL: bb.1.scalar:
+# CHECK: liveins: {{.*}}$shared_s0{{.*}}$shared_s10
+# CHECK: KILLInst 16776184
+
+--- |
+  define void @shared_live_across_scalar_block() {
+  entry:
+    br label %scalar
+  scalar:
+    br label %read
+  read:
+    ret void
+  }
+...
+---
+name: shared_live_across_scalar_block
+tracksRegLiveness: true
+body: |
+  bb.0.entry:
+    successors: %bb.1
+    liveins: $r2
+    INLINEASM &"B.IOS mask=1111, ->${0:S}<128B>\0AB.IOS mask=1111, ->${1:S}<128B>", 1, 655370, def $shared_s0, 655370, def $shared_s10
+    PseudoBR %bb.1
+
+  bb.1.scalar:
+    successors: %bb.2
+    liveins: $r2, $shared_s0, $shared_s10
+    SETC_EQ $r2, $r0, implicit-def dead $carg
+    PseudoBR %bb.2
+
+  bb.2.read:
+    liveins: $shared_s0, $shared_s10
+    INLINEASM &"B.IOS ${0:S}, mask=1111\0AB.IOS ${1:S}, mask=1111", 1, 720905, $shared_s0, 720905, $shared_s10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+...

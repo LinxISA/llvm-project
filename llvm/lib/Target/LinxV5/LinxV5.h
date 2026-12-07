@@ -20,7 +20,6 @@
 #include "llvm/Target/TargetMachine.h"
 
 namespace llvm {
-extern cl::opt<bool> EnableGenericElement;
 class LinxV5TargetMachine;
 class AsmPrinter;
 class FunctionPass;
@@ -28,6 +27,7 @@ class MCInst;
 class MCOperand;
 class MachineInstr;
 class MachineOperand;
+class ModulePass;
 class PassRegistry;
 
 void LowerLinxV5MachineInstrToMCInst(const MachineInstr *MI, MCInst &OutMI,
@@ -37,80 +37,50 @@ bool LowerLinxV5MachineOperandToMCOperand(const MachineOperand &MO,
                                           const AsmPrinter &AP);
 
 FunctionPass *createLinxV5ISelDag(LinxV5TargetMachine &TM);
+struct LinxV5ScalarShareabilityEarlyPass
+    : PassInfoMixin<LinxV5ScalarShareabilityEarlyPass> {
+  const LinxV5TargetMachine *TM;
+  explicit LinxV5ScalarShareabilityEarlyPass(
+      const LinxV5TargetMachine *TM = nullptr)
+      : TM(TM) {}
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+FunctionPass *
+createLinxV5ScalarShareabilityPass(const LinxV5TargetMachine *TM = nullptr);
+void initializeLinxV5ScalarShareabilityPass(PassRegistry &);
+FunctionPass *createLinxV5SharedReuseFinalizePass();
+void initializeLinxV5SharedReuseFinalizePass(PassRegistry &);
 
 FunctionPass *createLinxV5AnnotateControlFlowPass();
 void initializeLinxV5AnnotateControlFlowPass(PassRegistry &);
 
-FunctionPass *createLinxV5ElementwiseMaskPass();
-void initializeLinxV5ElementwiseMaskPass(PassRegistry &);
-
-FunctionPass *createLinxV5ElementRegionPreparePass();
-FunctionPass *createLinxV5ElementRegionPass();
-FunctionPass *createLinxV5ElementRegionVerifierPass();
-void initializeLinxV5ElementRegionPrepareLegacyPassPass(PassRegistry &);
-void initializeLinxV5ElementRegionLegacyPassPass(PassRegistry &);
-void initializeLinxV5ElementRegionVerifierLegacyPassPass(PassRegistry &);
-
-struct LinxV5ElementRegionPreparePass
-    : PassInfoMixin<LinxV5ElementRegionPreparePass> {
+FunctionPass *createLinxV5TileContractVerifierPass();
+void initializeLinxV5TileContractVerifierLegacyPass(PassRegistry &);
+struct LinxV5TileContractVerifierPass
+    : PassInfoMixin<LinxV5TileContractVerifierPass> {
+  bool Early;
+  explicit LinxV5TileContractVerifierPass(bool Early = false) : Early(Early) {}
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
   static bool isRequired() { return true; }
 };
 
-struct LinxV5ElementRegionPromotePass
-    : PassInfoMixin<LinxV5ElementRegionPromotePass> {
+FunctionPass *createLinxV5TileDefinednessPass();
+void initializeLinxV5TileDefinednessPass(PassRegistry &);
+
+struct LinxV5PrivateObjectPromotionPass
+    : PassInfoMixin<LinxV5PrivateObjectPromotionPass> {
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
 };
 
-struct LinxV5ElementRegionPass : PassInfoMixin<LinxV5ElementRegionPass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-// Explicit IR development stage. Target legalization must consume the retained
-// mandatory region sentinel before this output can enter instruction selection.
-struct LinxV5ElementPredicationPass
-    : PassInfoMixin<LinxV5ElementPredicationPass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5ElementTileLegalizationPass
-    : PassInfoMixin<LinxV5ElementTileLegalizationPass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5LocalTileABIPromotionPass
-    : PassInfoMixin<LinxV5LocalTileABIPromotionPass> {
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5ElementCallContextPass
-    : PassInfoMixin<LinxV5ElementCallContextPass> {
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5GenericElementPreparePass
-    : PassInfoMixin<LinxV5GenericElementPreparePass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-struct LinxV5ElementRegionVerifierPass
-    : PassInfoMixin<LinxV5ElementRegionVerifierPass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-
-// Issue #120: rewrite boundary CUBE Tile carrier accesses (marked by
-// clang's "linx.tile.carrier:v1" ptr.annotations) into blk.tload/tstore
-// layout transports, and strip non-boundary annotations before SROA.
+// Promote private carrier fields and rewrite marked numeric boundaries into
+// typed layout transports. Early preparation protects M-layout accesses from
+// GVN/PRE; N8 and cross-call handling stay after normal optimization/inlining.
 struct LinxV5TileCarrierTransportPass
     : PassInfoMixin<LinxV5TileCarrierTransportPass> {
+  bool Early;
+  explicit LinxV5TileCarrierTransportPass(bool Early = false)
+      : Early(Early) {}
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
   static bool isRequired() { return true; }
 };

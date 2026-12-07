@@ -25,6 +25,15 @@ namespace llvm {
 
 // LinxV5II - This namespace holds all of the target specific flags that
 // instruction info tracks. All definitions must match LinxV5InstrFormats.td.
+namespace LinxV5Shareability {
+// Returns zero for an excluded or unsupported base opcode.
+unsigned scopedOpcode(unsigned Base, unsigned Scope);
+unsigned codegenOpcode(unsigned Base, unsigned Scope);
+unsigned baseOpcode(unsigned Scoped);
+constexpr uint64_t Marker = 1ULL << 22;
+inline bool isScoped(uint64_t Flags) { return Flags & Marker; }
+} // namespace LinxV5Shareability
+
 namespace LinxV5II {
 enum TII {
   // {0~7} For MC Fix-up
@@ -455,6 +464,17 @@ enum DataType {
   EMPTY_DataType = 31
 };
 
+inline bool atomicTStoreDataTypeLegal(unsigned Operation, unsigned Type) {
+  if (Operation >= 6)
+    return Operation <= 7 && Type == U32;
+  if (Operation >= 3)
+    return Type == U32 || Type == U64;
+  if (Operation >= 1)
+    return Type == S32 || Type == S64 || Type == U32 || Type == U64;
+  return Type == FP16 || Type == BF16 || Type == FP32 || Type == FP64 ||
+         Type == S32 || Type == U32 || Type == U64;
+}
+
 // Predicate-GPR carrier widths admitted by the indexed TLSU schema.
 // Zero means the dtype has no GPR execution-mask carrier.
 inline unsigned indexedTLSUMaskWords(unsigned Type) {
@@ -603,8 +623,8 @@ enum TileOPTEPL {
 };
 
 enum FenceFlag {
-  FF_MEMW = 1 << 0,
-  FF_MEMR = 1 << 1,
+  FF_MEMR = 1 << 0,
+  FF_MEMW = 1 << 1,
   FF_DEVO = 1 << 2,
   FF_DEVI = 1 << 3,
   FF_MASK = 15

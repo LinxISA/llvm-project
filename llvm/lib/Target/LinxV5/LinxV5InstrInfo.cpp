@@ -15,22 +15,28 @@
 #include "LinxV5MachineFunctionInfo.h"
 #include "LinxV5Subtarget.h"
 #include "LinxV5TargetMachine.h"
+#include "LinxV5TileDimension.h"
 #include "MCTargetDesc/LinxV5BaseInfo.h"
 #include "MCTargetDesc/LinxV5MatInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/CodeGen/LiveIntervals.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/LiveRangeEdit.h"
 #include "llvm/CodeGen/LiveRegMatrix.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/LLVMContext.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -115,82 +121,90 @@ STATISTIC(NumTileReload, "Number of jcore-tile reg reloads");
 
 static inline MachineOperand *getAsmOperand(MachineInstr *MI, unsigned Val) {
   unsigned OpNo = InlineAsm::MIOp_FirstOperand;
-
-  // Scan to find the machine operand number for the operand.
-  for (; Val; --Val) {
-    if (OpNo >= MI->getNumOperands())
-      break;
-    unsigned OpFlags = MI->getOperand(OpNo).getImm();
-    OpNo += InlineAsm::getNumOperandRegisters(OpFlags) + 1;
+  while (OpNo < MI->getNumOperands() && MI->getOperand(OpNo).isImm()) {
+    unsigned Count =
+        InlineAsm::getNumOperandRegisters(MI->getOperand(OpNo).getImm());
+    if (Count >= MI->getNumOperands() - OpNo)
+      return nullptr;
+    if (!Val)
+      return Count ? &MI->getOperand(OpNo + 1) : nullptr;
+    --Val;
+    OpNo += Count + 1;
   }
-
-  // We may have a location metadata attached to the end of the
-  // instruction, and at no point should see metadata at any
-  // other point while processing. It's an error if so.
-  if (OpNo >= MI->getNumOperands() || MI->getOperand(OpNo).isMetadata()) {
-    return nullptr;
-  } else {
-    unsigned OpFlags = MI->getOperand(OpNo).getImm();
-    ++OpNo; // Skip over the ID number.
-    return &MI->getOperand(OpNo);
-  }
+  return nullptr;
 }
 
-static inline const char *parseAsmOperand(MachineInstr *MI, const char *p,
-                                          MachineOperand *&MO) {
-  if (*p != '$')
+MachineOperand *LinxV5::parseAsmOperand(MachineInstr *MI, StringRef &Text,
+                                       char *Modifier) {
+  StringRef Remainder = Text;
+  if (!Remainder.consume_front("$"))
     return nullptr;
-  ++p;
-  bool hasBraces = false;
-  if (*p == '{') {
-    hasBraces = true;
-    ++p;
+  bool Braced = Remainder.consume_front("{");
+  StringRef Digits = Remainder.take_while(isDigit);
+  unsigned Group;
+  if (Digits.getAsInteger(10, Group))
+    return nullptr;
+  Remainder = Remainder.drop_front(Digits.size());
+  char Code = 0;
+  if (Braced) {
+    if (Remainder.consume_front(":")) {
+      if (Remainder.empty() || Remainder.front() == '}')
+        return nullptr;
+      Code = Remainder.front();
+      Remainder = Remainder.drop_front();
+    }
+    if (!Remainder.consume_front("}"))
+      return nullptr;
   }
-  unsigned NumDigits = 0;
-  while (isDigit(p[NumDigits]))
-    ++NumDigits;
-  unsigned Val = 0;
-  if (StringRef(p, NumDigits).getAsInteger(10, Val))
-    report_fatal_error("Invalid inline asm operand number!");
-  MO = getAsmOperand(MI, Val);
+  Text = Remainder;
+  if (Modifier)
+    *Modifier = Code;
+  return getAsmOperand(MI, Group);
+}
 
-  p += NumDigits;
-
-  if (hasBraces) {
-    while (*p++ != '}')
-      ;
-  }
-  return p;
+static const char *parseAsmOperand(MachineInstr *MI, const char *Text,
+                                   MachineOperand *&MO) {
+  StringRef Remainder = Text;
+  MO = LinxV5::parseAsmOperand(MI, Remainder);
+  return Remainder.data() == Text ? nullptr : Remainder.data();
 }
 
 // parse '${1}<${2}>'
-static inline const char *
-parseTileDstWithSize(LinxV5::SingleAsm &SA, MachineInstr *MI, const char *p) {
-  MachineOperand *Dst = nullptr;
-  p = parseAsmOperand(MI, p, Dst);
-
-  if (!p || !Dst)
-    return nullptr;
+static bool parseTileDstWithSize(LinxV5::SingleAsm &SA, MachineInstr *MI,
+                                 StringRef &Text) {
+  MachineOperand *Dst = LinxV5::parseAsmOperand(MI, Text);
+  if (!Dst)
+    return false;
 
   // v5: "->$N" without <size> — size is now TSize=%c[N] earlier in the
   // string, not embedded in the dst operand. Record def with size=0
   // (implicit/unknown); callers handle size=0 by falling back to other
   // size sources (e.g. TileDType).
-  if (*p != '<') {
+  if (!Text.consume_front("<")) {
     // v5 form: ->dst without <size>
     SA.Defs.push_back(Dst);
     SA.Sizes.push_back(0);
-    return p;
+    return true;
   }
 
-  // v4 form: ->dst<size>
-  MachineOperand *Size = nullptr;
-  p = parseAsmOperand(MI, p + 1, Size);
-
-  if (!p)
-    return nullptr;
-  if (*p != '>')
-    return nullptr;
+  size_t End = Text.find('>');
+  if (End == StringRef::npos)
+    return false;
+  StringRef Field = Text.take_front(End);
+  unsigned SizeCode = 0;
+  if (Field.startswith("$")) {
+    MachineOperand *Size = LinxV5::parseAsmOperand(MI, Field);
+    if (!Field.empty())
+      return false;
+    if (Size && Size->isImm())
+      SizeCode = Size->getImm();
+  } else {
+    while (SizeCode <= LinxV5SizeCode::SharedMaxSizeCode &&
+           Field != LinxV5SizeCode::sizeCodeToString(SizeCode))
+      ++SizeCode;
+    if (SizeCode > LinxV5SizeCode::SharedMaxSizeCode)
+      return false;
+  }
   SA.Defs.push_back(Dst);
   // The <size> field is expected to bind an immediate TSize code ("i"
   // constraint).  If it resolves to a register (or cannot be resolved) instead
@@ -200,8 +214,9 @@ parseTileDstWithSize(LinxV5::SingleAsm &SA, MachineInstr *MI, const char *p) {
   // long before the AsmPrinter's :Z handler can emit its "0B" sentinel.  Record
   // an unknown size (0) and let downstream size resolution proceed, matching
   // the v5 no-<size> fallback above and the AsmPrinter's parallel :Z guard.
-  SA.Sizes.push_back(Size && Size->isImm() ? Size->getImm() : 0);
-  return p + 1;
+  SA.Sizes.push_back(SizeCode);
+  Text = Text.drop_front(End + 1);
+  return true;
 }
 
 static inline const char *skipSeparator(const char *p) {
@@ -210,8 +225,131 @@ static inline const char *skipSeparator(const char *p) {
   return p;
 }
 
+static bool isMatrixInlineAsm(StringRef Text) {
+  return Text.startswith("BSTART.TGEMV") || Text.startswith("BSTART.TMATMUL") ||
+         Text.startswith("BSTART.CUBE TGEMV") ||
+         Text.startswith("BSTART.CUBE TMATMUL");
+}
+
+// Descriptor analysis sees the unexpanded asm template. In particular, the
+// CScale templates spell the same destination in both arms of a constant .if.
+// Select the active arm before counting destinations or mathematical sources.
+// This deliberately accepts only constant operands and simple comparisons;
+// unknown assembler expressions cannot prove a descriptor.
+static Optional<std::string> getActiveMatrixInlineAsm(MachineInstr &MI,
+                                                      StringRef Text) {
+  auto Constant = [&](StringRef Field) -> Optional<int64_t> {
+    Field = Field.trim();
+    if (Field.consume_front("${")) {
+      if (!Field.consume_back(":c}"))
+        return None;
+      unsigned Index;
+      if (Field.getAsInteger(10, Index))
+        return None;
+      MachineOperand *MO = getAsmOperand(&MI, Index);
+      if (!MO || !MO->isImm())
+        return None;
+      return MO->getImm();
+    }
+    int64_t Value;
+    if (Field.getAsInteger(0, Value))
+      return None;
+    return Value;
+  };
+  auto Condition = [&](auto &&Self, StringRef Expr) -> Optional<bool> {
+    Expr = Expr.trim();
+    // LLVM asm escapes a literal '$' with '$$' and a literal '|' with '$|'.
+    // Matrix templates use the latter for assembler logical OR.
+    for (StringRef Op : {StringRef("$|$|"), StringRef("||"), StringRef("&&")}) {
+      unsigned Depth = 0;
+      for (size_t I = 0; I < Expr.size(); ++I) {
+        if (Expr[I] == '(')
+          ++Depth;
+        else if (Expr[I] == ')') {
+          if (!Depth)
+            return None;
+          --Depth;
+        } else if (!Depth && Expr.substr(I).startswith(Op)) {
+          auto Left = Self(Self, Expr.take_front(I));
+          auto Right = Self(Self, Expr.drop_front(I + Op.size()));
+          if (!Left || !Right)
+            return None;
+          return Op == "&&" ? *Left && *Right : *Left || *Right;
+        }
+      }
+      if (Depth)
+        return None;
+    }
+    if (Expr.startswith("(") && Expr.endswith(")"))
+      return Self(Self, Expr.drop_front().drop_back());
+    for (StringRef Op : {StringRef("=="), StringRef("!=")}) {
+      size_t Pos = Expr.find(Op);
+      if (Pos == StringRef::npos)
+        continue;
+      auto Left = Constant(Expr.take_front(Pos));
+      auto Right = Constant(Expr.drop_front(Pos + Op.size()));
+      if (!Left || !Right)
+        return None;
+      return Op == "==" ? *Left == *Right : *Left != *Right;
+    }
+    auto Value = Constant(Expr);
+    if (!Value)
+      return None;
+    return *Value != 0;
+  };
+  struct Conditional {
+    bool ParentActive;
+    bool Taken;
+    bool SawElse = false;
+  };
+  SmallVector<Conditional, 4> Stack;
+  bool Active = true;
+  std::string Result;
+  SmallVector<StringRef, 32> Lines;
+  Text.split(Lines, '\n');
+  for (StringRef Line : Lines) {
+    StringRef Directive = Line.trim();
+    if (Directive.consume_front(".if ")) {
+      auto Value =
+          Active ? Condition(Condition, Directive) : Optional<bool>(false);
+      if (!Value)
+        return None;
+      Stack.push_back({Active, *Value});
+      Active = Active && *Value;
+    } else if (Directive.consume_front(".elseif ")) {
+      if (Stack.empty() || Stack.back().SawElse)
+        return None;
+      auto Value = Stack.back().ParentActive && !Stack.back().Taken
+                       ? Condition(Condition, Directive)
+                       : Optional<bool>(false);
+      if (!Value)
+        return None;
+      auto &Top = Stack.back();
+      Active = Top.ParentActive && !Top.Taken && *Value;
+      Top.Taken |= *Value;
+    } else if (Directive == ".else") {
+      if (Stack.empty() || Stack.back().SawElse)
+        return None;
+      auto &Top = Stack.back();
+      Active = Top.ParentActive && !Top.Taken;
+      Top.SawElse = true;
+    } else if (Directive == ".endif") {
+      if (Stack.empty())
+        return None;
+      Active = Stack.pop_back_val().ParentActive;
+    } else if (Directive.startswith(".if")) {
+      return None;
+    } else if (Active) {
+      Result.append(Line.data(), Line.size());
+      Result.push_back('\n');
+    }
+  }
+  if (!Stack.empty())
+    return None;
+  return Result;
+}
+
 LinxV5::SingleAsm LinxV5::parseSingleAsm(MachineInstr *MI) {
-  LinxV5::SingleAsm SA;
   assert(MI->isInlineAsm() && "parseSingleAsm only works on inline asms");
 
   // Count the number of register definitions to find the asm string.
@@ -224,20 +362,23 @@ LinxV5::SingleAsm LinxV5::parseSingleAsm(MachineInstr *MI) {
 
   // Disassemble the AsmStr, printing out the literal pieces, the operands, etc.
   const char *AsmStr = MI->getOperand(NumDefs).getSymbolName();
-  const char *p = AsmStr;
-  while (*p) {
-    if (StringRef(p).startswith("->")) {
-      p += 2;
-      const char *n;
-      do {
-        n = parseTileDstWithSize(SA, MI, p);
-        if (!n)
-          break;
-        n = skipSeparator(n);
-        p = n;
-      } while (true);
-    }
-    ++p;
+  Optional<std::string> ActiveText;
+  if (isMatrixInlineAsm(AsmStr)) {
+    ActiveText = getActiveMatrixInlineAsm(*MI, AsmStr);
+    if (!ActiveText)
+      return {};
+    AsmStr = ActiveText->c_str();
+  }
+  return parseSingleAsm(MI, AsmStr);
+}
+
+LinxV5::SingleAsm LinxV5::parseSingleAsm(MachineInstr *MI, StringRef Text) {
+  SingleAsm SA;
+  size_t Arrow;
+  while ((Arrow = Text.find("->")) != StringRef::npos) {
+    Text = Text.drop_front(Arrow + 2).ltrim(" \t");
+    while (parseTileDstWithSize(SA, MI, Text))
+      Text = Text.ltrim(", \t");
   }
   return SA;
 }
@@ -417,18 +558,14 @@ unsigned LinxV5::getTileOpRegSize(MachineInstr &MI, Register Reg) {
       (MI.getOpcode() == LinxV5::PseudoTCOPYDesc ||
        MI.getOpcode() == LinxV5::PseudoPCOPYDesc)) {
     return MI.getOperand(1).getImm();
+  } else if (MI.getOpcode() == LinxV5::PseudoTMOV_SizeI) {
+    return MI.getOperand(8).getImm();
   } else if (MI.getOpcode() == LinxV5::PseudoTADD_Masked_SizeI) {
     return MI.getOperand(7).getImm();
   } else if (MI.getOpcode() == LinxV5::PseudoTSUB_Masked_SizeI) {
     return MI.getOperand(7).getImm();
   } else if (MI.getOpcode() == LinxV5::PseudoTBinary_SizeI) {
     return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoTBinary_GPR_Masked_SizeI) {
-    return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoTNEG_GPR_Masked_SizeI) {
-    return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoTCVT_GPR_Masked_SizeI) {
-    return MI.getOperand(8).getImm();
   } else if ((MI.getOpcode() == LinxV5::PseudoTCMP_SizeI ||
               MI.getOpcode() == LinxV5::PseudoTCMP_Row_SizeI)) {
     return MI.getOperand(7).getImm();
@@ -445,26 +582,19 @@ unsigned LinxV5::getTileOpRegSize(MachineInstr &MI, Register Reg) {
   } else if ((MI.getOpcode() == LinxV5::PseudoTCI_EW_SizeI ||
               MI.getOpcode() == LinxV5::PseudoTCI_EW_Row_SizeI)) {
     return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_MASK_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMGATHER_MASK_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_MASK_SizeI) {
     return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_GPR_Masked_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMGATHER_GPR_Masked_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_GPR_Masked_SizeI) {
     return MI.getOperand(8).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMSCATTER_MASK_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMSCATTER_MASK_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMSCATTER_MASK_SizeI) {
     return MI.getOperand(6).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMSCATTER_GPR_Masked_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMSCATTER_GPR_Masked_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMSCATTER_GPR_Masked_SizeI) {
     return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_SizeI) {
     return MI.getOperand(7).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_Masked_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_Masked_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMGATHER_ADD_Masked_SizeI) {
     return MI.getOperand(8).getImm();
-  } else if (MI.getOpcode() == LinxV5::PseudoMSCATTER_ADD_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMSCATTER_ADD_SizeI_Range) {
+  } else if (MI.getOpcode() == LinxV5::PseudoMSCATTER_ADD_SizeI) {
     return MI.getOperand(6).getImm();
   } else if (MI.isInlineAsm()) {
     LinxV5::SingleAsm SA = parseSingleAsm(&MI);
@@ -493,6 +623,24 @@ bool LinxV5::isIsolateInstr(MachineInstr &MI) {
       MI.getParent()->getParent()->getSubtarget<LinxV5Subtarget>();
   return LinxV5II::isTileOp(TSFlags) || LinxV5II::isHeaderOnly(TSFlags) ||
          (MI.isInlineAsm() && !STI.isSIMT());
+}
+
+bool LinxV5::isHeaderIsolationInstr(MachineInstr &MI) {
+  uint64_t TSFlags = MI.getDesc().TSFlags;
+  switch (MI.getOpcode()) {
+  case LinxV5::SSR_GET:
+  case LinxV5::HL_SSR_GET:
+  case LinxV5::SSR_SET:
+  case LinxV5::HL_SSR_SET:
+  case LinxV5::SYNC_CORE:
+  case LinxV5::PseudoV5SharedL2S:
+  case LinxV5::PseudoV5SharedS2L:
+    return true;
+  default:
+    break;
+  }
+  return isIsolateInstr(MI) ||
+         LinxV5II::getPEMask(TSFlags) == LinxV5II::PET_SYS;
 }
 
 bool LinxV5::isRAInstrOfInlineASMBlock(MachineInstr &MI) {
@@ -730,7 +878,7 @@ unsigned LinxV5::getTileRegSize(MachineBasicBlock &MBB,
   return getTileRegSizeImpl(MBB, MBBI, Reg, isSpill) - 1;
 }
 
-static unsigned getTileDataTypeBits(unsigned DataType) {
+unsigned LinxV5::getTileDataTypeBits(unsigned DataType) {
   using namespace LinxV5Op;
   switch (DataType) {
   case DataType::FP64:
@@ -789,201 +937,311 @@ static Optional<unsigned> getInlineAsmOperandImmediate(MachineInstr &MI,
   return static_cast<unsigned>(MO->getImm());
 }
 
+struct InlineAsmDimension {
+  Register Reg = LinxV5::R0;
+  int64_t Imm = 1;
+};
+
+// Match the assembler's case-insensitive LB tokens and optional whitespace
+// after the arrow. Keep slices into the original template so operand-reference
+// offsets (including ${N:modifier}) remain valid.
+static size_t findInlineAsmDimension(StringRef Text, unsigned Dimension) {
+  std::string Name = (Twine("lb") + Twine(Dimension)).str();
+  size_t Pos = 0;
+  while ((Pos = Text.find("->", Pos)) != StringRef::npos) {
+    StringRef Token = Text.drop_front(Pos + 2).ltrim();
+    if (Token.take_front(Name.size()).equals_insensitive(Name) &&
+        (Token.size() == Name.size() ||
+         (!isAlnum(Token[Name.size()]) && Token[Name.size()] != '_')))
+      return Pos;
+    Pos += 2;
+  }
+  return StringRef::npos;
+}
+
+static Optional<InlineAsmDimension>
+getInlineAsmDimensionOperand(MachineInstr &MI, StringRef Text,
+                             unsigned Dimension) {
+  size_t End = findInlineAsmDimension(Text, Dimension);
+  if (End == StringRef::npos)
+    return InlineAsmDimension{}; // Only truly omitted dimensions default to one.
+  std::string Lower = Text.take_front(End).lower();
+  size_t Start = StringRef(Lower).rfind("b.dim");
+  if (Start == StringRef::npos ||
+      (Start && (isAlnum(Text[Start - 1]) || Text[Start - 1] == '_')))
+    return None;
+  StringRef Line = Text.slice(Start + strlen("B.DIM"), End).trim();
+  auto Fields = Line.split(',');
+  StringRef Base = Fields.first.trim();
+  StringRef Offset = Fields.second.rtrim(" \t,").ltrim();
+  int64_t Imm = 0;
+  if (Offset.startswith("${")) {
+    size_t Marker = Offset.find(':');
+    if (Marker == StringRef::npos)
+      return None;
+    Optional<unsigned> Value = getInlineAsmOperandImmediate(
+        MI, Text, Offset.data() - Text.data() + Marker);
+    if (!Value)
+      return None;
+    Imm = *Value;
+  } else if (Offset.getAsInteger(10, Imm)) {
+    return None;
+  }
+  if (Base.equals_insensitive("zero"))
+    return InlineAsmDimension{LinxV5::R0, Imm};
+
+  MachineOperand *MO = nullptr;
+  const char *After = parseAsmOperand(&MI, Base.data(), MO);
+  if (!After || After != Base.end() || !MO || !MO->isReg() || MO->isUndef())
+    return None;
+  return InlineAsmDimension{MO->getReg(), Imm};
+}
+
 static Optional<unsigned> getStaticTileDimensionRegister(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator Before, Register Reg) {
-  SmallPtrSet<MachineBasicBlock *, 8> Visited;
-  MachineBasicBlock *Block = &MBB;
-  while (Visited.insert(Block).second) {
-    if (Reg == LinxV5::R0)
-      return 0u;
-    for (MachineInstr &Def : reverse(make_range(Block->begin(), Before))) {
-      if (!Def.definesRegister(Reg))
-        continue;
-      if (Def.isCopy()) {
-        Reg = Def.getOperand(1).getReg();
-        if (Reg == LinxV5::R0)
-          return 0u;
-        continue;
-      }
-      if (Def.getOpcode() == LinxV5::ADDI &&
-          Def.getOperand(1).getReg() == LinxV5::R0 &&
-          Def.getOperand(2).getImm() >= 0 &&
-          Def.getOperand(2).getImm() <= 65535)
-        return static_cast<unsigned>(Def.getOperand(2).getImm());
-      return None;
-    }
-    if (Block->pred_size() != 1)
-      return None;
-    Block = *Block->pred_begin();
-    Before = Block->end();
-  }
-  return None;
+  LinxV5::TileDimensionValueAnalysis Values(*MBB.getParent());
+  auto Value = Values.resolve(MBB, Before, Reg);
+  return Value ? Value->Constant : None;
 }
 
 static Optional<unsigned> getInlineAsmDimension(MachineInstr &MI,
                                                 StringRef Text,
                                                 unsigned Dimension) {
-  std::string Suffix = (Twine("->lb") + Twine(Dimension)).str();
-  size_t End = Text.find(Suffix);
-  if (End == StringRef::npos)
-    return 1u; // Omitted dimensions have architectural value one.
-  size_t Start = Text.take_front(std::min(End + 1, Text.size())).rfind("B.DIM");
-  if (Start == StringRef::npos)
+  auto Binding = getInlineAsmDimensionOperand(MI, Text, Dimension);
+  if (!Binding)
     return None;
-  StringRef Line = Text.slice(Start, End);
-  size_t Zero = Line.find("zero,");
-  if (Zero == StringRef::npos) {
-    StringRef RegisterText = Line.drop_front(strlen("B.DIM")).trim();
-    MachineOperand *Operand = nullptr;
-    const char *After = parseAsmOperand(&MI, RegisterText.data(), Operand);
-    if (!After || !Operand || !Operand->isReg())
-      return None;
-    StringRef Immediate = Text.slice(After - Text.data(), End)
-                              .split(',').second.split(',').first.trim();
-    unsigned Offset;
-    if (Immediate.getAsInteger(10, Offset) || Offset != 0)
-      return None;
-    return getStaticTileDimensionRegister(*MI.getParent(), MI.getIterator(),
-                                          Operand->getReg());
-  }
-  StringRef Value = Line.drop_front(Zero + strlen("zero,")).trim();
-  if (Value.startswith("${"))
-    return getInlineAsmOperandImmediate(MI, Text, Start + Zero +
-                                                      strlen("zero,") +
-                                                      Value.find(':'));
-  size_t Digits = 0;
-  while (Digits < Value.size() && isDigit(Value[Digits]))
-    ++Digits;
-  unsigned Result = 0;
-  if (!Digits || Value.take_front(Digits).getAsInteger(10, Result))
+  auto Base = getStaticTileDimensionRegister(*MI.getParent(), MI.getIterator(),
+                                             Binding->Reg);
+  if (!Base)
     return None;
-  return Result;
+  int64_t Value = *Base + Binding->Imm;
+  if (Value < 0 || static_cast<uint64_t>(Value) > UINT32_MAX)
+    return None;
+  return static_cast<unsigned>(Value);
 }
 
-using DimensionValue = std::pair<Register, const MachineInstr *>;
-using DimensionPosition =
-    std::tuple<MachineBasicBlock *, const MachineInstr *, Register>;
-
-static Optional<DimensionValue> resolveDimensionValue(
-    MachineBasicBlock &MBB, MachineBasicBlock::iterator Before, Register Reg,
-    SmallVectorImpl<DimensionPosition> &Active, bool *Cycle = nullptr) {
-  if (Cycle)
-    *Cycle = false;
-  DimensionPosition Position{&MBB, Before == MBB.end() ? nullptr : &*Before, Reg};
-  if (is_contained(Active, Position)) {
-    if (Cycle)
-      *Cycle = true;
-    return None;
-  }
-  Active.push_back(Position);
-  for (MachineInstr &Definition : reverse(make_range(MBB.begin(), Before))) {
-    if (!Definition.modifiesRegister(
-            Reg, MBB.getParent()->getSubtarget().getRegisterInfo()))
-      continue;
-    bool IsCopy = Definition.isCopy() ||
-                  (Definition.getOpcode() == LinxV5::ORI &&
-                   Definition.getOperand(2).getImm() == 0);
-    Optional<DimensionValue> Result;
-    if (IsCopy) {
-      Result = resolveDimensionValue(MBB, Definition.getIterator(),
-                                    Definition.getOperand(1).getReg(), Active,
-                                    Cycle);
-    } else if (!Definition.isCall() && Definition.definesRegister(Reg)) {
-      Result = DimensionValue{Reg, &Definition};
-    }
-    Active.pop_back();
-    return Result;
-  }
-  Optional<DimensionValue> Joined;
-  if (MBB.pred_empty())
-    Joined = DimensionValue{Reg, nullptr};
-  for (MachineBasicBlock *Predecessor : MBB.predecessors()) {
-    bool IncomingCycle = false;
-    auto Incoming = resolveDimensionValue(*Predecessor, Predecessor->end(), Reg,
-                                         Active, &IncomingCycle);
-    if (!Incoming && IncomingCycle)
-      continue;
-    if (!Incoming) {
-      Active.pop_back();
-      return None;
-    }
-    if (Joined && *Joined != *Incoming) {
-      Active.pop_back();
-      return None;
-    }
-    Joined = Incoming;
-  }
-  Active.pop_back();
-  if (!Joined && Cycle)
-    *Cycle = true;
-  return Joined;
-}
+using DimensionValue = LinxV5::TileDimensionValue;
 
 static Optional<DimensionValue> resolveDimensionValue(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator Before, Register Reg) {
-  SmallVector<DimensionPosition, 8> Active;
-  return resolveDimensionValue(MBB, Before, Reg, Active);
+  LinxV5::TileDimensionValueAnalysis Values(*MBB.getParent());
+  auto Value = Values.resolve(MBB, Before, Reg);
+  if (!Value || Value->Constant)
+    return None;
+  return *Value;
 }
 
-static bool getDynamicInlineAsmDimension(
-    MachineInstr &MI, StringRef Text, unsigned Dimension, Register &Reg,
-    const MachineInstr *&Definition) {
-  size_t End = Text.find((Twine("->lb") + Twine(Dimension)).str());
-  if (End == StringRef::npos)
-    return false;
-  size_t Start = Text.take_front(End).rfind("B.DIM");
-  if (Start == StringRef::npos)
-    return false;
-  StringRef Binding = Text.slice(Start + strlen("B.DIM"), End).trim();
-  MachineOperand *Operand = nullptr;
-  const char *After = parseAsmOperand(&MI, Binding.data(), Operand);
-  if (!After || !Operand || !Operand->isReg())
-    return false;
-  unsigned Offset;
-  if (Text.slice(After - Text.data(), End).split(',').second.split(',')
-          .first.trim().getAsInteger(10, Offset) || Offset != 0)
+static bool getDynamicInlineAsmDimension(MachineInstr &MI, StringRef Text,
+                                         unsigned Dimension, Register &Reg,
+                                         const MachineInstr *&Definition,
+                                         const MachineBasicBlock *&Merge) {
+  auto Binding = getInlineAsmDimensionOperand(MI, Text, Dimension);
+  if (!Binding || Binding->Reg == LinxV5::R0 || Binding->Imm != 0)
     return false;
   auto Value = resolveDimensionValue(*MI.getParent(), MI.getIterator(),
-                                     Operand->getReg());
+                                     Binding->Reg);
   if (!Value)
     return false;
-  Reg = Value->first;
-  Definition = Value->second;
+  Reg = Value->Reg;
+  Definition = Value->Definition;
+  Merge = Value->Merge;
   return true;
 }
 
-void LinxV5::addTileCopyDimensions(MachineInstrBuilder &Copy,
-                                  const TileDescriptor &Descriptor) {
-  MachineInstr &Instruction = *Copy;
-  auto AddDimension = [&](unsigned Immediate, Register Reg,
-                          const MachineInstr *Definition) {
+static Register getPublishedDimension(MachineInstr &MI, unsigned Dimension) {
+  if (MI.getOpcode() == LinxV5::PseudoTCOPYDesc ||
+      MI.getOpcode() == LinxV5::PseudoPCOPYDesc) {
+    if (MI.getNumExplicitOperands() <= 3 + Dimension)
+      return Register();
+    const MachineOperand &MO = MI.getOperand(3 + Dimension);
+    return MO.isReg() && !MO.isUndef() ? MO.getReg() : Register();
+  }
+  if (!MI.isInlineAsm())
+    return Register();
+  StringRef Text = MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  // An omitted LB2 defaults to ValidCol for dynamic row-major geometry.
+  if (Dimension == 2 && findInlineAsmDimension(Text, 2) == StringRef::npos)
+    Dimension = 0;
+  auto Binding = getInlineAsmDimensionOperand(MI, Text, Dimension);
+  return Binding && Binding->Imm == 0 ? Binding->Reg : Register();
+}
+
+// A late queue COPY introduces scalar uses after register allocation. Resolve
+// the logical shape value first, then find a location that still contains it.
+// Recovery is opt-in for the queue pass; ordinary physical COPY lowering keeps
+// rejecting clobbered dimensions unless a current register can prove the value.
+static Optional<Register>
+prepareCopyDimension(MachineInstr &Copy, unsigned Dimension,
+                     Register IdentityReg,
+                     const MachineInstr *LocalQueuePublication,
+                     function_ref<bool(const MachineInstr &)> IsQueueCopy) {
+  MachineBasicBlock &MBB = *Copy.getParent();
+  MachineFunction &MF = *MBB.getParent();
+  MachineBasicBlock::iterator Before = Copy.getIterator();
+  const auto &ST = MF.getSubtarget<LinxV5Subtarget>();
+  const auto &TRI = *ST.getRegisterInfo();
+  const auto &TII = *ST.getInstrInfo();
+  auto HasValue = [&](Register R, Optional<int> Spill = None) {
+    return LinxV5::proveTileCopyDimension(
+        Copy, Copy.getOperand(2).getReg(), R, Spill,
+        [&](MachineInstr &MI) { return getPublishedDimension(MI, Dimension); },
+        LocalQueuePublication, IsQueueCopy);
+  };
+  Register Available;
+  if (HasValue(IdentityReg))
+    Available = IdentityReg;
+  if (!Available)
+    for (MCPhysReg R : LinxV5::GRRegClass)
+      if (R != IdentityReg && R != LinxV5::R0 && R != LinxV5::R1 &&
+          HasValue(R)) {
+        Available = R;
+        break;
+      }
+  if (Available) {
+    // The proof above covers reaching definitions. Keep liveness consistent
+    // with the extra use as well, including paths crossing basic blocks.
+    using Position =
+        std::pair<MachineBasicBlock *, MachineBasicBlock::iterator>;
+    SmallVector<Position, 8> Work{{&MBB, Before}};
+    SmallPtrSet<MachineBasicBlock *, 16> VisitedEnds;
+    while (!Work.empty()) {
+      Position Pos = Work.pop_back_val();
+      MachineBasicBlock *B = Pos.first;
+      auto End = Pos.second;
+      bool FoundDef = false;
+      for (MachineInstr &MI : reverse(make_range(B->begin(), End))) {
+        for (MachineOperand &MO : MI.operands())
+          if (MO.isReg() && MO.isUse() && MO.getReg() &&
+              TRI.regsOverlap(MO.getReg(), Available))
+            MO.setIsKill(false);
+        if (MI.modifiesRegister(Available, &TRI)) {
+          for (MachineOperand &MO : MI.operands())
+            if (MO.isReg() && MO.isDef() && MO.getReg() &&
+                TRI.regsOverlap(MO.getReg(), Available))
+              MO.setIsDead(false);
+          FoundDef = true;
+          break;
+        }
+      }
+      if (!FoundDef) {
+        if (!B->isLiveIn(Available))
+          B->addLiveIn(Available);
+        for (MachineBasicBlock *Pred : B->predecessors())
+          if (VisitedEnds.insert(Pred).second)
+            Work.emplace_back(Pred, Pred->end());
+      }
+    }
+    return Available;
+  }
+  if (!IsQueueCopy || ST.isSIMT())
+    return None;
+
+  // Search only existing, private spill slots whose reaching contents agree
+  // on every path. Frame indices alone are not value identities.
+  auto &MFI = MF.getFrameInfo();
+  Optional<int> Spill;
+  for (int FI = MFI.getObjectIndexBegin(), E = MFI.getObjectIndexEnd(); FI != E;
+       ++FI) {
+    if (MFI.isDeadObjectIndex(FI) || !MFI.isSpillSlotObjectIndex(FI) ||
+        MFI.isAliasedObjectIndex(FI) || MFI.getObjectSize(FI) != 8)
+      continue;
+    if (HasValue(Register(), FI)) {
+      Spill = FI;
+      break;
+    }
+  }
+  if (!Spill)
+    return None;
+
+  LivePhysRegs Live(TRI);
+  Live.addLiveOuts(MBB);
+  for (MachineInstr &MI : reverse(make_range(Before, MBB.end())))
+    Live.stepBackward(MI);
+  // Earlier dimensions have already been appended to the partially built COPY.
+  // They must not be selected as scratch for a subsequent dimension reload.
+  for (const MachineOperand &MO : Copy.operands())
+    if (MO.isReg() && MO.isUse() && MO.getReg().isPhysical())
+      Live.addReg(MO.getReg());
+  BitVector Allocatable = TRI.getAllocatableSet(MF, &LinxV5::GRRegClass);
+  Register Scratch;
+  const uint32_t *Preserved =
+      TRI.getCallPreservedMask(MF, MF.getFunction().getCallingConv());
+  for (MCPhysReg R : LinxV5::GRRegClass) {
+    // Never introduce a new callee-saved clobber after prologue insertion.
+    if (Allocatable.test(R) &&
+        (!Preserved || MachineOperand::clobbersPhysReg(Preserved, R)) &&
+        Live.available(MF.getRegInfo(), R)) {
+      Scratch = R;
+      break;
+    }
+  }
+  if (!Scratch)
+    return None;
+  Register Base;
+  int64_t Offset = ST.getFrameLowering()
+                       ->getFrameIndexReference(MF, *Spill, Base)
+                       .getFixed();
+  auto *MMO = MF.getMachineMemOperand(
+      MachinePointerInfo::getFixedStack(MF, *Spill), MachineMemOperand::MOLoad,
+      8, MFI.getObjectAlign(*Spill));
+  // This pass runs after PEI. Emit final physical instructions, without new
+  // frame objects, virtual registers or frame-index operands.
+  if (Offset % 8 == 0 && isInt<12>(Offset / 8)) {
+    BuildMI(MBB, Before, Copy.getDebugLoc(), TII.get(LinxV5::LDI), Scratch)
+        .addReg(Base)
+        .addImm(Offset / 8)
+        .addMemOperand(MMO);
+  } else {
+    TII.movImm(MBB, Before, Copy.getDebugLoc(), Scratch, Offset);
+    BuildMI(MBB, Before, Copy.getDebugLoc(), TII.get(LinxV5::LD), Scratch)
+        .addReg(Base)
+        .addReg(Scratch, RegState::Kill)
+        .addImm(0)
+        .addMemOperand(MMO);
+  }
+  if (!HasValue(Scratch))
+    report_fatal_error("recovered Local tile COPY dimension changed value");
+  return Scratch;
+}
+
+void LinxV5::addTileCopyDimensions(
+    MachineInstrBuilder &Copy, const TileDescriptor &Descriptor,
+    const MachineInstr *LocalQueuePublication,
+    function_ref<bool(const MachineInstr &)> IsQueueCopy) {
+  auto AddDimension = [&](unsigned Dimension, unsigned Immediate,
+                          Register Reg) {
     if (!Reg) {
       Copy.addImm(Immediate);
       return;
     }
-    auto Value = resolveDimensionValue(*Instruction.getParent(),
-                                      Instruction.getIterator(), Reg);
-    if (!Value || *Value != DimensionValue(Reg, Definition))
+    auto Prepared = prepareCopyDimension(*Copy, Dimension, Reg,
+                                         LocalQueuePublication, IsQueueCopy);
+    if (!Prepared)
       report_fatal_error("Local tile COPY dimension value is no longer available");
-    Copy.addReg(Reg);
+    Copy.addReg(*Prepared);
   };
-  AddDimension(Descriptor.ValidCol, Descriptor.ValidColReg,
-               Descriptor.ValidColDef);
-  AddDimension(Descriptor.ValidRow, Descriptor.ValidRowReg,
-               Descriptor.ValidRowDef);
-  AddDimension(Descriptor.PhysicalCol, Descriptor.PhysicalColReg,
-               Descriptor.PhysicalColDef);
+  AddDimension(0, Descriptor.ValidCol, Descriptor.ValidColReg);
+  AddDimension(1, Descriptor.ValidRow, Descriptor.ValidRowReg);
+  AddDimension(2, Descriptor.PhysicalCol, Descriptor.PhysicalColReg);
+}
+
+unsigned LinxV5::getTileCopyPEMask(const MachineInstr &MI) {
+  return MI.getOpcode() == LinxV5::PseudoTCOPYDesc &&
+                 MI.getNumExplicitOperands() > 8
+             ? MI.getOperand(8).getImm()
+             : 0b1111;
 }
 
 static bool hasInlineAsmDimension(StringRef Text, unsigned Dimension) {
-  return Text.contains((Twine("->lb") + Twine(Dimension)).str());
+  return findInlineAsmDimension(Text, Dimension) != StringRef::npos;
 }
 
 static Optional<unsigned> getInlineAsmDataType(MachineInstr &MI,
                                                StringRef Text);
 
-static Optional<unsigned> getInlineAsmLayout(MachineInstr &MI,
-                                             StringRef Text) {
+static Optional<unsigned>
+getInlineAsmLayout(MachineInstr &MI, StringRef Text,
+                   bool AllowConversionResultType = false) {
   struct ConditionalLayout {
     const char *Needle;
     unsigned Result;
@@ -1065,10 +1323,10 @@ static Optional<unsigned> getInlineAsmLayout(MachineInstr &MI,
   if (DefaultLayout)
     return LinxV5Op::ArgFormat::NORM;
 
-  // Identity conversions may spell only dtype and rounding in B.DATR.
+  // Conversions may spell only dtype and rounding in B.DATR.
   // Every possible attribute line then has the architectural default NORM
-  // layout. Require exact two-field spellings and the same resolved dtype as
-  // the header; non-identity conversion result typing needs separate proof.
+  // layout. Require exact two-field spellings; TCVT result typing and source
+  // dtype are checked separately against the reaching producer.
   size_t BStart = Text.find("BSTART.");
   if (BStart == StringRef::npos)
     return None;
@@ -1076,6 +1334,9 @@ static Optional<unsigned> getInlineAsmLayout(MachineInstr &MI,
   Optional<unsigned> HeaderType = getInlineAsmDataType(MI, Header);
   if (!HeaderType || *HeaderType == LinxV5Op::DataType::EMPTY_DataType)
     return None;
+  bool IsConvert = AllowConversionResultType &&
+                   (Header.startswith("BSTART.TEPL 27,") ||
+                    Header.startswith("BSTART.TEPL TCVT,"));
   SmallVector<StringRef, 8> Lines;
   Text.split(Lines, '\n');
   bool SawAttribute = false;
@@ -1086,16 +1347,17 @@ static Optional<unsigned> getInlineAsmLayout(MachineInstr &MI,
     Line = Line.trim();
     auto Fields = Line.split(',');
     StringRef Type = Fields.first.trim();
-    StringRef Rounding = Fields.second.trim();
-    if (!Type.startswith("${") || !Type.endswith(":D}") ||
-        (Rounding != "RNONE" && Rounding != "RNE" && Rounding != "RTZ" &&
+    std::string UpperRounding = Fields.second.trim().upper();
+    StringRef Rounding = UpperRounding;
+    if (Rounding != "RNONE" && Rounding != "RNE" && Rounding != "RTZ" &&
          Rounding != "RTM" && Rounding != "RTP" && Rounding != "RNA" &&
-         Rounding != "RTO" && Rounding != "RHB"))
+         Rounding != "RTO" && Rounding != "RHB")
       return None;
-    size_t Marker = Type.data() - Text.data() + Type.find(":D}");
-    Optional<unsigned> ResultType =
-        getInlineAsmOperandImmediate(MI, Text, Marker);
-    if (!ResultType || *ResultType != *HeaderType)
+    Optional<unsigned> ResultType = getInlineAsmDataType(
+        MI, (Twine("BSTART.TEPL TCVT, ") + Type).str());
+    if (!ResultType ||
+        *ResultType == LinxV5Op::DataType::EMPTY_DataType ||
+        (!IsConvert && *ResultType != *HeaderType))
       return None;
     SawAttribute = true;
   }
@@ -1104,22 +1366,41 @@ static Optional<unsigned> getInlineAsmLayout(MachineInstr &MI,
 
 static Optional<unsigned> getInlineAsmDataType(MachineInstr &MI,
                                                StringRef Text) {
-  size_t Marker = Text.find(":D}");
-  if (Marker != StringRef::npos)
-    return getInlineAsmOperandImmediate(MI, Text, Marker);
-
+  // Read the header's type field, never a later attribute's :D operand.
+  // TileOP also binds dtype immediates with the ordinary :c modifier.
   size_t BStart = Text.find("BSTART.");
   if (BStart == StringRef::npos)
     return None;
   StringRef Header = Text.drop_front(BStart).split('\n').first;
+  size_t Comma = Header.find(',');
   StringRef Token;
-  if (Header.consume_front("BSTART.TMOV "))
-    Token = Header.ltrim();
-  else {
-    size_t Comma = Header.find(',');
+  if (Header.startswith("BSTART.TEPL ") ||
+      Header.startswith("BSTART.TLSU ") ||
+      Header.startswith("BSTART.SFU ") ||
+      Header.startswith("BSTART.CUBE ")) {
     if (Comma == StringRef::npos)
       return None;
-    Token = Header.drop_front(Comma + 1).ltrim();
+    Token = Header.drop_front(Comma + 1).trim();
+  } else {
+    size_t Space = Header.find_first_of(" \t");
+    if (Space == StringRef::npos)
+      return None;
+    Token = Header.drop_front(Space + 1).trim();
+  }
+  Token = Token.split(',').first.trim();
+  if (Token.startswith("${")) {
+    StringRef Index = Token;
+    Index.consume_front("${");
+    if (!Index.consume_back(":D}") && !Index.consume_back(":c}"))
+      return None;
+    unsigned Number;
+    if (Index.getAsInteger(10, Number))
+      return None;
+    MachineOperand *Operand = getAsmOperand(&MI, Number);
+    if (!Operand || !Operand->isImm() || Operand->getImm() < 0 ||
+        Operand->getImm() > LinxV5Op::DataType::EMPTY_DataType)
+      return None;
+    return static_cast<unsigned>(Operand->getImm());
   }
   Token = Token.take_while(
       [](char C) { return isAlnum(C) || C == '_'; });
@@ -1164,24 +1445,64 @@ static Optional<unsigned> getInlineAsmDataType(MachineInstr &MI,
       .Default(None);
 }
 
+[[noreturn]] void LinxV5::reportTileDescriptorError(MachineBasicBlock &MBB,
+                                                    const Twine &Message) {
+  Function &F = MBB.getParent()->getFunction();
+  F.getContext().diagnose(
+      DiagnosticInfoUnsupported(F, Message, DebugLoc(), DS_Error));
+  report_fatal_error("Local tile descriptor lowering failed",
+                     /*gen_crash_diag=*/false);
+}
+
 static LinxV5::TileDescriptor
-checkedTileDescriptor(LinxV5::TileDescriptor Descriptor) {
-  unsigned TypeBits = getTileDataTypeBits(Descriptor.DataType);
+checkedTileDescriptor(LinxV5::TileDescriptor Descriptor,
+                      MachineInstr *Producer = nullptr) {
+  auto Reject = [&](const Twine &Message) -> void {
+    if (Producer)
+      LinxV5::reportTileDescriptorError(*Producer->getParent(), Message);
+    report_fatal_error(Message);
+  };
+  if (Descriptor.HasRuntimeDimensions) {
+    if (Descriptor.PackedPredicate ||
+        !LinxV5::getTileDataTypeBits(Descriptor.DataType) ||
+        Descriptor.SizeCode == 0 || Descriptor.SizeCode > 12 ||
+        !Descriptor.RuntimeDimensionProducer)
+      Reject("invalid runtime Local tile COPY descriptor");
+    return Descriptor;
+  }
+  unsigned TypeBits = LinxV5::getTileDataTypeBits(Descriptor.DataType);
   if (!TypeBits || (!Descriptor.ValidRow && !Descriptor.ValidRowReg) ||
       (!Descriptor.ValidCol && !Descriptor.ValidColReg) ||
       (!Descriptor.PhysicalCol && !Descriptor.PhysicalColReg) ||
       Descriptor.SizeCode == 0 || Descriptor.SizeCode > 12)
-    report_fatal_error("invalid Local tile descriptor for typed COPY");
+    Reject("invalid Local tile descriptor for typed COPY");
 
   uint64_t CapacityBits =
       (uint64_t{1} << (Descriptor.SizeCode + 6)) * 8;
+  if (Descriptor.Layout == LinxV5Op::ArgFormat::ND2N8) {
+    // N8 storage is the valid rectangle rounded to K x 8 CELLs, not a
+    // capacity-derived row-major rectangle. In particular, its physical
+    // row stride need not divide the power-of-two allocation capacity.
+    if (Descriptor.ValidRowReg || Descriptor.ValidColReg ||
+        Descriptor.PhysicalColReg)
+      Reject("dynamic N8 Local tile COPY descriptor is unsupported");
+    uint64_t StorageRows =
+        alignTo(uint64_t(Descriptor.ValidRow), 128 / TypeBits);
+    uint64_t StorageCols = alignTo(uint64_t(Descriptor.ValidCol), 8);
+    if ((TypeBits == 64 && Descriptor.DataType != LinxV5Op::DataType::U64) ||
+        StorageRows > 65535 || StorageCols > 65535 ||
+        StorageRows * StorageCols * TypeBits > CapacityBits)
+      Reject("N8 descriptor geometry does not fit capacity");
+    Descriptor.PhysicalCol = StorageCols;
+    return Descriptor;
+  }
   if (Descriptor.Layout == LinxV5Op::ArgFormat::CUBE_M16 ||
       Descriptor.Layout == LinxV5Op::ArgFormat::CUBE_M32) {
     unsigned Rows = Descriptor.Layout == LinxV5Op::ArgFormat::CUBE_M16
                         ? 16 : 32;
     if (CapacityBits % (Rows * TypeBits) || Descriptor.ValidRow > Rows ||
         Descriptor.ValidCol > CapacityBits / (Rows * TypeBits))
-      report_fatal_error(
+      Reject(
           Twine("CUBE descriptor geometry does not fit exact capacity: rows=") +
           Twine(Descriptor.ValidRow) + ", cols=" + Twine(Descriptor.ValidCol) +
           ", dtype=" + Twine(Descriptor.DataType) +
@@ -1189,14 +1510,15 @@ checkedTileDescriptor(LinxV5::TileDescriptor Descriptor) {
     Descriptor.PhysicalCol = CapacityBits / (Rows * TypeBits);
     Descriptor.PhysicalColReg = Register();
     Descriptor.PhysicalColDef = nullptr;
+    Descriptor.PhysicalColMerge = nullptr;
   }
   if (!Descriptor.PhysicalColReg && !Descriptor.ValidColReg &&
       Descriptor.PhysicalCol < Descriptor.ValidCol)
-    report_fatal_error("invalid Local tile descriptor for typed COPY");
+    Reject("invalid Local tile descriptor for typed COPY");
   if (Descriptor.PackedPredicate) {
     if (Descriptor.ValidRowReg || Descriptor.ValidColReg ||
         Descriptor.PhysicalColReg)
-      report_fatal_error("dynamic packed predicate COPY is unsupported");
+      Reject("dynamic packed predicate COPY is unsupported");
     bool SupportedShape =
         (Descriptor.ValidRow == 1 &&
          (Descriptor.PhysicalCol == 128 ||
@@ -1208,17 +1530,85 @@ checkedTileDescriptor(LinxV5::TileDescriptor Descriptor) {
         !SupportedShape ||
         CapacityBits / 8 <
             uint64_t{Descriptor.ValidRow} * Descriptor.PhysicalCol)
-      report_fatal_error("invalid packed NORM predicate COPY descriptor");
+      Reject("invalid packed NORM predicate COPY descriptor");
     return Descriptor;
   }
   if (Descriptor.PhysicalColReg)
     return Descriptor;
   uint64_t RowBits = uint64_t{Descriptor.PhysicalCol} * TypeBits;
-  if (!RowBits || CapacityBits % RowBits ||
+  bool RowMajor = Descriptor.Layout == LinxV5Op::ArgFormat::NORM;
+  bool RowLocalPairs =
+      RowMajor && (Descriptor.DataType == LinxV5Op::DataType::e2m1x2 ||
+                   Descriptor.DataType == LinxV5Op::DataType::e1m2x2);
+  if (RowLocalPairs)
+    RowBits = ((uint64_t{Descriptor.PhysicalCol} + 1) / 2) * 8;
+  // Odd RowMajor FP profiles admit a capacity tail. Match DerivedTileRows:
+  // complete rows fit by floor division; packed FP4 pads each row to a byte.
+  bool AllowsCapacityTail =
+      RowMajor && !isPowerOf2_32(Descriptor.PhysicalCol) &&
+      (RowLocalPairs || Descriptor.DataType == LinxV5Op::DataType::FP32 ||
+       Descriptor.DataType == LinxV5Op::DataType::FP16 ||
+       Descriptor.DataType == LinxV5Op::DataType::BF16);
+  if (!RowBits || (!AllowsCapacityTail && CapacityBits % RowBits) ||
       CapacityBits / RowBits < Descriptor.ValidRow)
-    report_fatal_error(
-        "Local tile descriptor geometry does not fit its SizeCode");
+    Reject(
+        Twine(
+            "Local tile descriptor geometry does not fit its SizeCode: rows=") +
+        Twine(Descriptor.ValidRow) + ", cols=" + Twine(Descriptor.ValidCol) +
+        ", physicalCols=" + Twine(Descriptor.PhysicalCol) + ", dtype=" +
+        Twine(Descriptor.DataType) + ", layout=" + Twine(Descriptor.Layout) +
+        ", size=" + Twine(Descriptor.SizeCode));
   return Descriptor;
+}
+
+LinxV5::TileDescriptor LinxV5::getTileSpillDescriptor(const MachineInstr &MI) {
+  if (MI.getNumExplicitOperands() != 8 && MI.getNumExplicitOperands() != 10)
+    report_fatal_error("invalid Tile spill descriptor operands");
+  TileDescriptor D{static_cast<unsigned>(MI.getOperand(5).getImm()),
+                   static_cast<unsigned>(MI.getOperand(6).getImm()),
+                   static_cast<unsigned>(MI.getOperand(3).getImm()),
+                   static_cast<unsigned>(MI.getOperand(2).getImm()),
+                   static_cast<unsigned>(MI.getOperand(4).getImm()),
+                   static_cast<unsigned>(MI.getOperand(7).getImm())};
+  if (MI.getNumExplicitOperands() > 8) {
+    D.PredicateBasisType = MI.getOperand(8).getImm();
+    D.PEMask = MI.getOperand(9).getImm();
+  }
+  return D;
+}
+
+void LinxV5::addTileSpillDescriptor(MachineInstrBuilder &MI,
+                                  const TileDescriptor &D) {
+  MI.addImm(D.ValidCol).addImm(D.ValidRow).addImm(D.PhysicalCol)
+      .addImm(D.DataType).addImm(D.Layout).addImm(D.SizeCode);
+  if (D.getStorageKind() == TileStorageKind::PredicateCell)
+    MI.addImm(D.PredicateBasisType).addImm(D.PEMask);
+}
+
+LinxV5::TileDescriptor
+LinxV5::getPredicateSpillCarrier(const TileDescriptor &D) {
+  // Only fully published static integer CUBE predicates are supported. The
+  // numeric carrier owns its own capacity; a PredicateCell's U8 allocation
+  // cannot be reused as the allocation size of its 16/32-bit representation.
+  if (D.PackedPredicate || D.HasRuntimeDimensions || D.ValidRowReg ||
+      D.ValidColReg || D.PhysicalColReg || D.PEMask != 15 ||
+      (D.Layout != LinxV5Op::ArgFormat::CUBE_M16 &&
+       D.Layout != LinxV5Op::ArgFormat::CUBE_M32) ||
+      (D.PredicateBasisType != LinxV5Op::DataType::S16 &&
+       D.PredicateBasisType != LinxV5Op::DataType::U16 &&
+       D.PredicateBasisType != LinxV5Op::DataType::S32 &&
+       D.PredicateBasisType != LinxV5Op::DataType::U32))
+    report_fatal_error("PredicateCell spill requires a static S16/U16/S32/U32 "
+                       "CUBE_M16/M32 descriptor with full PE mask");
+  unsigned Rows = D.Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 16 : 32;
+  unsigned Bits = getTileDataTypeBits(D.PredicateBasisType);
+  uint64_t Bytes = PowerOf2Ceil(std::max<uint64_t>(
+      128, uint64_t(Rows) * D.ValidCol * Bits / 8));
+  if (!D.ValidRow || D.ValidRow > Rows || !D.ValidCol || Bytes > 64 * 1024)
+    report_fatal_error("PredicateCell spill numeric carrier exceeds capacity");
+  return TileDescriptor{D.PredicateBasisType, D.Layout, D.ValidRow, D.ValidCol,
+                        static_cast<unsigned>(Bytes * 8 / (Rows * Bits)),
+                        static_cast<unsigned>(Log2_64(Bytes) - 6)};
 }
 
 // These reductions encode source geometry in B.DIM but publish a different
@@ -1245,32 +1635,89 @@ static Optional<unsigned> getInlineAsmReductionSelector(MachineInstr &MI,
       Selector = StringSwitch<Optional<unsigned>>(Operation)
                      .Case("TROWSUM", 64)
                      .Case("TROWMAX", 65)
+                     .Case("TROWMIN", 66)
+                     .Case("TROWPROD", 67)
                      .Case("TROWARGMAX", 76)
+                     .Case("TROWARGMIN", 77)
                      .Case("TCOLSUM", 80)
+                     .Case("TCOLMAX", 81)
+                     .Case("TCOLMIN", 82)
+                     .Case("TCOLPROD", 83)
+                     .Case("TCOLARGMAX", 92)
+                     .Case("TCOLARGMIN", 93)
                      .Default(None);
   }
-  if (Selector && (*Selector == 64 || *Selector == 65 || *Selector == 76 ||
-                   *Selector == 80))
+  if (Selector && ((*Selector >= 64 && *Selector <= 67) ||
+                   (*Selector >= 76 && *Selector <= 77) ||
+                   (*Selector >= 80 && *Selector <= 83) ||
+                   (*Selector >= 92 && *Selector <= 93)))
     return Selector;
   return None;
+}
+
+static bool isColumnReduction(unsigned Selector) {
+  return (Selector >= 80 && Selector <= 83) || Selector == 92 || Selector == 93;
+}
+
+static bool isArgReduction(unsigned Selector) {
+  return Selector == 76 || Selector == 77 || Selector == 92 || Selector == 93;
+}
+
+// Column ARG results use U32 cells, independently of the source dtype and LB2.
+// Static writer geometry must agree with the allocated CUBE capacity before
+// checkedTileDescriptor normalizes the physical columns. For dynamic LB0,
+// preserve the valid-column operand and obtain only the physical width here.
+static unsigned getCubeColumnArgPhysicalCols(MachineInstr &MI, unsigned Layout,
+                                            unsigned SizeCode,
+                                            Optional<int64_t> ValidCol) {
+  if (SizeCode == 0 || SizeCode > 12)
+    LinxV5::reportTileDescriptorError(*MI.getParent(),
+                                    "invalid column ARG result SizeCode");
+  unsigned Rows = Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 16 : 32;
+  unsigned CellCols = Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 2 : 1;
+  uint64_t CapacityBits = (uint64_t{1} << (SizeCode + 6)) * 8;
+  unsigned CapacityCols = CapacityBits / (Rows * 32);
+  if (CapacityBits % (Rows * 32) || CapacityCols % CellCols ||
+      (ValidCol &&
+       (*ValidCol <= 0 ||
+        alignTo(static_cast<uint64_t>(*ValidCol), CellCols) != CapacityCols)))
+    LinxV5::reportTileDescriptorError(
+        *MI.getParent(),
+        Twine("column ARG result shape does not match CUBE capacity: cols=") +
+            Twine(ValidCol.value_or(0)) + ", capacityCols=" +
+            Twine(CapacityCols) + ", size=" + Twine(SizeCode));
+  return CapacityCols;
 }
 
 using DescriptorPosition =
     std::tuple<MachineBasicBlock *, const MachineInstr *, Register>;
 
+struct DescriptorResolutionContext : SmallVector<DescriptorPosition, 8> {
+  struct CachedDescriptor {
+    Optional<LinxV5::TileDescriptor> Descriptor;
+    bool Absent;
+  };
+  DenseMap<DescriptorPosition, CachedDescriptor> Cache;
+  unsigned Cycles = 0;
+  Optional<unsigned> UnsupportedCooperativeGroupM;
+  bool VirtualSSA = false;
+};
+
 static Optional<LinxV5::TileDescriptor> resolveTileDescriptor(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator Before, Register Reg,
-    SmallVectorImpl<DescriptorPosition> &Active, bool *Absent = nullptr);
+    DescriptorResolutionContext &Active, bool *Absent = nullptr);
 
 // Shared ND produced by the forward CUBE transport retains its backing dtype.
 // Follow COPYs and require every reaching producer to agree. Unknown Shared
 // producers must not invent a dtype for a reverse TMOV's COPY or spill.
 static Optional<unsigned> resolveSharedNDDataType(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator Before, Register Reg,
-    SmallVectorImpl<DescriptorPosition> &Active) {
+    DescriptorResolutionContext &Active) {
   DescriptorPosition Key{&MBB, Before == MBB.end() ? nullptr : &*Before, Reg};
-  if (is_contained(Active, Key))
+  if (is_contained(Active, Key)) {
+    ++Active.Cycles;
     return None;
+  }
   Active.push_back(Key);
   auto Resolve = [&]() -> Optional<unsigned> {
     for (MachineInstr &MI : reverse(make_range(MBB.begin(), Before))) {
@@ -1311,7 +1758,7 @@ static Optional<unsigned> resolveSharedNDDataType(
           return None;
         Type = Descriptor->DataType;
       }
-      if (!getTileDataTypeBits(*Type))
+      if (!LinxV5::getTileDataTypeBits(*Type))
         return None;
       return Type;
     }
@@ -1331,7 +1778,7 @@ static Optional<unsigned> resolveSharedNDDataType(
 
 static Optional<LinxV5::TileDescriptor> getLogicalTileDescriptor(
     MachineInstr &MI, LinxV5::TileDescriptor Result, Register Left,
-    Register Right, SmallVectorImpl<DescriptorPosition> &Active,
+    Register Right, DescriptorResolutionContext &Active,
     bool *Absent) {
   if (Result.DataType != LinxV5Op::DataType::U8 ||
       (Result.Layout != LinxV5Op::ArgFormat::CUBE_M16 &&
@@ -1347,12 +1794,15 @@ static Optional<LinxV5::TileDescriptor> getLogicalTileDescriptor(
     const auto &Known = LeftDescriptor ? LeftDescriptor : RightDescriptor;
     if (Known && (LeftDescriptor ? RightAbsent : LeftAbsent) &&
         Known->PredicateBasisType == 31 && !Known->PackedPredicate &&
-        getTileDataTypeBits(Known->DataType) == 8 &&
+        LinxV5::getTileDataTypeBits(Known->DataType) == 8 &&
         Known->Layout == Result.Layout && Known->ValidRow == Result.ValidRow &&
-        Known->ValidCol == Result.ValidCol && Known->SizeCode == Result.SizeCode &&
+        Known->ValidCol == Result.ValidCol &&
+        Known->SizeCode == Result.SizeCode &&
         Known->ValidRowReg == Result.ValidRowReg &&
         Known->ValidColReg == Result.ValidColReg &&
+        Known->ValidRowMerge == Result.ValidRowMerge &&
         Known->ValidRowDef == Result.ValidRowDef &&
+        Known->ValidColMerge == Result.ValidColMerge &&
         Known->ValidColDef == Result.ValidColDef)
       return checkedTileDescriptor(Result);
     if (Absent && (LeftDescriptor || LeftAbsent) &&
@@ -1364,12 +1814,16 @@ static Optional<LinxV5::TileDescriptor> getLogicalTileDescriptor(
       RightDescriptor->PredicateBasisType == 31)
     return checkedTileDescriptor(Result);
   for (const auto &Source : {*LeftDescriptor, *RightDescriptor})
-    if (Source.PackedPredicate || getTileDataTypeBits(Source.DataType) != 8 ||
+    if (Source.PackedPredicate ||
+        LinxV5::getTileDataTypeBits(Source.DataType) != 8 ||
         Source.Layout != Result.Layout || Source.ValidRow != Result.ValidRow ||
-        Source.ValidCol != Result.ValidCol || Source.SizeCode != Result.SizeCode ||
+        Source.ValidCol != Result.ValidCol ||
+        Source.SizeCode != Result.SizeCode ||
         Source.ValidRowReg != Result.ValidRowReg ||
         Source.ValidColReg != Result.ValidColReg ||
+        Source.ValidRowMerge != Result.ValidRowMerge ||
         Source.ValidRowDef != Result.ValidRowDef ||
+        Source.ValidColMerge != Result.ValidColMerge ||
         Source.ValidColDef != Result.ValidColDef)
       return None;
   if (LeftDescriptor->PredicateBasisType != 31 &&
@@ -1378,9 +1832,473 @@ static Optional<LinxV5::TileDescriptor> getLogicalTileDescriptor(
   return checkedTileDescriptor(Result);
 }
 
+static unsigned getCubeAccumulatorType(unsigned Left, unsigned Right) {
+  auto IsFloating = [](unsigned Type) {
+    switch (Type) {
+    case LinxV5Op::DataType::FP64:
+    case LinxV5Op::DataType::FP32:
+    case LinxV5Op::DataType::TF32:
+    case LinxV5Op::DataType::HF32:
+    case LinxV5Op::DataType::FP16:
+    case LinxV5Op::DataType::BF16:
+    case LinxV5Op::DataType::HiF8:
+    case LinxV5Op::DataType::e4m3:
+    case LinxV5Op::DataType::e5m2:
+    case LinxV5Op::DataType::e3m2:
+    case LinxV5Op::DataType::e2m3:
+    case LinxV5Op::DataType::e2m1x2:
+    case LinxV5Op::DataType::e1m2x2:
+    case LinxV5Op::DataType::HiF4x2:
+      return true;
+    default:
+      return false;
+    }
+  };
+  auto IsSigned = [](unsigned Type) {
+    return Type == LinxV5Op::DataType::S64 ||
+           Type == LinxV5Op::DataType::S32 ||
+           Type == LinxV5Op::DataType::S16 ||
+           Type == LinxV5Op::DataType::S8 ||
+           Type == LinxV5Op::DataType::S4x2;
+  };
+  if (IsFloating(Left) || IsFloating(Right))
+    return LinxV5Op::DataType::FP32;
+  if (IsSigned(Left) || IsSigned(Right))
+    return LinxV5Op::DataType::S32;
+  return LinxV5Op::DataType::U32;
+}
+
+static Optional<unsigned> getMatrixFPATROutputType(unsigned Mode) {
+  switch (Mode) {
+  case 0:
+  case 27:
+  case 38:
+    return LinxV5Op::DataType::FP32;
+  case 1:
+  case 4:
+  case 5:
+  case 32:
+  case 33:
+    return LinxV5Op::DataType::FP16;
+  case 2:
+  case 3:
+  case 23:
+  case 24:
+    return LinxV5Op::DataType::S8;
+  case 12:
+  case 13:
+  case 19:
+  case 20:
+    return LinxV5Op::DataType::S16;
+  case 16:
+  case 34:
+  case 35:
+  case 36:
+  case 39:
+    return LinxV5Op::DataType::BF16;
+  case 17:
+  case 18:
+    return LinxV5Op::DataType::S4x2;
+  case 25:
+  case 28:
+    return LinxV5Op::DataType::HiF8;
+  case 26:
+  case 37:
+    return LinxV5Op::DataType::e4m3;
+  default:
+    return None;
+  }
+}
+
+// Resolve each FPATR field independently. Legacy templates use immediate asm
+// operands while newer templates also spell the fields as literal numbers.
+static Optional<SmallVector<unsigned, 10>>
+getMatrixInlineAsmAttributes(MachineInstr &MI, StringRef Text) {
+  size_t Start = Text.find("B.FPATR");
+  if (Start == StringRef::npos)
+    return SmallVector<unsigned, 10>(10, 0);
+  SmallVector<StringRef, 10> Fields;
+  Text.drop_front(Start + strlen("B.FPATR"))
+      .split('\n')
+      .first.split(Fields, ',');
+  if (Fields.size() != 10)
+    return None;
+  SmallVector<unsigned, 10> Values;
+  for (StringRef Field : Fields) {
+    Field = Field.trim();
+    if (Field.startswith("${") && Field.endswith(":c}")) {
+      auto Value = getInlineAsmOperandImmediate(
+          MI, Text, Field.data() - Text.data() + Field.find(':'));
+      if (!Value)
+        return None;
+      Values.push_back(*Value);
+    } else {
+      unsigned Value;
+      if (Field.getAsInteger(10, Value))
+        return None;
+      Values.push_back(Value);
+    }
+  }
+  if (Values[2] > 9 || Values[3] > 1 || Values[4] > 1)
+    return None;
+  return Values;
+}
+
+struct MatrixInlineAsmSources {
+  SmallVector<MachineOperand *, 6> Local;
+  SmallVector<MachineOperand *, 4> Shared;
+};
+
+// Constraint slots can include unused CScale/scale carriers and need not be in
+// architectural order. Only source-form binders contribute mathematical inputs.
+static Optional<MatrixInlineAsmSources>
+getMatrixInlineAsmSources(MachineInstr &MI, StringRef Text) {
+  MatrixInlineAsmSources Result;
+  SmallVector<StringRef, 32> Lines;
+  Text.split(Lines, '\n');
+  for (StringRef Line : Lines) {
+    Line = Line.trim();
+    bool Shared = Line.consume_front("B.IOS ");
+    if (!Shared && !Line.consume_front("B.IOT "))
+      continue;
+    Line = Line.ltrim();
+    unsigned Count = 0;
+    while (Line.startswith("$")) {
+      MachineOperand *Source = nullptr;
+      const char *After = parseAsmOperand(&MI, Line.data(), Source);
+      if (!After || !Source || !Source->isReg() ||
+          isSharedTileReg(MI.getParent()->getParent()->getRegInfo(),
+                          Source->getReg()) != Shared ||
+          ++Count > (Shared ? 1u : 2u))
+        return None;
+      if (Shared)
+        Result.Shared.push_back(Source);
+      else
+        Result.Local.push_back(Source);
+      Line = Line.drop_front(After - Line.data()).ltrim();
+      if (!Line.consume_front(","))
+        break;
+      Line = Line.ltrim();
+    }
+  }
+  return Result;
+}
+
+static Optional<LinxV5::TileDescriptor>
+getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
+                                 DescriptorResolutionContext &Active) {
+  LinxV5::SingleAsm SA = LinxV5::parseSingleAsm(&MI);
+  Optional<unsigned> SizeCode;
+  for (unsigned I = 0; I < SA.Defs.size(); ++I)
+    if (SA.Defs[I]->getReg() == Reg) {
+      SizeCode = SA.Sizes[I];
+      break;
+    }
+  if (!SizeCode || *SizeCode == 0 || *SizeCode > 12)
+    return None;
+
+  StringRef Text = MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  Optional<std::string> ActiveText;
+  if (isMatrixInlineAsm(Text)) {
+    ActiveText = getActiveMatrixInlineAsm(MI, Text);
+    if (!ActiveText)
+      return None;
+    Text = *ActiveText;
+  }
+  Optional<unsigned> DataType = getInlineAsmDataType(MI, Text);
+  Optional<unsigned> MatrixLeftType = DataType;
+  Optional<unsigned> Layout = getInlineAsmLayout(MI, Text);
+  Optional<InlineAsmDimension> ValidColDim =
+      getInlineAsmDimensionOperand(MI, Text, 0);
+  Optional<InlineAsmDimension> ValidRowDim =
+      getInlineAsmDimensionOperand(MI, Text, 1);
+  Optional<InlineAsmDimension> PhysicalColDim =
+      getInlineAsmDimensionOperand(MI, Text, 2);
+  bool HasPhysicalCol = hasInlineAsmDimension(Text, 2);
+  unsigned PEMask = 0b1111;
+  if (!ValidColDim || !ValidRowDim || !PhysicalColDim)
+    return None;
+  if (!HasPhysicalCol)
+    *PhysicalColDim = *ValidColDim;
+  const bool CubeFamily =
+      Text.contains("BSTART.TGEMV") || Text.contains("BSTART.TMATMUL") ||
+      Text.contains("BSTART.CUBE TGEMV") ||
+      Text.contains("BSTART.CUBE TMATMUL");
+  if (!Layout && CubeFamily && PhysicalColDim->Reg == LinxV5::R0) {
+    if (PhysicalColDim->Imm == 32)
+      Layout = LinxV5Op::ArgFormat::CUBE_M32;
+    else if (PhysicalColDim->Imm == 16)
+      Layout = LinxV5Op::ArgFormat::CUBE_M16;
+  }
+  if (CubeFamily) {
+    // Matrix templates pass compile-time shapes through GPR constraints.
+    // Fold those reaching constants before deciding whether COPY needs live
+    // runtime dimensions under the explicit instruction contract.
+    for (auto *Dimension : {&ValidColDim, &ValidRowDim, &PhysicalColDim}) {
+      if ((*Dimension)->Reg == LinxV5::R0)
+        continue;
+      if (auto Value = getStaticTileDimensionRegister(
+              *MI.getParent(), MI.getIterator(), (*Dimension)->Reg))
+        *Dimension = InlineAsmDimension{LinxV5::R0, *Value + (*Dimension)->Imm};
+    }
+    size_t Attribute = Text.find("B.DATR");
+    size_t ResultType =
+        Attribute == StringRef::npos ? StringRef::npos
+                                     : Text.find(":D}", Attribute);
+    Optional<unsigned> MatrixRightType =
+        Attribute == StringRef::npos ? MatrixLeftType : None;
+    if (ResultType != StringRef::npos)
+      MatrixRightType = getInlineAsmOperandImmediate(MI, Text, ResultType);
+    else if (Attribute != StringRef::npos) {
+      StringRef RightType = Text.drop_front(Attribute + strlen("B.DATR"))
+                                .split(',').first.trim();
+      MatrixRightType = getInlineAsmDataType(
+          MI, (Twine("BSTART.TMATMUL ") + RightType).str());
+    }
+
+    if (!MatrixLeftType || !MatrixRightType)
+      return None;
+    DataType = getCubeAccumulatorType(*MatrixLeftType, *MatrixRightType);
+    auto Attributes = getMatrixInlineAsmAttributes(MI, Text);
+    if (!Attributes ||
+        SA.Defs.size() != 1 + (*Attributes)[3] + (*Attributes)[4])
+      return None;
+    unsigned Ordinal = 0;
+    while (SA.Defs[Ordinal]->getReg() != Reg)
+      ++Ordinal;
+    // D, RowMaxOut and GroupMaxOut all publish EffectiveDType. Only their
+    // valid widths and independently allocated capacities differ.
+    if ((*Attributes)[0])
+      DataType = getMatrixFPATROutputType((*Attributes)[0]);
+
+    // Matrix D is an M x N accumulator/result in A's persistent CUBE_M
+    // layout.  LB2 is K and never describes D's physical columns.
+    const bool WithAccumulator =
+        Text.contains("TGEMV.ACC") || Text.contains("TGEMVMX.ACC") ||
+        Text.contains("TMATMUL.ACC") || Text.contains("TMATMULMX.ACC");
+    const bool IsMX = Text.contains("TMATMULMX") || Text.contains("TGEMVMX");
+    auto Sources = getMatrixInlineAsmSources(MI, Text);
+    if (!Sources)
+      return None;
+    auto GroupSize = [IsMX](unsigned Type) {
+      return 1u + (IsMX && LinxV5Op::matrixMXTypeNeedsScale(Type));
+    };
+    unsigned SharedCount = Sources->Shared.size();
+    unsigned RightGroup = GroupSize(*MatrixRightType);
+    bool SharedLeft = SharedCount == GroupSize(*MatrixLeftType) + RightGroup;
+    if (SharedCount && !SharedLeft && SharedCount != RightGroup)
+      return None;
+    unsigned LeftOrdinal = WithAccumulator ? 1 : 0;
+    MachineOperand *Accumulator = nullptr;
+    if (WithAccumulator) {
+      if (Sources->Local.empty())
+        return None;
+      Accumulator = Sources->Local.front();
+    }
+    MachineOperand *LeftSource = nullptr;
+    if (!SharedLeft) {
+      if (Sources->Local.size() <= LeftOrdinal)
+        return None;
+      LeftSource = Sources->Local[LeftOrdinal];
+    }
+    auto IsSupportedCooperativeGroupM = [&](int64_t GroupM) {
+      if (GroupM == 16 || GroupM == 32 || GroupM == 48 || GroupM == 64 ||
+          GroupM == 96 || GroupM == 128) {
+        unsigned Rows = GroupM <= 64 ? 16 : 32;
+        PEMask = 0b1111 & (0b1111 << (4 - GroupM / Rows));
+        return true;
+      }
+      if (GroupM > 0 && GroupM <= 128)
+        Active.UnsupportedCooperativeGroupM = GroupM;
+      return false;
+    };
+    if (SharedLeft) {
+      if (ValidColDim->Reg != LinxV5::R0) {
+        auto GroupM = getStaticTileDimensionRegister(
+            *MI.getParent(), MI.getIterator(), ValidColDim->Reg);
+        if (!GroupM)
+          return None;
+        ValidColDim =
+            InlineAsmDimension{LinxV5::R0, *GroupM + ValidColDim->Imm};
+      }
+      if (Text.contains("TGEMV") || ValidColDim->Reg != LinxV5::R0 ||
+          !IsSupportedCooperativeGroupM(ValidColDim->Imm))
+        return None;
+      unsigned Rows = ValidColDim->Imm <= 64 ? 16 : 32;
+      Layout = Rows == 16 ? LinxV5Op::ArgFormat::CUBE_M16
+                          : LinxV5Op::ArgFormat::CUBE_M32;
+      if (WithAccumulator) {
+        auto Descriptor = resolveTileDescriptor(
+            *MI.getParent(), MI.getIterator(), Accumulator->getReg(), Active);
+        // A loop-carried C may recurse back to this producer. The complete
+        // cooperative group_M already proves the per-PE M layout, so absence
+        // of a reaching C descriptor must not break the fixed point.
+        if (Descriptor && Descriptor->Layout != *Layout)
+          return None;
+      }
+      ValidColDim = InlineAsmDimension{LinxV5::R0, Rows};
+    } else {
+      Optional<LinxV5::TileDescriptor> LeftDescriptor =
+          resolveTileDescriptor(*MI.getParent(), MI.getIterator(),
+                                LeftSource->getReg(), Active);
+      if (!LeftDescriptor ||
+          (LeftDescriptor->Layout != LinxV5Op::ArgFormat::CUBE_M16 &&
+           LeftDescriptor->Layout != LinxV5Op::ArgFormat::CUBE_M32))
+        return None;
+      Layout = LeftDescriptor->Layout;
+      if (SharedCount) {
+        if (ValidColDim->Reg != LinxV5::R0) {
+          auto GroupM = getStaticTileDimensionRegister(
+              *MI.getParent(), MI.getIterator(), ValidColDim->Reg);
+          if (!GroupM)
+            return None;
+          ValidColDim = InlineAsmDimension{
+              LinxV5::R0, *GroupM + ValidColDim->Imm};
+        }
+        if (Text.contains("TGEMV") ||
+            !IsSupportedCooperativeGroupM(ValidColDim->Imm))
+          return None;
+        unsigned Rows = ValidColDim->Imm <= 64 ? 16 : 32;
+        unsigned ExpectedLayout = Rows == 16 ? LinxV5Op::ArgFormat::CUBE_M16
+                                             : LinxV5Op::ArgFormat::CUBE_M32;
+        if (*Layout != ExpectedLayout)
+          return None;
+        ValidColDim = InlineAsmDimension{LinxV5::R0, Rows};
+      }
+    }
+    Register TGEMVEncodedM = ValidColDim->Reg;
+    std::swap(ValidColDim, ValidRowDim);
+    // TGEMV is architecturally a one-row operation.  Some legacy inline-asm
+    // templates still carry a runtime LB0 operand, but it is not part of the
+    // published D descriptor.
+    if (Text.contains("TGEMV")) {
+      ValidRowDim = InlineAsmDimension{LinxV5::R0, 1};
+      // The legacy template still encodes LB0 through this operand even
+      // though TGEMV's architectural M is one.  Descriptor analysis must not
+      // leave its producer eligible for removal while the inline asm retains
+      // the explicit use.
+      if (TGEMVEncodedM && TGEMVEncodedM != LinxV5::R0)
+        for (MachineOperand &MO : MI.operands())
+          if (MO.isReg() && MO.isUse() && MO.getReg() == TGEMVEncodedM)
+            MO.setIsKill(false);
+    }
+    // Each published destination owns its shape and capacity. B.DIM N is
+    // D's width, never RowMaxOut's or GroupMaxOut's width. Inputs retain
+    // their reaching producer descriptors and are not retyped here.
+    if ((*Attributes)[3] && Ordinal == 1)
+      ValidColDim = InlineAsmDimension{LinxV5::R0, 1};
+    else if (Ordinal != 0) {
+      if (!(*Attributes)[4] || !(*Attributes)[2])
+        return None;
+      if (ValidColDim->Reg != LinxV5::R0) {
+        auto Columns = getStaticTileDimensionRegister(
+            *MI.getParent(), MI.getIterator(), ValidColDim->Reg);
+        if (!Columns)
+          return None;
+        ValidColDim =
+            InlineAsmDimension{LinxV5::R0, *Columns + ValidColDim->Imm};
+      }
+      unsigned Code = (*Attributes)[2];
+      unsigned GroupColumns = Code == 1 ? 8 : Code == 2 ? 16 : 16 * (Code - 1);
+      ValidColDim->Imm = divideCeil(ValidColDim->Imm, GroupColumns);
+    }
+    unsigned Rows = *Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 16 : 32;
+    if (!DataType)
+      return None;
+    unsigned Bits = LinxV5::getTileDataTypeBits(*DataType);
+    uint64_t CapacityBits = (uint64_t{1} << (*SizeCode + 6)) * 8;
+    if (!Bits || CapacityBits % (Rows * Bits))
+      return None;
+    PhysicalColDim = InlineAsmDimension{
+        LinxV5::R0, static_cast<int64_t>(CapacityBits / (Rows * Bits))};
+  }
+  Optional<unsigned> Reduction = getInlineAsmReductionSelector(MI, Text);
+  const bool CubeColumnArg =
+      Reduction && isColumnReduction(*Reduction) && isArgReduction(*Reduction) &&
+      DataType && *DataType != LinxV5Op::DataType::EMPTY_DataType && Layout &&
+      (*Layout == LinxV5Op::ArgFormat::CUBE_M16 ||
+       *Layout == LinxV5Op::ArgFormat::CUBE_M32);
+  if (CubeColumnArg) {
+    Optional<int64_t> StaticValidCol;
+    if (ValidColDim->Reg == LinxV5::R0)
+      StaticValidCol = ValidColDim->Imm;
+    DataType = LinxV5Op::DataType::U32;
+    ValidRowDim = InlineAsmDimension{LinxV5::R0, 1};
+    PhysicalColDim = InlineAsmDimension{
+        LinxV5::R0,
+        getCubeColumnArgPhysicalCols(MI, *Layout, *SizeCode, StaticValidCol)};
+  }
+  bool HasRuntimeDimensions = ValidColDim->Reg != LinxV5::R0 ||
+                              ValidRowDim->Reg != LinxV5::R0 ||
+                              PhysicalColDim->Reg != LinxV5::R0;
+
+  unsigned ValidCol = HasRuntimeDimensions ? 0 : ValidColDim->Imm;
+  unsigned ValidRow = HasRuntimeDimensions ? 0 : ValidRowDim->Imm;
+  unsigned PhysicalCol = HasRuntimeDimensions ? 0 : PhysicalColDim->Imm;
+  if (!DataType || *DataType == LinxV5Op::DataType::EMPTY_DataType ||
+      !Layout || (!HasRuntimeDimensions && (!ValidCol || !ValidRow)))
+    return None;
+
+  if (!HasRuntimeDimensions && Text.contains("TLOAD") &&
+      (*Layout == LinxV5Op::ArgFormat::CUBE_M32 ||
+       *Layout == LinxV5Op::ArgFormat::CUBE_M16) &&
+      (Text.contains("B.DATR ND2M32") ||
+       Text.contains("B.DATR ND2M16"))) {
+    unsigned ParentRows = *Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 16 : 32;
+    unsigned TypeBits = LinxV5::getTileDataTypeBits(*DataType);
+    uint64_t CapacityBits = (uint64_t{1} << (*SizeCode + 6)) * 8;
+    if (!TypeBits || CapacityBits % (ParentRows * TypeBits))
+      return None;
+    PhysicalCol = CapacityBits / (ParentRows * TypeBits);
+  }
+
+  // PTO destination-shape defaults resolve an omitted LB2 to ValidCol.  Tile
+  // capacity determines the remaining physical rows; it must never invent
+  // additional columns.  Public CUBE TCI forms carry LB2 explicitly.
+  if (Reduction && !CubeColumnArg) {
+    if (HasRuntimeDimensions)
+      return None;
+    const bool Cube = *Layout == LinxV5Op::ArgFormat::CUBE_M16 ||
+                      *Layout == LinxV5Op::ArgFormat::CUBE_M32;
+    if (!Cube && *Layout != LinxV5Op::ArgFormat::NORM)
+      return None;
+    if (isArgReduction(*Reduction))
+      *DataType = LinxV5Op::DataType::U32;
+    if (isColumnReduction(*Reduction)) {
+      ValidRow = 1;
+      if (Cube) {
+        unsigned Bits = LinxV5::getTileDataTypeBits(*DataType);
+        if (!Bits)
+          return None;
+        unsigned CellBits = *Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 64 : 32;
+        unsigned CellCols = std::max(1u, CellBits / Bits);
+        PhysicalCol = alignTo(ValidCol, CellCols);
+      }
+    } else {
+      ValidCol = 1;
+      if (!Cube)
+        PhysicalCol = 1;
+    }
+  }
+  LinxV5::TileDescriptor Descriptor{
+      *DataType, *Layout, ValidRow, ValidCol, PhysicalCol, *SizeCode};
+  Descriptor.PEMask = PEMask;
+  if (HasRuntimeDimensions) {
+    if (PEMask != 0b1111)
+      return None;
+    Descriptor.DimensionRegs = {ValidColDim->Reg, ValidRowDim->Reg,
+                                PhysicalColDim->Reg};
+    Descriptor.DimensionImms = {ValidColDim->Imm, ValidRowDim->Imm,
+                                PhysicalColDim->Imm};
+    Descriptor.HasRuntimeDimensions = true;
+    Descriptor.RuntimeDimensionProducer = &MI;
+  }
+  return checkedTileDescriptor(Descriptor, &MI);
+}
+
 static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
     MachineInstr &MI, Register Reg,
-    SmallVectorImpl<DescriptorPosition> &Active, bool *Absent) {
+    DescriptorResolutionContext &Active, bool *Absent) {
   LinxV5::SingleAsm SA = LinxV5::parseSingleAsm(&MI);
   Optional<unsigned> SizeCode;
   for (unsigned I = 0; I < SA.Defs.size(); ++I)
@@ -1394,7 +2312,7 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
   StringRef Text =
       MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
   Optional<unsigned> DataType = getInlineAsmDataType(MI, Text);
-  Optional<unsigned> Layout = getInlineAsmLayout(MI, Text);
+  Optional<unsigned> Layout = getInlineAsmLayout(MI, Text, true);
   bool IsSharedNDToCube =
       (Text.startswith("BSTART.TMOV DTYPE_NONE") ||
        Text.startswith("BSTART.TLSU TMOV, DTYPE_NONE") ||
@@ -1421,40 +2339,54 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
   Optional<unsigned> PhysicalCol = getInlineAsmDimension(MI, Text, 2);
   LinxV5::TileDescriptor Dimensions;
   if (!ValidCol && getDynamicInlineAsmDimension(
-          MI, Text, 0, Dimensions.ValidColReg, Dimensions.ValidColDef))
+                       MI, Text, 0, Dimensions.ValidColReg,
+                       Dimensions.ValidColDef, Dimensions.ValidColMerge))
     ValidCol = 0;
   if (!ValidRow && getDynamicInlineAsmDimension(
-          MI, Text, 1, Dimensions.ValidRowReg, Dimensions.ValidRowDef))
+                       MI, Text, 1, Dimensions.ValidRowReg,
+                       Dimensions.ValidRowDef, Dimensions.ValidRowMerge))
     ValidRow = 0;
-  if (!PhysicalCol && getDynamicInlineAsmDimension(
-          MI, Text, 2, Dimensions.PhysicalColReg, Dimensions.PhysicalColDef))
+  if (!PhysicalCol &&
+      getDynamicInlineAsmDimension(MI, Text, 2, Dimensions.PhysicalColReg,
+                                   Dimensions.PhysicalColDef,
+                                   Dimensions.PhysicalColMerge))
     PhysicalCol = 0;
   auto WithDimensions = [&](LinxV5::TileDescriptor Result) {
     Result.ValidColReg = Dimensions.ValidColReg;
     Result.ValidRowReg = Dimensions.ValidRowReg;
     Result.PhysicalColReg = Dimensions.PhysicalColReg;
     Result.ValidColDef = Dimensions.ValidColDef;
+    Result.ValidColMerge = Dimensions.ValidColMerge;
     Result.ValidRowDef = Dimensions.ValidRowDef;
+    Result.ValidRowMerge = Dimensions.ValidRowMerge;
     Result.PhysicalColDef = Dimensions.PhysicalColDef;
+    Result.PhysicalColMerge = Dimensions.PhysicalColMerge;
     return Result;
   };
   bool HasPhysicalCol = hasInlineAsmDimension(Text, 2);
-  bool IsMX = Text.startswith("BSTART.CUBE TMATMULMX,") ||
-              Text.startswith("BSTART.CUBE TMATMULMX.ACC,");
-  bool IsConvert = Text.startswith("BSTART.TEPL 27,");
-  if (IsConvert && Text.contains(":D}")) {
+  if (Text.contains("BSTART.TMATMUL") || Text.contains("BSTART.TGEMV") ||
+      Text.contains("BSTART.CUBE TMATMUL") ||
+      Text.contains("BSTART.CUBE TGEMV"))
+    return getLegacyInlineAsmTileDescriptor(MI, Reg, Active);
+  bool IsConvert = Text.startswith("BSTART.TEPL 27,") ||
+                   Text.startswith("BSTART.TEPL TCVT,");
+  if (IsConvert) {
     size_t Attributes = Text.find("B.DATR");
     if (Attributes == StringRef::npos)
       return None;
-    StringRef ResultType = Text.drop_front(Attributes + strlen("B.DATR"))
-                               .split(',').first.trim();
-    if (!ResultType.startswith("${") || !ResultType.endswith(":D}"))
-      return None;
-    DataType = getInlineAsmOperandImmediate(
-        MI, Text, ResultType.data() - Text.data() + ResultType.find(":D}"));
+    StringRef AttributeLine = Text.drop_front(Attributes + strlen("B.DATR"))
+                                  .split('\n').first;
+    auto Fields = AttributeLine.split(',');
+    StringRef ResultType = Fields.first.trim();
+    // The named legacy spelling includes layout before the result dtype.
+    if (ResultType == "NORM" || ResultType == "CUBE_M16" ||
+        ResultType == "CUBE_M32")
+      ResultType = Fields.second.split(',').first.trim();
+    DataType = getInlineAsmDataType(
+        MI, (Twine("BSTART.TEPL TCVT, ") + ResultType).str());
   }
   bool HasDerivedPhysicalCol = false;
-  if (IsMX || IsConvert) {
+  if (IsConvert) {
     size_t Binding = Text.find("B.IOT");
     if (Binding == StringRef::npos)
       return None;
@@ -1469,60 +2401,39 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
       return None;
     bool CubeSource = SourceDescriptor->Layout == LinxV5Op::ArgFormat::CUBE_M16 ||
                       SourceDescriptor->Layout == LinxV5Op::ArgFormat::CUBE_M32;
-    if (IsConvert) {
-      if (!DataType || !ValidCol || !ValidRow)
+    auto SourceType = getInlineAsmDataType(MI, Text.split('\n').first);
+    // PTO-TILE-TCVT permits a numeric operation view over a differently
+    // typed backing carrier. Equal-width non-packed types preserve physical
+    // geometry; the persistent source descriptor must not be retagged.
+    // Packed 4-bit carriers still require an exact dtype match.
+    if (!SourceType)
+      return None;
+    if (*SourceType != SourceDescriptor->DataType) {
+      unsigned ViewBits = LinxV5::getTileDataTypeBits(*SourceType);
+      unsigned BackingBits =
+          LinxV5::getTileDataTypeBits(SourceDescriptor->DataType);
+      if (!ViewBits || ViewBits == 4 || ViewBits != BackingBits ||
+          SourceDescriptor->PackedPredicate ||
+          (*SourceType == LinxV5Op::DataType::rcpe6m2 &&
+           SourceDescriptor->DataType != LinxV5Op::DataType::e6m2))
         return None;
-      if (CubeSource) {
-        Layout = SourceDescriptor->Layout;
-        unsigned Rows = *Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 16 : 32;
-        unsigned Bits = getTileDataTypeBits(*DataType);
-        if (!Bits)
-          return None;
-        PhysicalCol = ((uint64_t{1} << (*SizeCode + 6)) * 8) / (Rows * Bits);
-        HasDerivedPhysicalCol = true;
-        if (Text.contains("B.ASSEMBLE")) {
-          if (Dimensions.ValidRowReg || Dimensions.ValidColReg)
-            return None;
-          ValidRow = Rows;
-          ValidCol = PhysicalCol;
-        }
-      }
-    } else {
-      if (Dimensions.ValidRowReg || Dimensions.ValidColReg ||
-          Dimensions.PhysicalColReg)
-        return None;
-      if (!CubeSource || SA.Defs.empty() || SA.Defs.front()->getReg() != Reg)
-        return None;
+    }
+    if (!DataType || !ValidCol || !ValidRow)
+      return None;
+    if (CubeSource) {
       Layout = SourceDescriptor->Layout;
-      size_t Attributes = Text.find("B.FPATR");
-      if (Attributes == StringRef::npos)
-        return None;
-      StringRef QuantText = Text.drop_front(Attributes + strlen("B.FPATR"))
-                                .split(',').first.trim();
-      Optional<unsigned> Quant;
-      if (QuantText.startswith("${") && QuantText.endswith(":c}"))
-        Quant = getInlineAsmOperandImmediate(
-            MI, Text, QuantText.data() - Text.data() + QuantText.find(':'));
-      else {
-        unsigned Value;
-        if (!QuantText.getAsInteger(10, Value))
-          Quant = Value;
-      }
-      if (!Quant || *Quant != 0 || !ValidCol || !ValidRow)
-        return None;
-      DataType = LinxV5Op::DataType::FP32;
-      unsigned SharedCount = Text.count("B.IOS");
-      if (SharedCount) {
-        if (SharedCount != 2 || (*ValidCol != 64 && *ValidCol != 128))
-          return None;
-        *ValidCol /= 4;
-      }
-      std::swap(ValidCol, ValidRow);
-      if (*Layout != LinxV5Op::ArgFormat::CUBE_M16 &&
-          *Layout != LinxV5Op::ArgFormat::CUBE_M32)
-        return None;
       unsigned Rows = *Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 16 : 32;
-      PhysicalCol = ((uint64_t{1} << (*SizeCode + 6)) * 8) / (Rows * 32);
+      unsigned Bits = LinxV5::getTileDataTypeBits(*DataType);
+      if (!Bits)
+        return None;
+      PhysicalCol = ((uint64_t{1} << (*SizeCode + 6)) * 8) / (Rows * Bits);
+      HasDerivedPhysicalCol = true;
+      if (Text.contains("B.ASSEMBLE")) {
+        if (Dimensions.ValidRowReg || Dimensions.ValidColReg)
+          return None;
+        ValidRow = Rows;
+        ValidCol = PhysicalCol;
+      }
     }
   }
   if (!DataType || *DataType == LinxV5Op::DataType::EMPTY_DataType ||
@@ -1538,44 +2449,80 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
     *PhysicalCol = *ValidCol;
     Dimensions.PhysicalColReg = Dimensions.ValidColReg;
     Dimensions.PhysicalColDef = Dimensions.ValidColDef;
+    Dimensions.PhysicalColMerge = Dimensions.ValidColMerge;
   }
   if (Optional<unsigned> Reduction = getInlineAsmReductionSelector(MI, Text)) {
     const bool Cube = *Layout == LinxV5Op::ArgFormat::CUBE_M16 ||
                       *Layout == LinxV5Op::ArgFormat::CUBE_M32;
     if (!Cube && *Layout != LinxV5Op::ArgFormat::NORM)
       return None;
-    if (*Reduction == 76)
+    if (isArgReduction(*Reduction))
       *DataType = LinxV5Op::DataType::U32;
-    if (*Reduction == 80) {
+    if (isColumnReduction(*Reduction)) {
       *ValidRow = 1;
       Dimensions.ValidRowReg = Register();
       Dimensions.ValidRowDef = nullptr;
+      Dimensions.ValidRowMerge = nullptr;
       if (Cube) {
-        if (Dimensions.ValidColReg)
-          return None;
-        unsigned Bits = getTileDataTypeBits(*DataType);
-        if (!Bits)
-          return None;
-        unsigned CellBits = *Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 64 : 32;
-        unsigned CellCols = std::max(1u, CellBits / Bits);
-        *PhysicalCol = alignTo(*ValidCol, CellCols);
+        if (isArgReduction(*Reduction)) {
+          Optional<int64_t> StaticValidCol;
+          if (!Dimensions.ValidColReg)
+            StaticValidCol = *ValidCol;
+          *PhysicalCol = getCubeColumnArgPhysicalCols(
+              MI, *Layout, *SizeCode, StaticValidCol);
+          Dimensions.PhysicalColReg = Register();
+          Dimensions.PhysicalColDef = nullptr;
+          Dimensions.PhysicalColMerge = nullptr;
+        } else {
+          if (Dimensions.ValidColReg)
+            return None;
+          unsigned Bits = LinxV5::getTileDataTypeBits(*DataType);
+          if (!Bits)
+            return None;
+          unsigned CellBits = *Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 64 : 32;
+          unsigned CellCols = std::max(1u, CellBits / Bits);
+          *PhysicalCol = alignTo(*ValidCol, CellCols);
+        }
       }
     } else {
       *ValidCol = 1;
       Dimensions.ValidColReg = Register();
       Dimensions.ValidColDef = nullptr;
+      Dimensions.ValidColMerge = nullptr;
       if (!Cube) {
         *PhysicalCol = 1;
         Dimensions.PhysicalColReg = Register();
         Dimensions.PhysicalColDef = nullptr;
+        Dimensions.PhysicalColMerge = nullptr;
       }
     }
   }
-  bool CubePredicate =
-      (Text.startswith("BSTART.TEPL TCMPS,") ||
+  bool IsPredicate =
+      Text.startswith("BSTART.TEPL TCMPS,") ||
        Text.startswith("BSTART.TEPL TCMP,") ||
        Text.startswith("BSTART.TEPL 45,") ||
-       Text.startswith("BSTART.TEPL 13,")) &&
+       Text.startswith("BSTART.TEPL 13,");
+  bool IsSelect = Text.startswith("BSTART.TEPL TSEL,") ||
+                  Text.startswith("BSTART.TEPL TSELS,") ||
+                  Text.startswith("BSTART.TEPL 26,") ||
+                  Text.startswith("BSTART.TEPL 58,");
+  if ((IsPredicate || IsSelect) && *Layout == LinxV5Op::ArgFormat::NORM) {
+    size_t Binding = Text.find("B.IOT");
+    MachineOperand *Source = nullptr;
+    if (Binding == StringRef::npos ||
+        !parseAsmOperand(&MI, Text.drop_front(Binding + strlen("B.IOT"))
+                                   .ltrim().data(), Source) ||
+        !Source || !Source->isReg())
+      return None;
+    auto Input = resolveTileDescriptor(
+        *MI.getParent(), MI.getIterator(), Source->getReg(), Active);
+    if (!Input)
+      return None;
+    if (Input->Layout == LinxV5Op::ArgFormat::CUBE_M16 ||
+        Input->Layout == LinxV5Op::ArgFormat::CUBE_M32)
+      Layout = Input->Layout;
+  }
+  bool CubePredicate = IsPredicate &&
       (*Layout == LinxV5Op::ArgFormat::CUBE_M16 ||
        *Layout == LinxV5Op::ArgFormat::CUBE_M32);
   if (CubePredicate) {
@@ -1583,6 +2530,17 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
         LinxV5Op::DataType::U8, *Layout, *ValidRow, *ValidCol, *PhysicalCol,
         *SizeCode};
     Descriptor.PredicateBasisType = *DataType;
+    size_t Binding = Text.rfind("B.IOT");
+    if (Binding != StringRef::npos) {
+      StringRef Line = Text.drop_front(Binding).split('\n').first;
+      size_t Mask = Line.find("mask=");
+      unsigned Value;
+      if (Mask == StringRef::npos ||
+          Line.drop_front(Mask + 5).split(',').first.trim()
+              .getAsInteger(2, Value) || Value > 15)
+        return None;
+      Descriptor.PEMask = Value;
+    }
     return checkedTileDescriptor(WithDimensions(Descriptor));
   }
   bool IsLogical = Text.startswith("BSTART.TEPL TAND,") ||
@@ -1635,7 +2593,7 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
         return None;
       unsigned Rows = Result.Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 16 : 32;
       uint64_t WriterBytes = uint64_t{Rows} * Result.ValidCol *
-                             getTileDataTypeBits(Result.DataType) / 8;
+                             LinxV5::getTileDataTypeBits(Result.DataType) / 8;
       if (Result.ValidRow != Rows ||
           WriterBytes != (uint64_t{1} << (WriterSize + 6)))
         return None;
@@ -1654,7 +2612,9 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
            Source->SizeCode != Result.SizeCode ||
            Source->ValidColReg != Result.ValidColReg ||
            Source->ValidRowReg != Result.ValidRowReg ||
+           Source->ValidColMerge != Result.ValidColMerge ||
            Source->ValidColDef != Result.ValidColDef ||
+           Source->ValidRowMerge != Result.ValidRowMerge ||
            Source->ValidRowDef != Result.ValidRowDef))
         return None;
       Result.PredicateBasisType = Source->PredicateBasisType;
@@ -1669,7 +2629,7 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
     if (Text.contains("B.ASSEMBLE")) {
       unsigned Rows = Result.Layout == LinxV5Op::ArgFormat::CUBE_M16 ? 16 : 32;
       uint64_t Bytes = uint64_t{Rows} * Writer.ValidCol *
-                       getTileDataTypeBits(Writer.DataType) / 8;
+                       LinxV5::getTileDataTypeBits(Writer.DataType) / 8;
       if (Bytes < 128 || !isPowerOf2_64(Bytes))
         return None;
       Writer.SizeCode = Log2_64(Bytes) - 6;
@@ -1689,7 +2649,7 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
 
 static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
     MachineInstr &MI, Register Reg,
-    SmallVectorImpl<DescriptorPosition> &Active, bool *Absent) {
+    DescriptorResolutionContext &Active, bool *Absent) {
   if (MI.getOpcode() == LinxV5::PseudoV5GMOV)
     return resolveTileDescriptor(*MI.getParent(), MI.getIterator(),
                                  MI.getOperand(5).getReg(), Active);
@@ -1711,27 +2671,36 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
   if ((MI.getOpcode() == LinxV5::PseudoTCOPYDesc ||
        MI.getOpcode() == LinxV5::PseudoPCOPYDesc)) {
     auto Dimension = [&](unsigned Index, Register &DimensionReg,
-                         const MachineInstr *&Definition) -> unsigned {
+                         const MachineInstr *&Definition,
+                         const MachineBasicBlock *&Merge) -> unsigned {
       const MachineOperand &Operand = MI.getOperand(Index);
       if (Operand.isImm())
         return Operand.getImm();
+      if (auto Constant = getStaticTileDimensionRegister(
+              *MI.getParent(), MI.getIterator(), Operand.getReg()))
+        return *Constant;
       auto Value = resolveDimensionValue(*MI.getParent(), MI.getIterator(),
                                          Operand.getReg());
       if (!Value)
         report_fatal_error("cannot resolve Local tile COPY dimension value");
-      DimensionReg = Value->first;
-      Definition = Value->second;
+      DimensionReg = Value->Reg;
+      Definition = Value->Definition;
+      Merge = Value->Merge;
       return 0;
     };
     LinxV5::TileDescriptor Result;
     Result.DataType = MI.getOperand(6).getImm();
     Result.Layout = MI.getOperand(7).getImm();
     Result.SizeCode = MI.getOperand(1).getImm();
+    Result.PEMask = LinxV5::getTileCopyPEMask(MI);
     Result.PackedPredicate = MI.getOpcode() == LinxV5::PseudoPCOPYDesc;
-    Result.ValidCol = Dimension(3, Result.ValidColReg, Result.ValidColDef);
-    Result.ValidRow = Dimension(4, Result.ValidRowReg, Result.ValidRowDef);
+    Result.ValidCol = Dimension(3, Result.ValidColReg, Result.ValidColDef,
+                                Result.ValidColMerge);
+    Result.ValidRow = Dimension(4, Result.ValidRowReg, Result.ValidRowDef,
+                                Result.ValidRowMerge);
     Result.PhysicalCol =
-        Dimension(5, Result.PhysicalColReg, Result.PhysicalColDef);
+        Dimension(5, Result.PhysicalColReg, Result.PhysicalColDef,
+                  Result.PhysicalColMerge);
     auto Descriptor = checkedTileDescriptor(Result);
     if (Descriptor.Layout == LinxV5Op::ArgFormat::CUBE_M16 ||
         Descriptor.Layout == LinxV5Op::ArgFormat::CUBE_M32) {
@@ -1747,6 +2716,21 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
 
   if (MI.getOpcode() == LinxV5::PseudoTCMP_Row_SizeI ||
       MI.getOpcode() == LinxV5::PseudoTCMP_SizeI) {
+    // The pseudo retains source layout for typed copies; MC encodes the
+    // TCMP operation view with Layout=0 as required by the ISA.
+    if (MI.getOperand(1).getReg() == LinxV5::R0 &&
+        MI.getOperand(3).getReg() == LinxV5::R0 &&
+        (MI.getOperand(6).getImm() == LinxV5Op::ArgFormat::CUBE_M16 ||
+         MI.getOperand(6).getImm() == LinxV5Op::ArgFormat::CUBE_M32)) {
+      LinxV5::TileDescriptor Result{
+          LinxV5Op::DataType::U8,
+          static_cast<unsigned>(MI.getOperand(6).getImm()),
+          static_cast<unsigned>(MI.getOperand(2).getImm()),
+          static_cast<unsigned>(MI.getOperand(4).getImm()), 1,
+          static_cast<unsigned>(MI.getOperand(7).getImm())};
+      Result.PredicateBasisType = MI.getOperand(5).getImm();
+      return checkedTileDescriptor(Result);
+    }
     if (MI.getOperand(1).getReg() != LinxV5::R0 ||
         MI.getOperand(3).getReg() != LinxV5::R0 ||
         MI.getOperand(6).getImm() != 0)
@@ -1771,36 +2755,41 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
         PhysicalCols, static_cast<unsigned>(MI.getOperand(7).getImm()), true});
   }
 
-  if (MI.getOpcode() == LinxV5::PseudoTCVT_GPR_Masked_SizeI) {
-    if (!MI.getOperand(1).isReg() || MI.getOperand(1).getReg() != LinxV5::R0 ||
-        !MI.getOperand(3).isReg() || MI.getOperand(3).getReg() != LinxV5::R0)
-      return None;
-    // TCVT publishes the destination dtype and persistent Tile layout. The
-    // instruction's B.DATR layout is encoded separately by the MC emitter.
-    unsigned ValidCol = MI.getOperand(4).getImm();
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
-        static_cast<unsigned>(MI.getOperand(6).getImm()),
-        static_cast<unsigned>(MI.getOperand(7).getImm()),
-        static_cast<unsigned>(MI.getOperand(2).getImm()), ValidCol, ValidCol,
-        static_cast<unsigned>(MI.getOperand(8).getImm())});
-  }
-
   if (MI.getOpcode() == LinxV5::PseudoTMOV_SizeI) {
-    if (!MI.getOperand(1).isReg() || MI.getOperand(1).getReg() != LinxV5::R0 ||
-        !MI.getOperand(3).isReg() || MI.getOperand(3).getReg() != LinxV5::R0 ||
-        !MI.getOperand(5).isReg() || MI.getOperand(5).getReg() != LinxV5::R0)
-      return None;
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
+    LinxV5::TileDescriptor Descriptor{
         static_cast<unsigned>(MI.getOperand(7).getImm()),
         static_cast<unsigned>(MI.getOperand(10).getImm()),
-        static_cast<unsigned>(MI.getOperand(4).getImm()),
-        static_cast<unsigned>(MI.getOperand(2).getImm()),
-        static_cast<unsigned>(MI.getOperand(6).getImm()),
-        static_cast<unsigned>(MI.getOperand(8).getImm())});
+        0, 0, 0, static_cast<unsigned>(MI.getOperand(8).getImm())};
+    for (unsigned I = 0; I != 3; ++I) {
+      Descriptor.DimensionRegs[I] = MI.getOperand(1 + I * 2).getReg();
+      Descriptor.DimensionImms[I] = MI.getOperand(2 + I * 2).getImm();
+    }
+    Descriptor.HasRuntimeDimensions = llvm::any_of(
+        Descriptor.DimensionRegs,
+        [](Register Reg) { return Reg != LinxV5::R0; });
+    if (Descriptor.HasRuntimeDimensions)
+      Descriptor.RuntimeDimensionProducer = &MI;
+    if (!Descriptor.HasRuntimeDimensions) {
+      Descriptor.ValidCol = Descriptor.DimensionImms[0];
+      Descriptor.ValidRow = Descriptor.DimensionImms[1];
+      Descriptor.PhysicalCol = Descriptor.DimensionImms[2];
+    }
+    return checkedTileDescriptor(Descriptor);
   }
 
-  if (MI.getOpcode() == LinxV5::PseudoMGATHER_GPR_Masked_SizeI ||
-             MI.getOpcode() == LinxV5::PseudoMGATHER_GPR_Masked_SizeI_Range) {
+  if (MI.getOpcode() == LinxV5::PseudoMGATHER_MASK_SizeI) {
+    if (MI.getOperand(1).getReg() != LinxV5::R0 ||
+        MI.getOperand(3).getReg() != LinxV5::R0)
+      return None;
+    unsigned ValidCol = MI.getOperand(2).getImm();
+    return checkedTileDescriptor(LinxV5::TileDescriptor{
+        static_cast<unsigned>(MI.getOperand(5).getImm()),
+        static_cast<unsigned>(MI.getOperand(10).getImm()),
+        static_cast<unsigned>(MI.getOperand(4).getImm()), ValidCol, ValidCol,
+        static_cast<unsigned>(MI.getOperand(7).getImm())});
+  }
+
+  if (MI.getOpcode() == LinxV5::PseudoMGATHER_GPR_Masked_SizeI) {
     if (!MI.getOperand(1).isReg() || MI.getOperand(1).getReg() != LinxV5::R0 ||
         !MI.getOperand(3).isReg() || MI.getOperand(3).getReg() != LinxV5::R0)
       return None;
@@ -1855,20 +2844,12 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
         static_cast<unsigned>(MI.getOperand(16).getImm())});
 
   if (MI.getOpcode() == LinxV5::PseudoTReloadDesc)
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
-        static_cast<unsigned>(MI.getOperand(5).getImm()),
-        static_cast<unsigned>(MI.getOperand(6).getImm()),
-        static_cast<unsigned>(MI.getOperand(3).getImm()),
-        static_cast<unsigned>(MI.getOperand(2).getImm()),
-        static_cast<unsigned>(MI.getOperand(4).getImm()),
-        static_cast<unsigned>(MI.getOperand(7).getImm())});
+    return checkedTileDescriptor(LinxV5::getTileSpillDescriptor(MI));
 
   switch (MI.getOpcode()) {
   case LinxV5::PseudoTADD_Masked_SizeI:
   case LinxV5::PseudoTSUB_Masked_SizeI:
   case LinxV5::PseudoTBinary_SizeI:
-  case LinxV5::PseudoTBinary_GPR_Masked_SizeI:
-  case LinxV5::PseudoTNEG_GPR_Masked_SizeI:
   case LinxV5::PseudoTSEL_Row_SizeI:
   case LinxV5::PseudoTSEL_SizeI:
   case LinxV5::PseudoTSEL_GPR_SizeI:
@@ -1915,8 +2896,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
     }
     LinxV5::TileDescriptor Result{
         DataType, Layout, ValidRow, ValidCol, PhysicalCol, SizeCode};
-    if (MI.getOpcode() == LinxV5::PseudoTBinary_SizeI ||
-        MI.getOpcode() == LinxV5::PseudoTBinary_GPR_Masked_SizeI) {
+    if (MI.getOpcode() == LinxV5::PseudoTBinary_SizeI) {
       unsigned Selector = MI.getOperand(10).getImm();
       if (Selector == LinxV5Op::TileOPTEPL::TAND ||
           Selector == LinxV5Op::TileOPTEPL::TOR ||
@@ -1930,18 +2910,22 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
   default:
     break;
   }
-  if (MI.isInlineAsm())
-    return getInlineAsmTileDescriptor(MI, Reg, Active, Absent);
+  if (MI.isInlineAsm()) {
+    if (auto Descriptor = getInlineAsmTileDescriptor(MI, Reg, Active, Absent))
+      return Descriptor;
+    return getLegacyInlineAsmTileDescriptor(MI, Reg, Active);
+  }
   return None;
 }
 
-static Optional<LinxV5::TileDescriptor> resolveTileDescriptor(
+static Optional<LinxV5::TileDescriptor> resolveTileDescriptorImpl(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator Before, Register Reg,
-    SmallVectorImpl<DescriptorPosition> &Active, bool *Absent) {
+    DescriptorResolutionContext &Active, bool *Absent) {
   if (Absent)
     *Absent = false;
   DescriptorPosition Key{&MBB, Before == MBB.end() ? nullptr : &*Before, Reg};
   if (is_contained(Active, Key)) {
+    ++Active.Cycles;
     if (Absent)
       *Absent = true;
     return None;
@@ -1976,7 +2960,8 @@ static Optional<LinxV5::TileDescriptor> resolveTileDescriptor(
       return None;
     }
     if (Joined && !(*Joined == *Incoming))
-      report_fatal_error(
+      LinxV5::reportTileDescriptorError(
+          MBB,
           "conflicting Local tile descriptors at COPY/PHI control-flow join");
     Joined = *Incoming;
   }
@@ -1986,15 +2971,98 @@ static Optional<LinxV5::TileDescriptor> resolveTileDescriptor(
   return Joined;
 }
 
+static Optional<LinxV5::TileDescriptor> resolveTileDescriptor(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator Before, Register Reg,
+    DescriptorResolutionContext &Active, bool *Absent) {
+  if (Active.VirtualSSA && Reg.isVirtual()) {
+    MachineInstr *Definition = MBB.getParent()->getRegInfo().getVRegDef(Reg);
+    if (!Definition || Definition->isImplicitDef()) {
+      if (Absent)
+        *Absent = true;
+      return None;
+    }
+    DescriptorPosition Position{Definition->getParent(), Definition, Reg};
+    auto Cached = Active.Cache.find(Position);
+    if (Cached != Active.Cache.end()) {
+      if (Absent)
+        *Absent = Cached->second.Absent;
+      return Cached->second.Descriptor;
+    }
+    if (is_contained(Active, Position)) {
+      ++Active.Cycles;
+      if (Absent)
+        *Absent = true;
+      return None;
+    }
+    unsigned Cycles = Active.Cycles;
+    bool ResultAbsent = false;
+    Active.push_back(Position);
+    Optional<LinxV5::TileDescriptor> Result;
+    if (Definition->isCopy()) {
+      Result = resolveTileDescriptor(*Definition->getParent(),
+                                     Definition->getIterator(),
+                                     Definition->getOperand(1).getReg(), Active,
+                                     &ResultAbsent);
+    } else if (Definition->isPHI()) {
+      for (unsigned I = 1; I < Definition->getNumOperands(); I += 2) {
+        bool Missing = false;
+        auto Incoming = resolveTileDescriptor(
+            *Definition->getParent(), Definition->getIterator(),
+            Definition->getOperand(I).getReg(), Active, &Missing);
+        if (!Incoming && Missing)
+          continue;
+        if (!Incoming || (Result && !(*Result == *Incoming))) {
+          Active.pop_back();
+          return None;
+        }
+        Result = Incoming;
+      }
+      if (!Result)
+        ResultAbsent = true;
+    } else {
+      Result = getDefinedTileDescriptor(*Definition, Reg, Active, &ResultAbsent);
+    }
+    Active.pop_back();
+    if (Cycles == Active.Cycles)
+      Active.Cache.insert({Position, {Result, ResultAbsent}});
+    if (Absent)
+      *Absent = ResultAbsent;
+    return Result;
+  }
+  DescriptorPosition Key{&MBB, Before == MBB.end() ? nullptr : &*Before, Reg};
+  auto Cached = Active.Cache.find(Key);
+  if (Cached != Active.Cache.end()) {
+    if (Absent)
+      *Absent = Cached->second.Absent;
+    return Cached->second.Descriptor;
+  }
+  unsigned Cycles = Active.Cycles;
+  bool ResultAbsent = false;
+  auto Result =
+      resolveTileDescriptorImpl(MBB, Before, Reg, Active, &ResultAbsent);
+  if (Cycles == Active.Cycles)
+    Active.Cache.insert({Key, {Result, ResultAbsent}});
+  if (Absent)
+    *Absent = ResultAbsent;
+  return Result;
+}
+
 LinxV5::TileDescriptor
 LinxV5::getTileRegDescriptor(MachineBasicBlock &MBB,
                              MachineBasicBlock::iterator MBBI,
                              MCRegister Reg) {
+  DescriptorResolutionContext Active;
   Optional<TileDescriptor> Descriptor =
-      tryGetTileRegDescriptor(MBB, MBBI, Reg);
+      resolveTileDescriptor(MBB, MBBI, Reg, Active);
+  if (!Descriptor && Active.UnsupportedCooperativeGroupM)
+    reportTileDescriptorError(
+        MBB, Twine("cannot lower Local tile COPY/PHI of a cooperative "
+                   "TMATMUL result with group_M=") +
+                 Twine(*Active.UnsupportedCooperativeGroupM) +
+                 ": per-PE result shape or participation is not uniform");
   if (!Descriptor)
-    report_fatal_error(
-        "cannot prove a complete Local tile descriptor for COPY/PHI");
+    reportTileDescriptorError(
+        MBB, "cannot prove a complete Local tile descriptor for COPY/PHI");
   return *Descriptor;
 }
 
@@ -2002,8 +3070,101 @@ Optional<LinxV5::TileDescriptor>
 LinxV5::tryGetTileRegDescriptor(MachineBasicBlock &MBB,
                                 MachineBasicBlock::iterator MBBI,
                                 MCRegister Reg) {
-  SmallVector<DescriptorPosition, 8> Active;
+  DescriptorResolutionContext Active;
   return resolveTileDescriptor(MBB, MBBI, Reg, Active);
+}
+
+Optional<LinxV5::TileDescriptor>
+LinxV5::tryGetVirtualTileDescriptor(MachineFunction &MF, Register Reg) {
+  DescriptorResolutionContext Active;
+  Active.VirtualSSA = true;
+  return resolveTileDescriptor(MF.front(), MF.front().begin(), Reg, Active);
+}
+
+static bool instructionClobbersPhysReg(const MachineInstr &MI, Register Reg,
+                                       const TargetRegisterInfo &TRI) {
+  if (MI.definesRegister(Reg, &TRI))
+    return true;
+  return llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
+    return MO.isRegMask() && MO.clobbersPhysReg(Reg);
+  });
+}
+
+bool LinxV5::runtimeDimensionsReachCopy(
+    const TileDescriptor &Descriptor, MachineBasicBlock &Target,
+    MachineBasicBlock::iterator Before, const TargetRegisterInfo &TRI,
+    bool RepairLiveness) {
+  MachineInstr *Producer = Descriptor.RuntimeDimensionProducer;
+  if (!Producer || Producer->getParent()->getParent() != Target.getParent())
+    return false;
+  SmallVector<MachineOperand *, 16> UsesWithStaleKills;
+  SmallVector<std::pair<MachineBasicBlock *, Register>, 16> NewLiveIns;
+  for (Register Reg : Descriptor.DimensionRegs) {
+    if (!Reg || Reg == LinxV5::R0)
+      continue;
+    auto RecordUse = [&](MachineOperand &MO) {
+      if (MO.isReg() && MO.isUse() && MO.getReg() &&
+          TRI.regsOverlap(MO.getReg(), Reg) && MO.isKill())
+        UsesWithStaleKills.push_back(&MO);
+    };
+    for (MachineOperand &MO : Producer->operands())
+      RecordUse(MO);
+    auto Scan = [&](MachineBasicBlock::iterator Begin,
+                    MachineBasicBlock::iterator End) {
+      for (MachineInstr &MI : llvm::make_range(Begin, End)) {
+        if (instructionClobbersPhysReg(MI, Reg, TRI))
+          return false;
+        for (MachineOperand &MO : MI.operands())
+          RecordUse(MO);
+      }
+      return true;
+    };
+    MachineBasicBlock *Start = Producer->getParent();
+    MachineBasicBlock::iterator ProducerIt(Producer);
+    if (Start == &Target) {
+      bool ProducerBeforeCopy = false;
+      for (auto It = Start->begin(); It != Before; ++It)
+        ProducerBeforeCopy |= &*It == Producer;
+      if (!ProducerBeforeCopy || !Scan(std::next(ProducerIt), Before))
+        return false;
+      continue;
+    }
+    if (!Scan(std::next(ProducerIt), Start->end()))
+      return false;
+    SmallVector<MachineBasicBlock *, 8> Work(1, &Target);
+    SmallPtrSet<MachineBasicBlock *, 16> Visited;
+    bool ReachedProducer = false;
+    while (!Work.empty()) {
+      MachineBasicBlock *MBB = Work.pop_back_val();
+      if (!Visited.insert(MBB).second)
+        continue;
+      if (MBB == &Target) {
+        if (!Scan(MBB->begin(), Before))
+          return false;
+      } else if (!Scan(MBB->begin(), MBB->end())) {
+        return false;
+      }
+      NewLiveIns.emplace_back(MBB, Reg);
+      if (MBB->pred_empty())
+        return false;
+      for (MachineBasicBlock *Pred : MBB->predecessors()) {
+        if (Pred == Start)
+          ReachedProducer = true;
+        else
+          Work.push_back(Pred);
+      }
+    }
+    if (!ReachedProducer)
+      return false;
+  }
+  if (RepairLiveness) {
+    for (MachineOperand *MO : UsesWithStaleKills)
+      MO->setIsKill(false);
+    for (auto &LiveIn : NewLiveIns)
+      if (!LiveIn.first->isLiveIn(LiveIn.second))
+        LiveIn.first->addLiveIn(LiveIn.second);
+  }
+  return true;
 }
 
 bool LinxV5::enableBFIOpt() { return EnableBFIOpt; }
@@ -2019,6 +3180,9 @@ bool LinxV5InstrInfo::isSchedulingBoundary(const MachineInstr &MI,
     return true;
 
   if (LinxV5::isTileOp(MI))
+    return true;
+
+  if (MI.getOpcode() == LinxV5::SYNC_CORE)
     return true;
 
   if (MF.getSubtarget<LinxV5Subtarget>().isSIMT() &&
@@ -2156,6 +3320,26 @@ void LinxV5InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   } else if (LinxV5::Tile_ABS_CGRegClass.contains(DstReg)) {
     LinxV5::TileDescriptor Descriptor =
         LinxV5::getTileRegDescriptor(MBB, MBBI, SrcReg);
+    if (Descriptor.HasRuntimeDimensions) {
+      if (!LinxV5::runtimeDimensionsReachCopy(Descriptor, MBB, MBBI, *TRI))
+        report_fatal_error(
+            "cannot lower a physical COPY with runtime Tile descriptor "
+            "registers before reaching-definition proof");
+      MachineInstrBuilder Copy =
+          BuildMI(MBB, MBBI, DL, get(LinxV5::PseudoTMOV_SizeI), DstReg);
+      for (unsigned Dimension = 0; Dimension != 3; ++Dimension)
+        Copy.addReg(Descriptor.DimensionRegs[Dimension] == Register()
+                        ? LinxV5::R0
+                        : Descriptor.DimensionRegs[Dimension])
+            .addImm(Descriptor.DimensionImms[Dimension]);
+      Copy.addImm(Descriptor.DataType)
+          .addImm(Descriptor.SizeCode)
+          .addReg(SrcReg, getKillRegState(KillSrc))
+          .addImm(Descriptor.Layout)
+          .addImm(LinxV5Op::PadValue::Zero)
+          .addImm(LinxV5Op::DataType::EMPTY_DataType);
+      return;
+    }
     auto Copy = BuildMI(MBB, MBBI, DL,
             get(Descriptor.PackedPredicate ? LinxV5::PseudoPCOPYDesc
                                            : LinxV5::PseudoTCOPYDesc),
@@ -2164,6 +3348,8 @@ void LinxV5InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
         .addReg(SrcReg, getKillRegState(KillSrc));
     LinxV5::addTileCopyDimensions(Copy, Descriptor);
     Copy.addImm(Descriptor.DataType).addImm(Descriptor.Layout);
+    if (Descriptor.PEMask != 0b1111)
+      Copy.addImm(Descriptor.PEMask);
   } else {
     BuildMI(MBB, MBBI, DL, get(LinxV5::ORI), DstReg)
         .addReg(SrcReg, getKillRegState(KillSrc))
@@ -2216,8 +3402,8 @@ void LinxV5InstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
     // Tile_ABS is a 64-bit handle register class, while the smallest legal
     // tile spill fragment is 128 B. FastRA creates the stack object from the
     // register class width, so establish the tile ABI minimum here before
-    // frame layout. The spill payload is always encoded as S64/NORM; its
-    // source tile datatype is intentionally irrelevant.
+    // frame layout. TileFixup subsequently derives the actual payload and
+    // transport, including numeric encoding for PredicateCell values.
     if (MFI.getObjectSize(FI) < 128) {
       MFI.setObjectSize(FI, 128);
       MFI.setObjectAlignment(FI, Align(256));
@@ -2583,12 +3769,11 @@ bool LinxV5InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
 
   // Handle a single conditional branch.
   if (NumTerminators == 1 && I->getDesc().isConditionalBranch()) {
-    // PseudoBRCondCARG carries only its target and an implicit CARG use,
-    // unlike the three-operand compare-and-branch instructions modeled by
-    // parseCondBranch().  Leave it intact for its dedicated lowering rather
-    // than reading nonexistent comparison operands.
-    if (I->getOpcode() == LinxV5::PseudoBRCondCARG)
-      return true;
+    if (I->getOpcode() == LinxV5::PseudoBRCondCARG) {
+      TBB = I->getOperand(0).getMBB();
+      Cond.push_back(MachineOperand::CreateImm(I->getOpcode()));
+      return false;
+    }
     parseCondBranch(*I, TBB, Cond);
     return false;
   }
@@ -2596,9 +3781,13 @@ bool LinxV5InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
   // Handle a conditional branch followed by an unconditional branch.
   if (NumTerminators == 2 && std::prev(I)->getDesc().isConditionalBranch() &&
       I->getDesc().isUnconditionalBranch()) {
-    if (std::prev(I)->getOpcode() == LinxV5::PseudoBRCondCARG)
-      return true;
-    parseCondBranch(*std::prev(I), TBB, Cond);
+    if (std::prev(I)->getOpcode() == LinxV5::PseudoBRCondCARG) {
+      TBB = std::prev(I)->getOperand(0).getMBB();
+      Cond.push_back(
+          MachineOperand::CreateImm(std::prev(I)->getOpcode()));
+    } else {
+      parseCondBranch(*std::prev(I), TBB, Cond);
+    }
     FBB = getBranchDestBlock(*I);
     return false;
   }
@@ -2648,7 +3837,7 @@ unsigned LinxV5InstrInfo::insertBranch(
 
   // Shouldn't be a fall through.
   assert(TBB && "insertBranch must not be told to insert a fallthrough");
-  assert((Cond.size() == 3 || Cond.size() == 0) &&
+  assert((Cond.size() == 3 || Cond.size() == 1 || Cond.size() == 0) &&
          "LinxV5 branch conditions have two components!");
 
   // Unconditional branch.
@@ -2661,10 +3850,20 @@ unsigned LinxV5InstrInfo::insertBranch(
 
   // Either a one or two-way conditional branch.
   unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
-  MachineInstr &CondMI =
-      *BuildMI(&MBB, DL, get(Opc)).add(Cond[1]).add(Cond[2]).addMBB(TBB);
+  MachineInstr *CondMI;
+  if (Cond.size() == 1) {
+    assert(Opc == LinxV5::PseudoBRCondCARG &&
+           "single-operand condition must be PseudoBRCondCARG");
+    CondMI = BuildMI(&MBB, DL, get(Opc)).addMBB(TBB).getInstr();
+  } else {
+    CondMI = BuildMI(&MBB, DL, get(Opc))
+                 .add(Cond[1])
+                 .add(Cond[2])
+                 .addMBB(TBB)
+                 .getInstr();
+  }
   if (BytesAdded)
-    *BytesAdded += getInstSizeInBytes(CondMI);
+    *BytesAdded += getInstSizeInBytes(*CondMI);
 
   // One-way conditional branch.
   if (!FBB)
@@ -2679,7 +3878,13 @@ unsigned LinxV5InstrInfo::insertBranch(
 
 bool LinxV5InstrInfo::reverseBranchCondition(
     SmallVectorImpl<MachineOperand> &Cond) const {
-  assert((Cond.size() == 3) && "Invalid branch condition!");
+  assert((Cond.size() == 1 || Cond.size() == 3) &&
+         "Invalid branch condition!");
+  if (Cond.size() == 1) {
+    assert(Cond[0].getImm() == LinxV5::PseudoBRCondCARG &&
+           "single-operand condition must be PseudoBRCondCARG");
+    return true;
+  }
   Cond[0].setImm(getOppositeOpcode(Cond[0].getImm()));
   return false;
 }
@@ -2767,6 +3972,19 @@ bool LinxV5InstrInfo::verifyInstruction(const MachineInstr &MI,
   MCInstrDesc const &Desc = MCII->get(MI.getOpcode());
 
   const MachineRegisterInfo &MRI = MI.getParent()->getParent()->getRegInfo();
+  if (MI.getOpcode() == LinxV5::PseudoTCI_EW_Row_SizeI ||
+      MI.getOpcode() == LinxV5::PseudoTCI_EW_SizeI) {
+    unsigned Type = MI.getOperand(5).getImm();
+    if (Type != LinxV5Op::DataType::S16 &&
+        Type != LinxV5Op::DataType::S32 &&
+        Type != LinxV5Op::DataType::S64 &&
+        Type != LinxV5Op::DataType::U16 &&
+        Type != LinxV5Op::DataType::U32 &&
+        Type != LinxV5Op::DataType::U64) {
+      ErrInfo = "TCI requires S16/S32/S64/U16/U32/U64";
+      return false;
+    }
+  }
   auto rejectCrossFileCopy = [&](Register Dst, Register Src) {
     return (isLocalTileReg(MRI, Dst) && isSharedTileReg(MRI, Src)) ||
            (isSharedTileReg(MRI, Dst) && isLocalTileReg(MRI, Src));
@@ -2805,6 +4023,9 @@ bool LinxV5InstrInfo::verifyInstruction(const MachineInstr &MI,
         case LinxV5Op::OPERAND_UIMM3:
           Ok = isUInt<3>(Imm);
           break;
+        case LinxV5Op::OPERAND_UIMM3_64:
+          Ok = Imm >= 1 && Imm <= 8;
+          break;
         case LinxV5Op::OPERAND_UIMM4:
           Ok = isUInt<4>(Imm);
           break;
@@ -2816,6 +4037,9 @@ bool LinxV5InstrInfo::verifyInstruction(const MachineInstr &MI,
           break;
         case LinxV5Op::OPERAND_UIMM6:
           Ok = isUInt<6>(Imm);
+          break;
+        case LinxV5Op::OPERAND_UIMM6_64:
+          Ok = Imm >= 1 && Imm <= 64;
           break;
         case LinxV5Op::OPERAND_UIMM7:
           Ok = isUInt<7>(Imm);

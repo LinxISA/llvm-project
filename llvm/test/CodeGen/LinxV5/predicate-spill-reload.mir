@@ -1,0 +1,146 @@
+# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-tile-fixup %s -o - | FileCheck %s --check-prefix=DESC
+# RUN: llc -mtriple=linx64v5 -start-before=linxv5-tile-fixup %s -o %t.s
+# RUN: FileCheck %s --check-prefix=ASM < %t.s
+# RUN: llc -mtriple=linx64v5 -start-before=linxv5-tile-fixup -filetype=obj %s -o %t.o
+# RUN: llvm-objdump -d --no-show-raw-insn -M no-tile-macros %t.o | FileCheck %s --check-prefix=OBJ
+# Static, full-PE integer PredicateCells retain their original U8 capacity,
+# basis and geometry; the numeric spill carrier has its own wider capacity.
+# Producers and consumers are ordinary target instructions in these cases.
+--- |
+  define void @u16_m32() { ret void }
+  define void @s16_m16() { ret void }
+  define void @u32_m16() { ret void }
+  define void @s32_m32() { ret void }
+...
+---
+name: u16_m32
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body: |
+  bb.0:
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n1 = PseudoTCMP_Row_SizeI $r0, 32, $r0, 3, 26, 29, 2, $tile_u1, $tile_u1, 0, 16
+    PseudoTSpill killed $tile_n1, %stack.0 :: (store (s64) into %stack.0)
+    $tile_n2 = PseudoTReload %stack.0 :: (load (s64) from %stack.0)
+    $tile_n3 = COPY $tile_n2
+    PseudoTSpill killed $tile_n3, %stack.0 :: (store (s64) into %stack.0)
+    $tile_n4 = PseudoTReload %stack.0 :: (load (s64) from %stack.0)
+    $tile_u2 = PseudoTSEL_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, killed $tile_n4, $tile_u1, $tile_u1, 16
+    PseudoRET
+# DESC-LABEL: name: u16_m32
+# DESC: PseudoTSpillDesc killed $tile_n1, %stack.0, 3, 32, 8, 27, 29, 2, 26, 15
+# DESC: $tile_n2 = PseudoTReloadDesc %stack.0, 3, 32, 8, 27, 29, 2, 26, 15
+# DESC: PseudoTSpillDesc killed $tile_n3, %stack.0, 3, 32, 8, 27, 29, 2, 26, 15
+# ASM-LABEL: u16_m32:
+# ASM: TEXPANDS
+# ASM: TSEL
+# ASM: TSTORE
+# ASM: TLOAD
+# ASM: BSTART.TEPL TCMPS, U16
+# ASM: B.DATR NORM.normal, Zero, NE
+# OBJ-LABEL: <u16_m32>:
+# OBJ: BSTART.TEPL{{.*}}TSEL
+# OBJ: BSTART.TSTORE
+# OBJ: BSTART.TLOAD
+# OBJ: BSTART.TEPL{{.*}}TCMPS
+...
+---
+name: s16_m16
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body: |
+  bb.0:
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n1 = PseudoTCMP_Row_SizeI $r0, 11, $r0, 5, 18, 31, 2, $tile_u1, $tile_u1, 0, 32
+    PseudoTSpill killed $tile_n1, %stack.0 :: (store (s64) into %stack.0)
+    $tile_n2 = PseudoTReload %stack.0 :: (load (s64) from %stack.0)
+    $tile_n3 = COPY $tile_n2
+    PseudoTSpill killed $tile_n3, %stack.0 :: (store (s64) into %stack.0)
+    $tile_n4 = PseudoTReload %stack.0 :: (load (s64) from %stack.0)
+    $tile_u2 = PseudoTSEL_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, killed $tile_n4, $tile_u1, $tile_u1, 32
+    PseudoRET
+# DESC-LABEL: name: s16_m16
+# DESC: PseudoTSpillDesc killed $tile_n1, %stack.0, 5, 11, 16, 27, 31, 2, 18, 15
+# DESC: $tile_n2 = PseudoTReloadDesc %stack.0, 5, 11, 16, 27, 31, 2, 18, 15
+# DESC: PseudoTSpillDesc killed $tile_n3, %stack.0, 5, 11, 16, 27, 31, 2, 18, 15
+# ASM-LABEL: s16_m16:
+# ASM: TEXPANDS
+# ASM: TSEL
+# ASM: TSTORE
+# ASM: TLOAD
+# ASM: BSTART.TEPL TCMPS, S16
+# ASM: B.DATR NORM.normal, Zero, NE
+# OBJ-LABEL: <s16_m16>:
+# OBJ: BSTART.TEPL{{.*}}TSEL
+# OBJ: BSTART.TSTORE
+# OBJ: BSTART.TLOAD
+# OBJ: BSTART.TEPL{{.*}}TCMPS
+...
+---
+name: u32_m16
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body: |
+  bb.0:
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n1 = PseudoTCMP_Row_SizeI $r0, 16, $r0, 3, 25, 31, 1, $tile_u1, $tile_u1, 0, 16
+    PseudoTSpill killed $tile_n1, %stack.0 :: (store (s64) into %stack.0)
+    $tile_n2 = PseudoTReload %stack.0 :: (load (s64) from %stack.0)
+    $tile_n3 = COPY $tile_n2
+    PseudoTSpill killed $tile_n3, %stack.0 :: (store (s64) into %stack.0)
+    $tile_n4 = PseudoTReload %stack.0 :: (load (s64) from %stack.0)
+    $tile_u2 = PseudoTSEL_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, killed $tile_n4, $tile_u1, $tile_u1, 16
+    PseudoRET
+# DESC-LABEL: name: u32_m16
+# DESC: PseudoTSpillDesc killed $tile_n1, %stack.0, 3, 16, 8, 27, 31, 1, 25, 15
+# DESC: $tile_n2 = PseudoTReloadDesc %stack.0, 3, 16, 8, 27, 31, 1, 25, 15
+# DESC: PseudoTSpillDesc killed $tile_n3, %stack.0, 3, 16, 8, 27, 31, 1, 25, 15
+# ASM-LABEL: u32_m16:
+# ASM: TEXPANDS
+# ASM: TSEL
+# ASM: TSTORE
+# ASM: TLOAD
+# ASM: BSTART.TEPL TCMPS, U32
+# ASM: B.DATR NORM.normal, Zero, NE
+# OBJ-LABEL: <u32_m16>:
+# OBJ: BSTART.TEPL{{.*}}TSEL
+# OBJ: BSTART.TSTORE
+# OBJ: BSTART.TLOAD
+# OBJ: BSTART.TEPL{{.*}}TCMPS
+...
+---
+name: s32_m32
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body: |
+  bb.0:
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n1 = PseudoTCMP_Row_SizeI $r0, 7, $r0, 5, 17, 29, 2, $tile_u1, $tile_u1, 0, 8
+    PseudoTSpill killed $tile_n1, %stack.0 :: (store (s64) into %stack.0)
+    $tile_n2 = PseudoTReload %stack.0 :: (load (s64) from %stack.0)
+    $tile_n3 = COPY $tile_n2
+    PseudoTSpill killed $tile_n3, %stack.0 :: (store (s64) into %stack.0)
+    $tile_n4 = PseudoTReload %stack.0 :: (load (s64) from %stack.0)
+    $tile_u2 = PseudoTSEL_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, killed $tile_n4, $tile_u1, $tile_u1, 8
+    PseudoRET
+# DESC-LABEL: name: s32_m32
+# DESC: PseudoTSpillDesc killed $tile_n1, %stack.0, 5, 7, 8, 27, 29, 2, 17, 15
+# DESC: $tile_n2 = PseudoTReloadDesc %stack.0, 5, 7, 8, 27, 29, 2, 17, 15
+# DESC: PseudoTSpillDesc killed $tile_n3, %stack.0, 5, 7, 8, 27, 29, 2, 17, 15
+# ASM-LABEL: s32_m32:
+# ASM: TEXPANDS
+# ASM: TSEL
+# ASM: TSTORE
+# ASM: TLOAD
+# ASM: BSTART.TEPL TCMPS, S32
+# ASM: B.DATR NORM.normal, Zero, NE
+# OBJ-LABEL: <s32_m32>:
+# OBJ: BSTART.TEPL{{.*}}TSEL
+# OBJ: BSTART.TSTORE
+# OBJ: BSTART.TLOAD
+# OBJ: BSTART.TEPL{{.*}}TCMPS
+...

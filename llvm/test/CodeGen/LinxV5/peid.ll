@@ -8,4 +8,5 @@ define i64 @get_peid() {
 }
 
 ; CHECK-LABEL: get_peid:
-; CHECK: ssrget 2050,
+; CHECK: {{(C\.)?BSTART\.(SYS|AUX)}}
+; CHECK: ssrget 38,

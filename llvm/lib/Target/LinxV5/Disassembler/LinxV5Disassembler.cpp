@@ -266,26 +266,49 @@ DecodeSIMT_DST_CMP_ScalarRegisterClass(MCInst &Inst, uint64_t RegNo,
 static DecodeStatus DecodeTILE_SRCRegisterClass(MCInst &Inst, uint64_t RegNo,
                                                 uint64_t Address,
                                                 const MCDisassembler *Decoder) {
-  if (RegNo >= 128)
+  if (RegNo >= 64)
     return MCDisassembler::Fail;
-  // v5: source reuse bit{6} removed. Ignore the former reuse bit.
-  bool isKill = RegNo >= 0b1000000;
-  if (isKill) {
-    RegNo -= 0b1000000;
+
+  unsigned SourceIndex = 0;
+  for (const MCOperand &Op : Inst) {
+    if (Op.isReg() &&
+        LinxV5MCRegisterClasses[LinxV5::TILE_SRCRegClassID].contains(
+            Op.getReg()))
+      ++SourceIndex;
   }
+
+  bool Reuse = false;
+  switch (Inst.getOpcode()) {
+  default:
+    break;
+  case LinxV5::B_IOT_OneSrc_Dst_Reuse:
+  case LinxV5::B_IOT_OneSrc_NoDst_Reuse:
+  case LinxV5::B_IOT_TwoSrc_Dst_ReuseBoth:
+  case LinxV5::B_IOT_TwoSrc_NoDst_ReuseBoth:
+    Reuse = true;
+    break;
+  case LinxV5::B_IOT_TwoSrc_Dst_Reuse0:
+  case LinxV5::B_IOT_TwoSrc_NoDst_Reuse0:
+    Reuse = SourceIndex == 0;
+    break;
+  case LinxV5::B_IOT_TwoSrc_Dst_Reuse1:
+  case LinxV5::B_IOT_TwoSrc_NoDst_Reuse1:
+    Reuse = SourceIndex == 1;
+    break;
+  }
+
   MCRegister Reg;
   if (RegNo <= 15) {
-    // t#{1-16} start from 0
-    Reg = RegNo + LinxV5::Tile_TOS1;
+    Reg = RegNo + (Reuse ? LinxV5::Tile_TOS1_RU : LinxV5::Tile_TOS1);
   } else if (RegNo <= 31) {
-    // u#{1-16} start from 0b010000
-    Reg = RegNo - 16 + LinxV5::Tile_UOS1;
+    Reg = RegNo - 16 +
+          (Reuse ? LinxV5::Tile_UOS1_RU : LinxV5::Tile_UOS1);
   } else if (RegNo <= 47) {
-    // m#{1-16} start from 0b100000
-    Reg = RegNo - 32 + LinxV5::Tile_MOS1;
+    Reg = RegNo - 32 +
+          (Reuse ? LinxV5::Tile_MOS1_RU : LinxV5::Tile_MOS1);
   } else {
-    // n#{1-16} start from 0b110000
-    Reg = RegNo - 48 + LinxV5::Tile_NOS1;
+    Reg = RegNo - 48 +
+          (Reuse ? LinxV5::Tile_NOS1_RU : LinxV5::Tile_NOS1);
   }
   Inst.addOperand(MCOperand::createReg(Reg));
   return MCDisassembler::Success;
@@ -385,6 +408,15 @@ static DecodeStatus decodeUImmOperand(MCInst &Inst, uint64_t Imm,
   return MCDisassembler::Success;
 }
 
+static DecodeStatus decodeArchitectureEnterType(
+    MCInst &Inst, uint64_t Imm, int64_t Address,
+    const MCDisassembler *Decoder) {
+  if (Imm > 1)
+    return MCDisassembler::Fail;
+  Inst.addOperand(MCOperand::createImm(Imm));
+  return MCDisassembler::Success;
+}
+
 template <unsigned N>
 static DecodeStatus decodeSImmOperand(MCInst &Inst, uint64_t Imm,
                                       int64_t Address,
@@ -480,7 +512,7 @@ static DecodeStatus decodeBIOSDstTSize(MCInst &Inst, const InsnType &insn,
 }
 
 // B.IOT destination SizeCode operand decoder (Local SizeCode contract
-// 1..12). A size code of 0 encodes the source-only form, and 13..15 are
+// 1..10). A size code of 0 encodes the source-only form, and 11..15 are
 // reserved, so an instruction word that lands on a B_IOT_*_Dst form with
 // any of these must fail to decode as a destination (the decoder then falls
 // through to the source-only form for SizeCode=0).
@@ -489,8 +521,8 @@ static DecodeStatus decodeBIOTDstSizeCode(MCInst &Inst, const InsnType &insn,
                                           int64_t Address,
                                           const MCDisassembler *Decoder) {
   uint64_t SizeCode = static_cast<uint64_t>(insn) & 0xf;
-  if (SizeCode < 1 || SizeCode > 12)
-    return MCDisassembler::Fail; // source form (0) or reserved (13..15)
+  if (SizeCode < 1 || SizeCode > 10)
+    return MCDisassembler::Fail; // source form (0) or reserved (11..15)
   Inst.addOperand(MCOperand::createImm(SizeCode));
   return MCDisassembler::Success;
 }
@@ -550,6 +582,71 @@ static bool isShareSpace(ArrayRef<uint8_t> Bytes) {
   return false;
 }
 
+static DecodeStatus decodeBIOTLifetimeEncoding(MCInst &MI, uint32_t Insn,
+                                               uint64_t Address,
+                                               const MCDisassembler *Decoder) {
+  if ((Insn & 0x7f) != 0x13)
+    return MCDisassembler::Fail;
+
+  unsigned Func = fieldFromInstruction(Insn, 12, 3);
+  bool TwoSources = Func == 0b010 || Func == 0b011 || Func == 0b100 ||
+                    Func == 0b111;
+  bool OneSourceReuse = Func == 0b101 && !fieldFromInstruction(Insn, 26, 1);
+  if (!TwoSources && !OneSourceReuse)
+    return MCDisassembler::Fail;
+  if (Func == 0b101 && fieldFromInstruction(Insn, 27, 5) != 0)
+    return MCDisassembler::Fail;
+
+  // [18:15] is the destination SizeCode and [11:9] is the encoded PEMode; a
+  // source-only form fixes both to zero.
+  unsigned SizeCode = fieldFromInstruction(Insn, 15, 4);
+  unsigned DstTile = fieldFromInstruction(Insn, 7, 2);
+  bool HasDst = SizeCode != 0 || DstTile != 0;
+
+  if (TwoSources) {
+    bool Reuse0 = Func == 0b011 || Func == 0b100;
+    bool Reuse1 = Func == 0b111 || Func == 0b100;
+    if (HasDst)
+      MI.setOpcode(Reuse0 && Reuse1 ? LinxV5::B_IOT_TwoSrc_Dst_ReuseBoth
+                   : Reuse0         ? LinxV5::B_IOT_TwoSrc_Dst_Reuse0
+                   : Reuse1         ? LinxV5::B_IOT_TwoSrc_Dst_Reuse1
+                                    : LinxV5::B_IOT_TwoSrc_Dst);
+    else
+      MI.setOpcode(Reuse0 && Reuse1 ? LinxV5::B_IOT_TwoSrc_NoDst_ReuseBoth
+                   : Reuse0         ? LinxV5::B_IOT_TwoSrc_NoDst_Reuse0
+                   : Reuse1         ? LinxV5::B_IOT_TwoSrc_NoDst_Reuse1
+                                    : LinxV5::B_IOT_TwoSrc_NoDst);
+  } else {
+    MI.setOpcode(HasDst ? LinxV5::B_IOT_OneSrc_Dst_Reuse
+                        : LinxV5::B_IOT_OneSrc_NoDst_Reuse);
+  }
+
+  // Operand order mirrors the generated decoder: definitions first, then the
+  // PEMode, the destination SizeCode, the last flag, and the sources.
+  if (HasDst && DecodeTILE_DSTRegisterClass(MI, DstTile, Address, Decoder) ==
+                    MCDisassembler::Fail)
+    return MCDisassembler::Fail;
+  if (decodePEMode(MI, fieldFromInstruction(Insn, 9, 3), Address, Decoder) ==
+      MCDisassembler::Fail)
+    return MCDisassembler::Fail;
+  if (HasDst &&
+      decodeBIOTDstSizeCode(MI, SizeCode, Address, Decoder) ==
+          MCDisassembler::Fail)
+    return MCDisassembler::Fail;
+  if (decodeUImmOperand<1>(MI, fieldFromInstruction(Insn, 19, 1), Address,
+                           Decoder) == MCDisassembler::Fail)
+    return MCDisassembler::Fail;
+
+  if (DecodeTILE_SRCRegisterClass(MI, fieldFromInstruction(Insn, 20, 6),
+                                  Address, Decoder) == MCDisassembler::Fail)
+    return MCDisassembler::Fail;
+  if (TwoSources &&
+      DecodeTILE_SRCRegisterClass(MI, fieldFromInstruction(Insn, 26, 6),
+                                  Address, Decoder) == MCDisassembler::Fail)
+    return MCDisassembler::Fail;
+  return MCDisassembler::Success;
+}
+
 // PTO-ISA 0.58.4 ADR-0098 range modifiers: fail-closed validation of a
 // decoded B.SUBVIEW/B.ASSEMBLE word. The field-level operand decoders
 // enforce raw ranges, but the following cross-field contracts can only be
@@ -590,7 +687,33 @@ static DecodeStatus decodeOneLinxV5Instruction(MCInst &MI, uint64_t &Size,
   uint64_t Insn;
   DecodeStatus Result;
 
-  if (Bytes.size() > 4 && (Bytes[0] & 0xf) == 0xf) {
+  if (Bytes.empty()) {
+    Size = 0;
+    return MCDisassembler::Fail;
+  }
+  if (Bytes.size() >= 2 &&
+      (support::endian::read16le(Bytes.data()) & 0xf0ff) == 0x001f) {
+    Size = Bytes.size() >= 8 ? 8 : 0;
+    if (!Size) return MCDisassembler::Fail;
+    unsigned Scope = (Bytes[1] & 3);
+    unsigned Length = (Bytes[1] >> 2) & 3;
+    if (Scope == 3 || Length == 3) return MCDisassembler::Fail;
+    unsigned InnerBytes = 2 * (Length + 1);
+    for (unsigned I = 2 + InnerBytes; I < 8; ++I)
+      if (Bytes[I]) return MCDisassembler::Fail;
+    uint64_t DecodedSize = 0;
+    // Preserve the base decoder's canonical ignored-field aliases and use
+    // outer TPC for PC-relative operands. The payload is never a second insn.
+    DecodeStatus Inner = decodeOneLinxV5Instruction(
+        MI, DecodedSize, Bytes.slice(2, InnerBytes), Address, Decoder, STI);
+    if (Inner == MCDisassembler::Fail || DecodedSize != InnerBytes)
+      return MCDisassembler::Fail;
+    unsigned Scoped = LinxV5Shareability::scopedOpcode(MI.getOpcode(), Scope);
+    if (!Scoped) return MCDisassembler::Fail;
+    MI.setOpcode(Scoped);
+    return Inner;
+  }
+  if ((Bytes[0] & 0xf) == 0xf) {
     if (Bytes.size() < 8) {
       Size = 0;
       return MCDisassembler::Fail;
@@ -599,13 +722,14 @@ static DecodeStatus decodeOneLinxV5Instruction(MCInst &MI, uint64_t &Size,
     Insn = support::endian::read64le(Bytes.data());
     Result = decodeInstruction(DecoderTable64, MI, Insn, Address, Decoder, STI);
   } else {
-    if (Bytes.size() > 4 && (Bytes[0] & 0xf) == 0xe) { // HL.BSTART.STD/SYS/FP
+    if ((Bytes[0] & 0xf) == 0xe) { // HL.BSTART.STD/SYS/FP
       if (Bytes.size() < 6) {
         Size = 0;
         return MCDisassembler::Fail;
       }
       Size = 6;
-      Insn = support::endian::read64le(Bytes.data()) & 0xffffffffffffULL;
+      Insn = support::endian::read32le(Bytes.data()) |
+             (uint64_t(support::endian::read16le(Bytes.data() + 4)) << 32);
       Result =
           decodeInstruction(DecoderTable48, MI, Insn, Address, Decoder, STI);
     } else if ((Bytes[0] & 0x1) == 0x1 && (Bytes[0] & 0xf) != 0xf) {
@@ -624,8 +748,38 @@ static DecodeStatus decodeOneLinxV5Instruction(MCInst &MI, uint64_t &Size,
           ((Insn & 0x707f) == 0x1053 && assembleWordIllegal(Insn))) {
         return MCDisassembler::Fail;
       }
+      // B.IOS bit 26 is defined only for a source (SizeCode=0). A destination
+      // carrying it is reserved rather than a second spelling of the same ID.
+      if ((Insn & 0xf00871ffULL) == 0x00001013ULL &&
+          fieldFromInstruction(Insn, 15, 4) != 0 &&
+          fieldFromInstruction(Insn, 26, 1) != 0)
+        return MCDisassembler::Fail;
+      // Canonicalize assigned non-writing/ignored aliases before decoding.
+      // These fields are not operands of the canonical PTO assembly syntax.
+      if ((Insn & 0x707f) == 0x7009 || (Insn & 0x707f) == 0x7029)
+        Insn &= ~uint64_t(0xf80); // PRF/PRFI.U RegDst is ignored.
+      if ((Insn & 0x7800707f) == 0x0000000b ||
+          (Insn & 0x7800707f) == 0x0800000b ||
+          (Insn & 0x7800707f) == 0x1000000b ||
+          (Insn & 0x7800707f) == 0x1800000b)
+        Insn &= ~uint64_t(0x1f00000); // LR SrcZero is an ignored alias.
+      unsigned Func = (Insn >> 12) & 7;
+      bool AtomicResult = (Insn & 0x7f) == 0x1b ||
+                          ((Insn & 0x7f) == 0x0b &&
+                           (Func == 0 || Func == 1 || Func == 2 ||
+                            Func == 4 || Func == 6));
+      unsigned Dst = (Insn >> 7) & 31;
+      if (AtomicResult && Dst >= 24 && Dst <= 29)
+        Insn &= ~uint64_t(0xf80); // Canonical discard spelling is zero.
       Result =
           decodeInstruction(DecoderTable32, MI, Insn, Address, Decoder, STI);
+      // The generated decoder only covers the non-lifetime B.IOT variants;
+      // the additive reuse/last-use forms fall back to the lifetime decoder.
+      if (Result == MCDisassembler::Fail) {
+        MI.clear();
+        Result = decodeBIOTLifetimeEncoding(MI, static_cast<uint32_t>(Insn),
+                                            Address, Decoder);
+      }
     } else {
       if (Bytes.size() < 2) {
         Size = 0;
@@ -639,6 +793,21 @@ static DecodeStatus decodeOneLinxV5Instruction(MCInst &MI, uint64_t &Size,
   }
 
   return Result;
+}
+
+static bool equalIgnoringUnderscores(StringRef LHS, StringRef RHS) {
+  size_t LI = 0;
+  size_t RI = 0;
+  while (true) {
+    while (LI != LHS.size() && LHS[LI] == '_')
+      ++LI;
+    while (RI != RHS.size() && RHS[RI] == '_')
+      ++RI;
+    if (LI == LHS.size() || RI == RHS.size())
+      return LI == LHS.size() && RI == RHS.size();
+    if (LHS[LI++] != RHS[RI++])
+      return false;
+  }
 }
 
 static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
@@ -655,6 +824,7 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
   TileMacroHeaderKind HeaderKind;
   unsigned Selector = 0;
   unsigned DataType = 0;
+  const TileMacroOperationDesc *Operation = nullptr;
   if (Header.getOpcode() == LinxV5::BSTART_TEPL_NoMode &&
       Header.getNumOperands() == 2) {
     HeaderKind = TileMacroHeaderKind::TEPL;
@@ -680,16 +850,39 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
     HeaderKind = TileMacroHeaderKind::GMOV;
     DataType = Header.getOperand(0).getImm();
     Selector = 13;
+  } else if (Header.getNumOperands() == 1 &&
+             Header.getOperand(0).isImm()) {
+    // Standalone PTO 0.58.7 headers use dedicated opcodes and carry only the
+    // dtype operand. Recover their catalog identity from the TableGen opcode
+    // name so every exact TLSU/CUBE form remains eligible for macro folding.
+    StringRef OpcodeName = MII.getName(Header.getOpcode());
+    if (!OpcodeName.consume_front("BSTART_"))
+      return false;
+    for (unsigned I = 0; I != TileMacroOperationCount; ++I) {
+      const TileMacroOperationDesc &Candidate = TileMacroOperations[I];
+      if ((Candidate.HeaderKind == TileMacroHeaderKind::TLSU ||
+           Candidate.HeaderKind == TileMacroHeaderKind::CUBE) &&
+          equalIgnoringUnderscores(OpcodeName, Candidate.Mnemonic)) {
+        Operation = &Candidate;
+        HeaderKind = Candidate.HeaderKind;
+        Selector = Candidate.Selector;
+        DataType = Header.getOperand(0).getImm();
+        break;
+      }
+    }
+    if (!Operation)
+      return false;
   } else {
     return false;
   }
 
-  const TileMacroOperationDesc *Operation = nullptr;
-  for (unsigned I = 0; I != TileMacroOperationCount; ++I) {
-    if (TileMacroOperations[I].HeaderKind == HeaderKind &&
-        TileMacroOperations[I].Selector == Selector) {
-      Operation = &TileMacroOperations[I];
-      break;
+  if (!Operation) {
+    for (unsigned I = 0; I != TileMacroOperationCount; ++I) {
+      if (TileMacroOperations[I].HeaderKind == HeaderKind &&
+          TileMacroOperations[I].Selector == Selector) {
+        Operation = &TileMacroOperations[I];
+        break;
+      }
     }
   }
   if (!Operation)
@@ -776,23 +969,31 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
       Shape.Last = Inst.getOperand(3).getImm();
       return true;
     case LinxV5::B_IOT_OneSrc_Dst:
+    case LinxV5::B_IOT_OneSrc_Dst_Reuse:
       Shape.Sources = 1;
       Shape.Destination = true;
       Shape.Mask = Inst.getOperand(1).getImm();
       Shape.Last = Inst.getOperand(3).getImm();
       return true;
     case LinxV5::B_IOT_TwoSrc_Dst:
+    case LinxV5::B_IOT_TwoSrc_Dst_Reuse0:
+    case LinxV5::B_IOT_TwoSrc_Dst_Reuse1:
+    case LinxV5::B_IOT_TwoSrc_Dst_ReuseBoth:
       Shape.Sources = 2;
       Shape.Destination = true;
       Shape.Mask = Inst.getOperand(1).getImm();
       Shape.Last = Inst.getOperand(3).getImm();
       return true;
     case LinxV5::B_IOT_OneSrc_NoDst:
+    case LinxV5::B_IOT_OneSrc_NoDst_Reuse:
       Shape.Sources = 1;
       Shape.Mask = Inst.getOperand(0).getImm();
       Shape.Last = Inst.getOperand(1).getImm();
       return true;
     case LinxV5::B_IOT_TwoSrc_NoDst:
+    case LinxV5::B_IOT_TwoSrc_NoDst_Reuse0:
+    case LinxV5::B_IOT_TwoSrc_NoDst_Reuse1:
+    case LinxV5::B_IOT_TwoSrc_NoDst_ReuseBoth:
       Shape.Sources = 2;
       Shape.Mask = Inst.getOperand(0).getImm();
       Shape.Last = Inst.getOperand(1).getImm();
@@ -877,7 +1078,8 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
     return false;
   };
 
-  auto matchesForm = [&](const TileMacroFormDesc &Form) {
+  auto matchesForm = [&](const TileMacroFormDesc &Form,
+                         bool AllowAdjacentIOTCompaction) {
     if (!Form.CanonicalWithoutRuntimeState)
       return false;
     const TileMacroConfigDesc *HeaderConfig = targetConfig(
@@ -941,6 +1143,8 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
         }
       }
     }
+    if (StringRef(Form.Spelling).startswith("TSTORE.ATOMIC_") && !DATR)
+      return false;
     if ((DATR && !AllowsDATR) || (!DATR && RequiresDATR) ||
         (FPATR && !AllowsFPATR) || (!FPATR && RequiresFPATR))
       return false;
@@ -959,6 +1163,8 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
       unsigned Round = DATR->getOperand(5).getImm();
       unsigned Sat = DATR->getOperand(6).getImm();
       unsigned Byte = DATR->getOperand(7).getImm();
+      if (StringRef(Form.Spelling) == "TSTORE" && Canon != 0)
+        return false;
       if (Operation->HeaderKind == TileMacroHeaderKind::CUBE && (Pad & 2) &&
           !StringRef(Operation->Mnemonic).endswith("_ACC"))
         return false;
@@ -981,7 +1187,7 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
       if (LayoutConfig && StringRef(LayoutConfig->Field) == "Layout") {
         if ((StringRef(Form.Spelling) == "TLOAD" &&
              LinxV5Op::isCubeLoadConversion(Layout)) ||
-            (StringRef(Form.Spelling) == "TSTORE" &&
+            (StringRef(Form.Spelling).startswith("TSTORE") &&
              LinxV5Op::isCubeStoreConversion(Layout)))
           return false;
       }
@@ -997,6 +1203,20 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
                      TileMacroTargetSlot::CMode, -1) &&
           Cmp != 0)
         return false;
+      const auto *CModeConfig = targetConfig(Form, TileMacroTargetKind::DATR,
+                                             TileMacroTargetSlot::CMode);
+      if (CModeConfig && CModeConfig->Constraint &&
+          StringRef(CModeConfig->Constraint).startswith("Atomic")) {
+        unsigned Expected = StringSwitch<unsigned>(
+            StringRef(CModeConfig->Constraint).drop_front(6))
+            .Case("ADD", 0).Case("MIN", 1).Case("MAX", 2)
+            .Case("AND", 3).Case("OR", 4).Case("XOR", 5)
+            .Case("INC", 6).Case("DEC", 7).Default(32);
+        if (Cmp != Expected || Canon != LinxV5Op::Canon::CANON ||
+            !LinxV5Op::atomicTStoreDataTypeLegal(Cmp, DataType) ||
+            Layout == LinxV5Op::ArgFormat::N82ND)
+          return false;
+      }
       if (!hasTarget(Form, TileMacroTargetKind::DATR,
                      TileMacroTargetSlot::RMode, -1) &&
           Round != 0)
@@ -1013,9 +1233,12 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
           StringRef(PadConfig->Constraint) == "InternalAccHint" && Pad != 2)
         return false;
       if (!PadConfig) {
-        unsigned DefaultPad = Operation->HeaderKind == TileMacroHeaderKind::CUBE
-                                  ? 0
-                                  : LinxV5Op::PadValue::Null;
+        bool OrdinaryStore = StringRef(Operation->Mnemonic) == "TSTORE" &&
+                             !LinxV5Op::isCubeStoreConversion(Layout);
+        unsigned DefaultPad =
+            Operation->HeaderKind == TileMacroHeaderKind::CUBE || OrdinaryStore
+                ? LinxV5Op::PadValue::Zero
+                : LinxV5Op::PadValue::Null;
         if (Pad != DefaultPad || Byte != 0)
           return false;
       }
@@ -1199,6 +1422,31 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
       }
       if (Members.empty())
         continue;
+      if (Expected.Kind == TileMacroCommandKind::IOT) {
+        // CodeGen may compact adjacent source/source/destination schema roles
+        // into one B.IOT. Validate the complete adjacent role set against that
+        // record instead of requiring one physical B.IOT per catalog command.
+        for (unsigned Next = C + 1;
+             AllowAdjacentIOTCompaction && Next != Form.NumCommands; ++Next) {
+          const auto &Adjacent =
+              TileMacroCommands[Form.FirstCommand + Next];
+          if (IndexedRange || Adjacent.Kind != TileMacroCommandKind::IOT)
+            break;
+          for (unsigned M = 0; M != Adjacent.NumMembers; ++M) {
+            unsigned Member =
+                TileMacroCommandMembers[Adjacent.FirstMember + M].BindingMember;
+            const auto &Desc = TileMacroBindingMembers[Member];
+            bool Enabled =
+                !Desc.Condition || conditionEnabled(Desc.Condition, FPATR);
+            if (!Enabled)
+              continue;
+            Members.push_back(Member);
+            HasRequired |= !Desc.Optional && !Desc.Default;
+            HasRequired |= Desc.Condition != nullptr;
+          }
+          C = Next;
+        }
+      }
       Pos = findCommand(Expected.Kind);
       if (Expected.Kind == TileMacroCommandKind::IOT) {
         if (Pos >= Body.size()) {
@@ -1244,7 +1492,8 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
           // An emitted encoding names an exact physical grouping. In
           // particular, a packed parent binder must not also match its
           // split variant merely because their source counts add up.
-          if ((Form.Encoding || StringRef(Operation->Mnemonic) == "TMATMUL") &&
+          if ((!AllowAdjacentIOTCompaction || Form.Encoding ||
+               StringRef(Operation->Mnemonic) == "TMATMUL") &&
               (Actual.Sources != MaxSources ||
                Actual.Destination != AllowsDestination))
             return false;
@@ -1434,15 +1683,33 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
 
   const TileMacroFormDesc *MatchedForm = nullptr;
   unsigned FormIndex = 0;
-  for (unsigned I = 0; I != Operation->NumForms; ++I) {
-    unsigned CandidateIndex = Operation->FirstForm + I;
-    if (NonCanonicalBoundary || !matchesForm(TileMacroForms[CandidateIndex]))
-      continue;
-    if (MatchedForm) {
-      return false;
+  bool UsedAdjacentIOTCompaction = false;
+  // Prefer an explicit Encoding alternative with the exact physical grouping,
+  // then the default form's exact grouping. An emitted matrix alternative can
+  // share a grouping with the generic default form but names its transport
+  // roles explicitly. Only try legacy adjacent-role compaction when neither
+  // exact interpretation applies. Ambiguity within a priority remains an error.
+  for (unsigned Pass = 0; Pass != 3; ++Pass) {
+    const bool AllowAdjacentIOTCompaction = Pass == 2;
+    MatchedForm = nullptr;
+    for (unsigned I = 0; I != Operation->NumForms; ++I) {
+      unsigned CandidateIndex = Operation->FirstForm + I;
+      const auto &Candidate = TileMacroForms[CandidateIndex];
+      if ((Pass == 0 && !Candidate.Encoding) ||
+          (Pass == 1 && Candidate.Encoding))
+        continue;
+      if (NonCanonicalBoundary ||
+          !matchesForm(Candidate, AllowAdjacentIOTCompaction))
+        continue;
+      if (MatchedForm)
+        return false;
+      MatchedForm = &TileMacroForms[CandidateIndex];
+      FormIndex = CandidateIndex;
     }
-    MatchedForm = &TileMacroForms[CandidateIndex];
-    FormIndex = CandidateIndex;
+    if (MatchedForm) {
+      UsedAdjacentIOTCompaction = AllowAdjacentIOTCompaction;
+      break;
+    }
   }
   if (!MatchedForm)
     return false;
@@ -1451,6 +1718,7 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
   MI.addOperand(MCOperand::createImm(FormIndex));
   MI.addOperand(MCOperand::createImm(DataType));
   MI.addOperand(MCOperand::createImm(Commands.size()));
+  MI.addOperand(MCOperand::createImm(UsedAdjacentIOTCompaction));
   for (const MCInst &Command : Commands) {
     MI.addOperand(MCOperand::createImm(Command.getOpcode()));
     MI.addOperand(MCOperand::createImm(Command.getNumOperands()));
@@ -1502,8 +1770,24 @@ DecodeStatus LinxV5Disassembler::getInstruction(MCInst &MI, uint64_t &Size,
     case LinxV5::BSTART_TIMG2COL:
       LinxV5::reportUnfoldableTileOp("BSTART.TIMG2COL", Address);
       break;
-    default:
+    default: {
+      StringRef OpcodeName = MCII->getName(MI.getOpcode());
+      if (!OpcodeName.consume_front("BSTART_"))
+        break;
+      for (unsigned Index = 0; Index != TileMacroOperationCount; ++Index) {
+        const TileMacroOperationDesc &Candidate = TileMacroOperations[Index];
+        if ((Candidate.HeaderKind == TileMacroHeaderKind::TLSU ||
+             Candidate.HeaderKind == TileMacroHeaderKind::CUBE) &&
+            equalIgnoringUnderscores(OpcodeName, Candidate.Mnemonic)) {
+          LinxV5::reportUnfoldableTileOp(
+              Candidate.HeaderKind == TileMacroHeaderKind::TLSU
+                  ? "BSTART.TLSU" : "BSTART.CUBE",
+              Address);
+          break;
+        }
+      }
       break;
+    }
     }
   }
   return Result;

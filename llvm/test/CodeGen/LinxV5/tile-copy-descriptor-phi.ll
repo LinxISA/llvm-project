@@ -1,5 +1,6 @@
 ; RUN: llc -mtriple=linx64v5-unknown-linux-musl -O2 \
-; RUN:   -enable-all-vector-as-tilereg=true %s -o - | FileCheck %s
+; RUN:   -enable-all-vector-as-tilereg=true \
+; RUN:   %s -o - | FileCheck %s
 
 ; Equal descriptor predecessors share a canonical queue contract, so PHI
 ; coalescing need not republish the Tile. Check the typed producers/consumer;
@@ -19,7 +20,7 @@
 ; CHECK-NEXT: B.DATR M322ND.normal, Null
 ; CHECK-NEXT: C.B.DIMI 4, ->lb0
 ; CHECK-NEXT: C.B.DIMI 32, ->lb1
-; CHECK-NEXT: B.IOT t#1, mask=1111, last
+; CHECK-NEXT: B.IOT t#1.reuse, mask=1111, last
 
 target triple = "linx64v5-unknown-linux-musl"
 
@@ -40,4 +41,3 @@ join:
   call void asm sideeffect "BSTART.TLSU TSTORE, ${1:D}\0AB.DATR M322ND.normal, Null\0AB.DIM zero, 4, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOT $0, mask=1111, last\0AB.IOR [$2,$3], []\0A", "@2Tr,i,r,r,~{memory}"(<128 x half> %tile, i32 4, ptr %base, i64 %stride)
   ret void
 }
-

@@ -79,36 +79,6 @@ enum NodeType : unsigned {
 
   // J-Core Template Block Inst
   BLK_MATMUL,
-  BLK_MATMUL_MASKED,
-  EW_TADD_MASKED,
-  EW_TSUB_MASKED,
-  EW_TBINARY,
-  EW_TBINARY_GPR_MASKED,
-  EW_TNEG_GPR_MASKED,
-  EW_TCVT_GPR_MASKED,
-  EW_TLEA,
-  EW_TCI,
-  EW_TCI_ROW,
-  EW_TCMPS_GPR,
-  EW_TCMPS_GPR_MASKED,
-  EW_INDEXED_RANGE,
-  EW_MGATHER_GPR_MASKED,
-  EW_MGATHER_MASKED,
-  EW_MSCATTER_MASKED,
-  EW_MSCATTER_GPR_MASKED,
-  EW_MGATHER_ADD,
-  EW_MGATHER_ADD_MASKED,
-  EW_MSCATTER_ADD,
-  EW_MSCATTER_ADD_PREDICATE,
-  EW_TCMP,
-  EW_TCMP_ROW,
-  EW_TCMP_GPR,
-  EW_TCMP_GPR_MASKED,
-  EW_TSEL,
-  EW_TSEL_ROW,
-  EW_TSEL_GPR,
-  EW_TEXPANDS,
-  EW_TEXPANDS_ROW,
   BLK_MATMUL_AC,
   BLK_MATMULMX,
   BLK_MATMULMXB,
@@ -129,6 +99,7 @@ enum NodeType : unsigned {
   Copy2PTerm,
   MERGE_CF,
   IMPLICIT_DEF,
+  SYNC_CORE,
 };
 } // namespace LinxV5ISD
 
@@ -210,15 +181,21 @@ public:
   bool convertSelectOfConstantsToMath(EVT VT) const override { return true; }
 
   bool shouldInsertFencesForAtomic(const Instruction *I) const override {
-    return isa<LoadInst>(I) || isa<StoreInst>(I);
+    // Native selection retains aq/rl on accesses and emits explicit SC fences.
+    return false;
   }
 
+  AtomicExpansionKind
+  shouldExpandAtomicRMWInIR(AtomicRMWInst *AI) const override;
+
   ISD::NodeType getExtendForAtomicOps() const override {
-    return ISD::SIGN_EXTEND;
+    // Byte/halfword results are zero-extended, word results sign-extended.
+    // Do not assert a uniform extension during generic legalization.
+    return ISD::ANY_EXTEND;
   }
 
   ISD::NodeType getExtendForAtomicCmpSwapArg() const override {
-    return ISD::SIGN_EXTEND;
+    return ISD::ANY_EXTEND;
   }
 
   bool shouldExpandShift(SelectionDAG &DAG, SDNode *N) const override {
@@ -321,54 +298,6 @@ private:
                               unsigned Opcode) const;
   SDValue lowerTemplateBLK(unsigned Opcode, SDLoc &DL, SDValue Op,
                            unsigned VUseNum, SelectionDAG &DAG) const;
-  SDValue lowerTemplateBLKMasked(SDLoc &DL, SDValue Op,
-                                 SelectionDAG &DAG) const;
-  SDValue lowerElementwiseTAddMasked(SDLoc &DL, SDValue Op,
-                                     SelectionDAG &DAG) const;
-  SDValue lowerElementwiseTSubMasked(SDLoc &DL, SDValue Op,
-                                     SelectionDAG &DAG) const;
-  SDValue lowerElementwiseTNegGPRMasked(SDLoc &DL, SDValue Op,
-                                         SelectionDAG &DAG) const;
-  SDValue lowerElementwiseTCVTGPRMasked(SDLoc &DL, SDValue Op,
-                                        SelectionDAG &DAG) const;
-  SDValue lowerElementwiseTLEA(SDLoc &DL, SDValue Op,
-                               SelectionDAG &DAG) const;
-  SDValue lowerElementwiseTBinary(SDLoc &DL, SDValue Op,
-                                  SelectionDAG &DAG) const;
-  SDValue lowerElementwiseTBinaryGPRMasked(SDLoc &DL, SDValue Op,
-                                           SelectionDAG &DAG) const;
-  SDValue lowerElementwiseTCI(SDLoc &DL, SDValue Op, SelectionDAG &DAG,
-                              bool ExplicitRow = false) const;
-  SDValue lowerElementwiseTCMPSGPR(SDLoc &DL, SDValue Op,
-                                   SelectionDAG &DAG, bool Masked = false) const;
-  SDValue lowerIndexedTLSURange(SDLoc &DL, SDValue Op,
-                                SelectionDAG &DAG) const;
-  SDValue lowerElementwiseMGatherGPRMasked(SDLoc &DL, SDValue Op,
-                                           SelectionDAG &DAG) const;
-  SDValue lowerElementwiseMGatherMasked(SDLoc &DL, SDValue Op,
-                                         SelectionDAG &DAG) const;
-  SDValue lowerElementwiseMScatterMasked(SDLoc &DL, SDValue Op,
-                                         SelectionDAG &DAG) const;
-  SDValue lowerElementwiseMScatterGPRMasked(SDLoc &DL, SDValue Op,
-                                            SelectionDAG &DAG) const;
-  SDValue lowerElementwiseMGatherAdd(SDLoc &DL, SDValue Op,
-                                     SelectionDAG &DAG) const;
-  SDValue lowerElementwiseMGatherAddMasked(SDLoc &DL, SDValue Op,
-                                           SelectionDAG &DAG) const;
-  SDValue lowerElementwiseMScatterAdd(SDLoc &DL, SDValue Op,
-                                     SelectionDAG &DAG) const;
-  SDValue lowerElementwiseMScatterAddPredicate(SDLoc &DL, SDValue Op,
-                                              SelectionDAG &DAG) const;
-  SDValue lowerElementwiseTCmp(SDLoc &DL, SDValue Op, SelectionDAG &DAG,
-                               bool ExplicitRow = false) const;
-  SDValue lowerElementwiseTCmpGPR(SDLoc &DL, SDValue Op,
-                                  SelectionDAG &DAG, bool Masked = false) const;
-  SDValue lowerElementwiseTSel(SDLoc &DL, SDValue Op, SelectionDAG &DAG,
-                               bool ExplicitRow = false) const;
-  SDValue lowerElementwiseTSelGPR(SDLoc &DL, SDValue Op,
-                                  SelectionDAG &DAG) const;
-  SDValue lowerElementwiseTExpands(SDLoc &DL, SDValue Op, SelectionDAG &DAG,
-                                   bool ExplicitRow = false) const;
   SDValue lowerTemplateBLKMX(unsigned Opcode, SDLoc &DL, SDValue Op,
                              unsigned VUseNum, SelectionDAG &DAG) const;
   // v5: lower blk_matmul_shared. Like lowerTemplateBLK but pushes only the A

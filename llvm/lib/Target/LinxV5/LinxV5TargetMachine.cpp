@@ -18,29 +18,34 @@
 #include "MCTargetDesc/LinxV5BaseInfo.h"
 #include "TargetInfo/LinxV5TargetInfo.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Analysis/InlineCost.h"
+#include "llvm/Analysis/InstructionSimplify.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/MachineScheduler.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/RegAllocRegistry.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FormattedStream.h"
 #include "llvm/Target/TargetOptions.h"
+#include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "llvm/Transforms/Scalar.h"
+#include "llvm/Transforms/Scalar/SROA.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 using namespace llvm;
 
 cl::opt<bool> EnableClockHandSched("linxv5-enable-clock-hand-sched",
                                    cl::init(false));
-namespace llvm {
-cl::opt<bool> EnableGenericElement(
-    "linxv5-enable-generic-element", cl::init(false),
-    cl::desc("Use generic CFG/VP predication and explicit PTO Tile legalization"));
-} // namespace llvm
 
 extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeLinxV5Target() {
   RegisterTargetMachine<LinxV5TargetMachine> V4(getTheLinx64V5Target());
@@ -53,24 +58,315 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeLinxV5Target() {
   initializeLinxV5BGPRFixupPass(*PR);
   initializeLinxV5ClockhandsPreAllocPass(*PR);
   initializeLinxV5LoadStoreBridgeOptPass(*PR);
+  initializeLinxV5ScalarShareabilityPass(*PR);
   initializeLinxV5ClockhandsPostAllocPass(*PR);
   initializeLinxV5ClockhandsColoringPass(*PR);
   initializeLinxV5SharedRegAllocPass(*PR);
   initializeLinxV5SharedHandleLegalizePass(*PR);
   initializeLinxV5SharedCopyElimPass(*PR);
   initializeLinxV5TRegToOffsetOptPass(*PR);
+  initializeLinxV5SharedReuseFinalizePass(*PR);
   initializeLinxV5TileFixupPass(*PR);
+  initializeLinxV5TileDefinednessPass(*PR);
+  initializeLinxV5TileContractVerifierLegacyPass(*PR);
   initializeLinxV5EmitHeaderPass(*PR);
   initializeLinxV5ExpandPseudoPass(*PR);
   initializeLinxV5AnnotateControlFlowPass(*PR);
-  initializeLinxV5ElementwiseMaskPass(*PR);
-  initializeLinxV5ElementRegionPrepareLegacyPassPass(*PR);
-  initializeLinxV5ElementRegionLegacyPassPass(*PR);
-  initializeLinxV5ElementRegionVerifierLegacyPassPass(*PR);
   initializeLinxV5RebindGetTilePTRPass(*PR);
   initializeLinxV5ConstantRegOptPass(*PR);
   initializeLinxV5SIMTSpillFixupPass(*PR);
 }
+
+namespace {
+// SROA can expose an aggregate ABI's pointer -> integer -> pointer round trip.
+// Fold only address/aggregate plumbing, then promote the newly visible local
+// carrier. Do not run memory optimizations before request scopes are assigned.
+struct LinxV5CarrierPreparePass : PassInfoMixin<LinxV5CarrierPreparePass> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    bool Changed = false, Again;
+    do {
+      Again = false;
+      for (Instruction &I : make_early_inc_range(instructions(F))) {
+        if (!isa<CastInst>(I) && !isa<ExtractValueInst>(I) &&
+            !isa<InsertValueInst>(I) && !isa<GetElementPtrInst>(I))
+          continue;
+        if (Value *V = simplifyInstruction(
+                &I, SimplifyQuery(F.getParent()->getDataLayout()))) {
+          I.replaceAllUsesWith(V);
+          I.eraseFromParent();
+          Again = Changed = true;
+        } else if (I.use_empty()) {
+          I.eraseFromParent();
+          Again = Changed = true;
+        }
+      }
+    } while (Again);
+    if (Changed)
+      AM.invalidate(F, PreservedAnalyses::none());
+    auto PA = SROAPass().run(F, AM);
+    return Changed ? PreservedAnalyses::none() : PA;
+  }
+};
+
+// Ordinary inline shape factories must disappear before their sret stores are
+// scoped. Once converted to Scalar GM intrinsics those stores cannot be
+// promoted, even when later inlining exposes a constant asm operand. Restrict
+// this preparation to small scalar computations: never optimize real GM
+// accesses, Tile/Shared operations or explicit scope boundaries here.
+struct LinxV5InlineAsmConstantPreparePass
+    : PassInfoMixin<LinxV5InlineAsmConstantPreparePass> {
+  static bool isShapeFactory(Function &F, SmallPtrSetImpl<Function *> &Active,
+                             unsigned &Budget, unsigned Depth = 0) {
+    if (F.isDeclaration() || F.isVarArg() || Depth == 8 ||
+        F.getInstructionCount() > Budget ||
+        F.hasFnAttribute(Attribute::NoInline) ||
+        F.hasFnAttribute(Attribute::OptimizeNone) ||
+        F.hasFnAttribute("linx-scalar-shareability") ||
+        F.hasFnAttribute("target-cpu") || !Active.insert(&F).second)
+      return false;
+    Budget -= F.getInstructionCount();
+    auto Allowed = [&]() {
+      for (Instruction &I : instructions(F)) {
+        if (auto *L = dyn_cast<LoadInst>(&I)) {
+          if (!L->isSimple() || !L->getType()->isSingleValueType() ||
+              L->getType()->isVectorTy() ||
+              !isa<AllocaInst>(getUnderlyingObject(L->getPointerOperand())))
+            return false;
+        } else if (auto *S = dyn_cast<StoreInst>(&I)) {
+          Value *Object = getUnderlyingObject(S->getPointerOperand());
+          auto *A = dyn_cast<Argument>(Object);
+          if (!S->isSimple() || S->getValueOperand()->getType()->isVectorTy() ||
+              (!isa<AllocaInst>(Object) && (!A || !A->hasStructRetAttr())))
+            return false;
+        } else if (auto *C = dyn_cast<CallBase>(&I)) {
+          if (auto *II = dyn_cast<IntrinsicInst>(C)) {
+            if (II->getIntrinsicID() == Intrinsic::lifetime_start ||
+                II->getIntrinsicID() == Intrinsic::lifetime_end ||
+                isa<DbgInfoIntrinsic>(II))
+              continue;
+            return false;
+          }
+          Function *Callee = C->getCalledFunction();
+          if (!isa<CallInst>(C) || !Callee || C->isMustTailCall() ||
+              C->hasFnAttr(Attribute::NoInline) ||
+              C->hasFnAttr("linx-scalar-shareability") ||
+              !isShapeFactory(*Callee, Active, Budget, Depth + 1))
+            return false;
+          // A nested sret factory may write only this factory's return
+          // object or a temporary local object, never another pointer arg.
+          for (unsigned N = 0; N != C->arg_size(); ++N) {
+            if (!Callee->hasParamAttribute(N, Attribute::StructRet))
+              continue;
+            Value *Object = getUnderlyingObject(C->getArgOperand(N));
+            auto *A = dyn_cast<Argument>(Object);
+            if (!isa<AllocaInst>(Object) && (!A || !A->hasStructRetAttr()))
+              return false;
+          }
+        } else if (I.mayReadOrWriteMemory() || I.mayHaveSideEffects() ||
+                   I.getType()->isVectorTy() || isa<PtrToIntInst>(I) ||
+                   isa<IntToPtrInst>(I)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    bool Result = Allowed();
+    Active.erase(&F);
+    return Result;
+  }
+
+  static void collectFactories(Value *V, SmallPtrSetImpl<Value *> &Seen,
+                               SmallPtrSetImpl<CallBase *> &Calls) {
+    if (Seen.size() == 512 || !Seen.insert(V).second)
+      return;
+    auto *I = dyn_cast<Instruction>(V);
+    if (!I)
+      return;
+    if (auto *C = dyn_cast<CallBase>(I))
+      Calls.insert(C);
+    if (auto *L = dyn_cast<LoadInst>(I)) {
+      auto *A =
+          dyn_cast<AllocaInst>(getUnderlyingObject(L->getPointerOperand()));
+      if (A) {
+        // Follow uses of the return buffer to discover its sret producer.
+        SmallVector<Value *, 16> Work{A};
+        SmallPtrSet<Value *, 32> Uses;
+        while (!Work.empty() && Uses.size() < 128) {
+          Value *P = Work.pop_back_val();
+          if (!Uses.insert(P).second)
+            continue;
+          for (User *U : P->users()) {
+            if (auto *C = dyn_cast<CallBase>(U))
+              Calls.insert(C);
+            else if (isa<GetElementPtrInst>(U) || isa<BitCastInst>(U))
+              Work.push_back(cast<Value>(U));
+          }
+        }
+      }
+    }
+    for (Value *Operand : I->operands())
+      collectFactories(Operand, Seen, Calls);
+  }
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) {
+    auto &FAM =
+        AM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+    bool Changed = false;
+    for (unsigned Round = 0; Round != 8; ++Round) {
+      SmallPtrSet<CallBase *, 32> Calls;
+      for (Function &F : M) {
+        if (F.hasFnAttribute(Attribute::OptimizeNone))
+          continue;
+        for (Instruction &I : instructions(F)) {
+          auto *C = dyn_cast<CallInst>(&I);
+          auto *Asm = C ? dyn_cast<InlineAsm>(C->getCalledOperand()) : nullptr;
+          if (!Asm)
+            continue;
+          unsigned Arg = 0;
+          for (const auto &Constraint : Asm->ParseConstraints()) {
+            if (!Constraint.hasArg())
+              continue;
+            if (Arg >= C->arg_size())
+              break;
+            if (Constraint.Type == InlineAsm::isInput &&
+                !Constraint.isIndirect && !Constraint.isMultipleAlternative &&
+                Constraint.Codes.size() == 1 && Constraint.Codes[0] == "i") {
+              SmallPtrSet<Value *, 32> Seen;
+              collectFactories(C->getArgOperand(Arg), Seen, Calls);
+            }
+            ++Arg;
+          }
+        }
+      }
+      SmallPtrSet<Function *, 16> Modified;
+      for (CallBase *C : Calls) {
+        Function *Callee = C->getCalledFunction();
+        SmallPtrSet<Function *, 8> Active;
+        unsigned Budget = 256;
+        if (!isa<CallInst>(C) || !Callee || C->isMustTailCall() ||
+            C->hasFnAttr(Attribute::NoInline) ||
+            C->hasFnAttr("linx-scalar-shareability") ||
+            !isShapeFactory(*Callee, Active, Budget) ||
+            !isInlineViable(*Callee).isSuccess())
+          continue;
+        // Body viability does not establish call-site legality. In particular,
+        // a replaceable definition must remain callable at link time, and
+        // caller/callee attributes must obey the regular inliner's rules.
+        auto GetTLI = [&](Function &F) -> const TargetLibraryInfo & {
+          return FAM.getResult<TargetLibraryAnalysis>(F);
+        };
+        auto Decision = getAttributeBasedInliningDecision(
+            *C, Callee, FAM.getResult<TargetIRAnalysis>(*Callee), GetTLI);
+        if (Decision && !Decision->isSuccess())
+          continue;
+        // At the entry boundary every sret write must target local storage.
+        // The local buffer may be a non-sret argument of a factory with a
+        // separate GM output. Do not pull that write into the caller's scope.
+        bool LocalReturn = true;
+        for (unsigned N = 0; N != C->arg_size(); ++N)
+          if (Callee->hasParamAttribute(N, Attribute::StructRet) &&
+              !isa<AllocaInst>(getUnderlyingObject(C->getArgOperand(N))))
+            LocalReturn = false;
+        if (!LocalReturn)
+          continue;
+        Function *Caller = C->getCaller();
+        InlineFunctionInfo IFI;
+        if (InlineFunction(*C, IFI).isSuccess())
+          Modified.insert(Caller);
+      }
+      if (Modified.empty())
+        break;
+      Changed = true;
+      for (Function *F : Modified) {
+        FAM.invalidate(*F, PreservedAnalyses::none());
+        // SROA only promotes local storage; no GM CSE/DSE is allowed here.
+        auto PA = LinxV5CarrierPreparePass().run(*F, FAM);
+        FAM.invalidate(*F, PA);
+      }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+
+// Tile handles are register values even when their C++ wrappers are passed by
+// reference. Expose small helpers before assigning memory request scopes:
+// scoping an unpromoted wrapper first makes its stack traffic irreversible.
+// Inline only; do not run GM load/store optimizations at this point.
+// The runtime intra ABI attaches the default scope to every call site. It is
+// compatible with an unannotated native caller/callee; explicit function
+// contracts and non-default call-site scopes remain boundaries.
+struct LinxV5TileHelperPreparePass
+    : PassInfoMixin<LinxV5TileHelperPreparePass> {
+  static bool hasTileAsm(Function &F) {
+    for (Instruction &I : instructions(F))
+      if (auto *C = dyn_cast<CallInst>(&I))
+        if (auto *Asm = dyn_cast<InlineAsm>(C->getCalledOperand()))
+          for (const auto &Constraint : Asm->ParseConstraints())
+            for (const auto &Code : Constraint.Codes)
+              if (Code == "Sr" || Code == "Tr")
+                return true;
+    return false;
+  }
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) {
+    auto &FAM =
+        AM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+    bool Changed = false;
+    for (unsigned Round = 0; Round != 8; ++Round) {
+      SmallVector<CallInst *, 32> Calls;
+      for (Function &F : M) {
+        if (F.hasFnAttribute(Attribute::OptimizeNone) ||
+            F.hasFnAttribute("linx-scalar-shareability"))
+          continue;
+        for (Instruction &I : instructions(F)) {
+          auto *C = dyn_cast<CallInst>(&I);
+          Function *Callee = C ? C->getCalledFunction() : nullptr;
+          if (!Callee || Callee == &F || Callee->isDeclaration() ||
+              Callee->isVarArg() || C->isMustTailCall() ||
+              Callee->getInstructionCount() > 8192 ||
+              F.getInstructionCount() + Callee->getInstructionCount() > 65536 ||
+              C->hasFnAttr(Attribute::NoInline) ||
+              Callee->hasFnAttribute(Attribute::NoInline) ||
+              Callee->hasFnAttribute(Attribute::OptimizeNone) ||
+              (C->hasFnAttr("linx-scalar-shareability") &&
+               C->getFnAttr("linx-scalar-shareability").getValueAsString() !=
+                   "intra") ||
+              Callee->hasFnAttribute("linx-scalar-shareability") ||
+              !hasTileAsm(*Callee) || !isInlineViable(*Callee).isSuccess())
+            continue;
+          auto GetTLI = [&](Function &Fn) -> const TargetLibraryInfo & {
+            return FAM.getResult<TargetLibraryAnalysis>(Fn);
+          };
+          auto Decision = getAttributeBasedInliningDecision(
+              *C, Callee, FAM.getResult<TargetIRAnalysis>(*Callee), GetTLI);
+          if (!Decision || Decision->isSuccess())
+            Calls.push_back(C);
+        }
+      }
+      SmallPtrSet<Function *, 16> Modified;
+      for (CallInst *C : Calls) {
+        Function *Caller = C->getCaller();
+        if (Caller->getInstructionCount() +
+                C->getCalledFunction()->getInstructionCount() >
+            65536)
+          continue;
+        InlineFunctionInfo IFI;
+        if (InlineFunction(*C, IFI).isSuccess())
+          Modified.insert(Caller);
+      }
+      if (Modified.empty())
+        break;
+      Changed = true;
+      for (Function *F : Modified) {
+        FAM.invalidate(*F, PreservedAnalyses::none());
+        auto PA = LinxV5CarrierPreparePass().run(*F, FAM);
+        FAM.invalidate(*F, PA);
+      }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+} // namespace
 
 static StringRef computeDataLayout(const Triple &TT) {
   assert(TT.isArch64Bit() && "only 64-bits are currently supported");
@@ -165,76 +461,78 @@ void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
   PB.registerPipelineParsingCallback(
       [](StringRef Name, ModulePassManager &MPM,
          ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name == "linx-v5-element-call-context") {
-          MPM.addPass(LinxV5ElementCallContextPass());
+        if (Name == "linx-v5-inline-asm-constant-prepare") {
+          MPM.addPass(LinxV5InlineAsmConstantPreparePass());
           return true;
         }
+        if (Name == "linx-v5-tile-helper-prepare") {
+          MPM.addPass(LinxV5TileHelperPreparePass());
+          return true;
+        }
+
         return false;
       });
   PB.registerPipelineParsingCallback(
-      [](StringRef Name, FunctionPassManager &FPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name == "linx-v5-element-region-prepare") {
-          FPM.addPass(LinxV5ElementRegionPreparePass());
+      [this](StringRef Name, FunctionPassManager &FPM,
+             ArrayRef<PassBuilder::PipelineElement>) {
+        if (Name == "linx-v5-tile-contract-verify") {
+          FPM.addPass(LinxV5TileContractVerifierPass());
           return true;
         }
-        if (Name == "linx-v5-element-predication") {
-          FPM.addPass(LinxV5ElementPredicationPass());
+        if (Name == "linx-v5-private-object-promotion") {
+          FPM.addPass(LinxV5PrivateObjectPromotionPass());
           return true;
         }
-        if (Name == "linx-v5-element-tile-legalize") {
-          FPM.addPass(LinxV5ElementTileLegalizationPass());
+        if (Name == "linx-v5-scalar-shareability") {
+          FPM.addPass(LinxV5ScalarShareabilityEarlyPass(this));
           return true;
         }
-        if (Name == "linx-v5-element-generic-prepare") {
-          FPM.addPass(LinxV5GenericElementPreparePass());
-          return true;
-        }
-        if (Name == "linx-v5-element-region") {
-          FPM.addPass(LinxV5ElementRegionPass());
-          return true;
-        }
-        if (Name == "linx-v5-element-region-promote") {
-          FPM.addPass(LinxV5ElementRegionPromotePass());
-          return true;
-        }
-        if (Name == "linx-v5-element-region-verify") {
-          FPM.addPass(LinxV5ElementRegionVerifierPass());
-          return true;
-        }
+
         return false;
+      });
+  PB.registerPipelineStartEPCallback(
+      [this](ModulePassManager &MPM, OptimizationLevel) {
+        MPM.addPass(createModuleToFunctionPassAdaptor(
+            LinxV5TileContractVerifierPass(/*Early=*/true)));
+        MPM.addPass(AlwaysInlinerPass());
+        MPM.addPass(LinxV5InlineAsmConstantPreparePass());
+        MPM.addPass(LinxV5TileHelperPreparePass());
+        FunctionPassManager Promote;
+        Promote.addPass(SROAPass());
+        MPM.addPass(createModuleToFunctionPassAdaptor(std::move(Promote)));
+        FunctionPassManager FPM;
+        // Promote local induction/control and Tile carrier temporaries first.
+        // This does not optimize externally visible GM accesses, but prevents
+        // local control storage becoming a scoped GM request.
+        // Protect surviving RowMajor and M-layout carrier accesses before
+        // GVN/PRE can clone a load without its frontend type metadata. Local
+        // carriers are promoted first; N8 transport waits for fixp inlining.
+        FPM.addPass(LinxV5TileCarrierTransportPass(/*Early=*/true));
+        FPM.addPass(LinxV5CarrierPreparePass());
+        FPM.addPass(LinxV5PrivateObjectPromotionPass());
+        FPM.addPass(LinxV5ScalarShareabilityEarlyPass(this));
+        MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
       });
   PB.registerOptimizerLastEPCallback(
       [](ModulePassManager &MPM, OptimizationLevel) {
         FunctionPassManager FPM;
-        if (EnableGenericElement) {
-          MPM.addPass(LinxV5ElementCallContextPass());
-          MPM.addPass(LinxV5LocalTileABIPromotionPass());
-          FPM.addPass(LinxV5GenericElementPreparePass());
-          FPM.addPass(LinxV5ElementPredicationPass());
-          FPM.addPass(LinxV5ElementTileLegalizationPass());
-          FPM.addPass(LinxV5ElementRegionVerifierPass());
-          MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
-          return;
-        }
-        FPM.addPass(LinxV5ElementRegionPreparePass());
-        FPM.addPass(LinxV5ElementRegionPromotePass());
-        FPM.addPass(LinxV5ElementRegionPass());
-        FPM.addPass(LinxV5ElementRegionVerifierPass());
+        FPM.addPass(LinxV5PrivateObjectPromotionPass());
         FPM.addPass(LinxV5TileCarrierTransportPass());
+        FPM.addPass(LinxV5TileContractVerifierPass());
         MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
       });
   // Issue #120: at -O0 the OptimizerLast hook never fires and nothing is
-  // inlined, so rewrite the boundary carrier accesses early there. At any
-  // optimization level the rewrite must happen after inlining/SROA (see
-  // the OptimizerLast hook), otherwise purely local carriers would pay
-  // transports after their templates get inlined.
+  // inlined, so rewrite the boundary carrier accesses early there. At -O1+
+  // full RowMajor accesses are resolved just after initial inlining/SROA;
+  // CUBE accesses and cross-call demotion retain the OptimizerLast hook.
   PB.registerPipelineEarlySimplificationEPCallback(
       [](ModulePassManager &MPM, OptimizationLevel Level) {
         if (Level.getSpeedupLevel() > 0 || Level.getSizeLevel() > 0)
           return;
         FunctionPassManager FPM;
+        FPM.addPass(LinxV5PrivateObjectPromotionPass());
         FPM.addPass(LinxV5TileCarrierTransportPass());
+        FPM.addPass(LinxV5TileContractVerifierPass());
         MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
       });
 }
@@ -282,8 +580,8 @@ TargetPassConfig *LinxV5TargetMachine::createPassConfig(PassManagerBase &PM) {
 }
 
 void LinxV5PassConfig::addIRPasses() {
-  addPass(createLinxV5ElementRegionPreparePass());
-  addPass(createLinxV5ElementRegionPass());
+  addPass(createLinxV5TileContractVerifierPass());
+  addPass(createLinxV5ScalarShareabilityPass(&getLinxV5TargetMachine()));
   addPass(createAtomicExpandPass());
   // Call SeparateConstOffsetFromGEP pass to extract constants within indices
   // and lower a GEP with multiple indices to either arithmetic operations or
@@ -317,6 +615,7 @@ void LinxV5PassConfig::addPreEmitPass2() {
   addPass(createLinxV5PreEmitBlockOptPass());
   addPass(createLinxV5ExpandPseudoPass());
   addPass(createLinxV5TRegToOffsetOptPass());
+  addPass(createLinxV5SharedReuseFinalizePass());
   addPass(createLinxV5EmitHeaderPass());
 }
 
@@ -347,8 +646,7 @@ bool LinxV5PassConfig::addRegAssignAndRewriteOptimized() {
 }
 
 bool LinxV5PassConfig::addPreISel() {
-  addPass(createLinxV5ElementRegionVerifierPass());
-  addPass(createLinxV5ElementwiseMaskPass());
+  addPass(createLinxV5ScalarShareabilityPass(&getLinxV5TargetMachine()));
   addPass(createStructurizeCFGPass(true)); // true -> SkipUniformRegions
   addPass(createLinxV5AnnotateControlFlowPass());
   return true;
@@ -369,6 +667,7 @@ bool LinxV5PassConfig::addPostFastRegAllocRewrite() {
 void LinxV5PassConfig::addPostRegAlloc() {}
 
 void LinxV5PassConfig::addPreRegAlloc() {
+  addPass(createLinxV5TileDefinednessPass());
   if (getOptLevel() != CodeGenOpt::None)
     addPass(createLinxV5SharedHandleLegalizePass());
   addPass(createLinxV5CanonicalizeBlockPass());

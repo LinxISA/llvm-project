@@ -17,6 +17,7 @@
 #include "MCTargetDesc/LinxV5TileMacroCatalog.h"
 #include "MCTargetDesc/LinxV5TileOpExpand.h"
 #include "TargetInfo/LinxV5TargetInfo.h"
+#include "llvm/ADT/Optional.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallString.h"
@@ -102,6 +103,7 @@ class LinxV5AsmParser : public MCTargetAsmParser {
   OperandMatchResultTy tryParseRegister(unsigned &RegNo, SMLoc &StartLoc,
                                         SMLoc &EndLoc) override;
 
+  int PendingScalarScope = -1;
   bool ParseInstruction(ParseInstructionInfo &Info, StringRef Name,
                         SMLoc NameLoc, OperandVector &Operands) override;
 
@@ -148,7 +150,8 @@ class LinxV5AsmParser : public MCTargetAsmParser {
   bool validateInstruction(MCInst &Inst, OperandVector &Operands, SMLoc IDLoc);
 
   void startParsingInlineAsm() override {
-    // File-scope inline asm has an MCSubtargetInfo, not a LinxV5Subtarget.
+    // Module-level assembly receives an MCSubtargetInfo, not a codegen
+    // LinxV5Subtarget. Read the shared feature bits instead of downcasting.
     bool isSIMT = getSTI().getFeatureBits()[LinxV5::FeatureSIMT];
     if (isSIMT)
       IAVS = IA_SIMT_START;
@@ -601,7 +604,7 @@ public:
   }
 
   // v5: B.IOT destination legacy "TSize=N" honors the Local SizeCode
-  // contract 1..12; 0 (source-only) and 13..15 are rejected in a
+  // contract 1..10; 0 (source-only) and 11..15 are rejected in a
   // destination spelling.
   bool isB_IOT_TSize() const {
     LinxV5MCExpr::VariantKind VK = LinxV5MCExpr::VK_LinxV5_None;
@@ -610,11 +613,11 @@ public:
       return false;
     if (!evaluateConstantImm(getImm(), Imm, VK))
       return true; // symbolic form falls through to encoder
-    return Imm >= 1 && Imm <= 12;
+    return Imm >= 1 && Imm <= 10;
   }
 
   // v5: B.IOT destination-suffix SizeCode ("<8KB>"). B.IOT destination
-  // capacity is 1..12 (128B..256KB per PE); 0 is the source form and 13..15
+  // capacity is 1..10 (128B..64KB per PE); 0 is the source form and 11..15
   // reserved, all rejected at match time.
   bool isB_IOT_TileSize() const {
     LinxV5MCExpr::VariantKind VK = LinxV5MCExpr::VK_LinxV5_None;
@@ -623,7 +626,7 @@ public:
       return false;
     if (!evaluateConstantImm(getImm(), Imm, VK))
       return true; // symbolic form falls through to encoder
-    return Imm >= 1 && Imm <= 12;
+    return Imm >= 1 && Imm <= 10;
   }
 
   // v5: B.IOS destination SizeCode ("<256KB>"). A destination spelling must
@@ -802,9 +805,10 @@ public:
 
   bool isGPRList() const { return isVariableOp(); }
 
-  bool isFenceFlag() const {
-    // TODO: Add more check.
-    return true;
+  bool isFenceFlag() const { return IsUImm<4>(); }
+
+  bool isUImm5SetRet() const {
+    return isBranchTarget<false, 5, 0>();
   }
 
   template <bool Signed, unsigned N, unsigned S> struct isShiftedImm {
@@ -1439,8 +1443,11 @@ bool LinxV5AsmParser::MatchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
                                               MCStreamer &Out,
                                               uint64_t &ErrorInfo,
                                               bool MatchingInlineAsm) {
-  if (PendingTileMacro)
+  if (PendingTileMacro) {
+    if (PendingScalarScope >= 0)
+      return Error(IDLoc, "shareability suffix requires a covered Scalar load/store or atomic instruction");
     return emitTileMacroLine(IDLoc, Out);
+  }
 
   MCInst Inst;
   FeatureBitset MissingFeatures;
@@ -1461,10 +1468,19 @@ bool LinxV5AsmParser::MatchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
     return Error(IDLoc, Msg);
   }
   case Match_Success:
+    unsigned ScopedOpcode = Inst.getOpcode();
+    if (PendingScalarScope >= 0) {
+      ScopedOpcode = LinxV5Shareability::scopedOpcode(Inst.getOpcode(), PendingScalarScope);
+      if (!ScopedOpcode)
+        return Error(IDLoc, "shareability suffix requires a covered Scalar load/store or atomic instruction");
+    }
+    if (unsigned Base = LinxV5Shareability::baseOpcode(ScopedOpcode))
+      Inst.setOpcode(Base);
     if (maybeValidateInlineAsm(Inst, IDLoc))
       return true;
     if (validateInstruction(Inst, Operands, IDLoc))
       return Error(IDLoc, "Match Instruction Invalid!");
+    Inst.setOpcode(ScopedOpcode);
     return processInstruction(Inst, IDLoc, Operands, Out);
   }
 
@@ -1561,7 +1577,12 @@ static unsigned MatchLinxV5GlobalRegisteName(StringRef Name) {
 }
 
 static unsigned MatchLinxV5TileRegisteName(StringRef Name) {
-  return StringSwitch<unsigned>(Name.lower())
+  std::string LowerName = Name.lower();
+  StringRef NormalizedName(LowerName);
+  bool Reuse = false;
+  while (NormalizedName.consume_back(".reuse"))
+    Reuse = true;
+  unsigned Reg = StringSwitch<unsigned>(NormalizedName)
       .Case("t#1", LinxV5::Tile_TOS1)
       .Case("t#2", LinxV5::Tile_TOS2)
       .Case("t#3", LinxV5::Tile_TOS3)
@@ -1766,6 +1787,26 @@ static unsigned MatchLinxV5TileRegisteName(StringRef Name) {
       .Case("acc", LinxV5::Tile_ACC)
       .Case("acc#1", LinxV5::Tile_ACCOS1)
       .Default(LinxV5::NoRegister);
+
+  if (!Reuse || Reg == LinxV5::NoRegister)
+    return Reg;
+  if (Reg >= LinxV5::Tile_TOS1 && Reg <= LinxV5::Tile_TOS16)
+    return LinxV5::Tile_TOS1_RU + Reg - LinxV5::Tile_TOS1;
+  if (Reg >= LinxV5::Tile_UOS1 && Reg <= LinxV5::Tile_UOS16)
+    return LinxV5::Tile_UOS1_RU + Reg - LinxV5::Tile_UOS1;
+  if (Reg >= LinxV5::Tile_MOS1 && Reg <= LinxV5::Tile_MOS16)
+    return LinxV5::Tile_MOS1_RU + Reg - LinxV5::Tile_MOS1;
+  if (Reg >= LinxV5::Tile_NOS1 && Reg <= LinxV5::Tile_NOS16)
+    return LinxV5::Tile_NOS1_RU + Reg - LinxV5::Tile_NOS1;
+  if (Reg >= LinxV5::Tile_T1 && Reg <= LinxV5::Tile_T16)
+    return LinxV5::Tile_T1_RU + Reg - LinxV5::Tile_T1;
+  if (Reg >= LinxV5::Tile_U1 && Reg <= LinxV5::Tile_U16)
+    return LinxV5::Tile_U1_RU + Reg - LinxV5::Tile_U1;
+  if (Reg >= LinxV5::Tile_M1 && Reg <= LinxV5::Tile_M16)
+    return LinxV5::Tile_M1_RU + Reg - LinxV5::Tile_M1;
+  if (Reg >= LinxV5::Tile_N1 && Reg <= LinxV5::Tile_N16)
+    return LinxV5::Tile_N1_RU + Reg - LinxV5::Tile_N1;
+  return LinxV5::NoRegister;
 }
 
 static unsigned MatchLinxV5SIMTRegisterName(StringRef Name) {
@@ -2580,7 +2621,8 @@ LinxV5AsmParser::parseSharedTIDWithArrow(OperandVector &Operands) {
   SMLoc S = getLoc();
   SMLoc E = SMLoc::getFromPointer(S.getPointer());
   StringRef Str = getLexer().getTok().getString();
-  if (Str == "->") {
+  bool IsDestination = Str == "->";
+  if (IsDestination) {
     getLexer().Lex();  // consume '->'
     Str = getLexer().getTok().getString();
   }
@@ -2621,6 +2663,11 @@ LinxV5AsmParser::parseSharedTID(OperandVector &Operands) {
     Str = Tok.getIdentifier();
   if (!Str.startswith_insensitive("s"))
     return MatchOperand_NoMatch;
+  bool Reuse = Str.consume_back_insensitive(".reuse");
+  if (Reuse && Str.endswith_insensitive(".reuse")) {
+    getParser().Error(S, "duplicate .reuse suffix on Shared source");
+    return MatchOperand_ParseFail;
+  }
   // Reject the retired "S#n" spelling.
   if (Str.size() > 1 && Str[1] == '#')
     return MatchOperand_NoMatch;
@@ -2634,7 +2681,10 @@ LinxV5AsmParser::parseSharedTID(OperandVector &Operands) {
     getParser().Error(S, "SharedTileID must be in the range S0..S63");
     return MatchOperand_ParseFail;
   }
-  const MCExpr *Val = MCConstantExpr::create(TID, getParser().getContext());
+  // The MC operand's synthetic bit 6 carries the source lifetime decision:
+  // one means last-use, zero means retain. Only bits 5:0 are SharedTileID.
+  const MCExpr *Val = MCConstantExpr::create(TID | (Reuse ? 0 : 0x40),
+                                             getParser().getContext());
   Operands.push_back(LinxV5Operand::createImm(Val, S, E));
   getLexer().Lex();  // consume 'S17'
   return MatchOperand_Success;
@@ -3788,6 +3838,11 @@ OperandMatchResultTy LinxV5AsmParser::parseFenceFlag(OperandVector &Operands) {
   unsigned Flag = 0;
   if (getLexer().getTok().is(AsmToken::EndOfStatement))
     return MatchOperand_ParseFail;
+  if (getTok().is(AsmToken::Integer) || getTok().is(AsmToken::Minus) ||
+      getTok().is(AsmToken::Plus))
+    return parseImmediate(Operands);
+  if (!getTok().is(AsmToken::Identifier))
+    return MatchOperand_ParseFail;
   StringRef Tok = getTok().getIdentifier();
   for (unsigned i = 0; i < Tok.size(); ++i) {
     if (Tok[i] == 'i')
@@ -4170,6 +4225,14 @@ bool LinxV5AsmParser::ParseInstruction(ParseInstructionInfo &Info,
                                        StringRef Name, SMLoc NameLoc,
                                        OperandVector &Operands) {
   PendingTileMacro.reset();
+  PendingScalarScope = -1;
+  for (auto Suffix : {StringRef(".private"), StringRef(".intra"), StringRef(".inter")}) {
+    if (Name.endswith_insensitive(Suffix)) {
+      PendingScalarScope = Suffix == ".private" ? 0 : Suffix == ".intra" ? 1 : 2;
+      Name = Name.drop_back(Suffix.size());
+      break;
+    }
+  }
   bool IsLegacyColonSyntax = false;
   if (getLexer().is(AsmToken::Less)) {
     AsmToken Less = getLexer().getTok();
@@ -4297,13 +4360,87 @@ bool LinxV5AsmParser::ParseInstruction(ParseInstructionInfo &Info,
   return false;
 }
 
-static bool isTileBSTART(MCInst &Inst) {
-  return Inst.getOpcode() == LinxV5::BSTART_VPAR ||
-         Inst.getOpcode() == LinxV5::BSTART_MPAR ||
-         Inst.getOpcode() == LinxV5::BSTART_MSEQ ||
-         Inst.getOpcode() == LinxV5::BSTART_VSEQ ||
-         Inst.getOpcode() == LinxV5::BSTART_TMA ||
-         Inst.getOpcode() == LinxV5::BSTART_CUBE;
+static Optional<unsigned> getFixedCubeTileOp(unsigned Opcode) {
+  switch (Opcode) {
+  case LinxV5::BSTART_TMATMUL:
+    return LinxV5Op::TileOPCUBE::MAMULB;
+  case LinxV5::BSTART_TMATMUL_BIAS:
+    return LinxV5Op::TileOPCUBE::MAMULBAC;
+  case LinxV5::BSTART_TMATMUL_ACC:
+    return LinxV5Op::TileOPCUBE::MAMULB_ACC;
+  case LinxV5::BSTART_TMATMULMX:
+    return LinxV5Op::TileOPCUBE::MAMULBMX;
+  case LinxV5::BSTART_TMATMULMX_BIAS:
+    return LinxV5Op::TileOPCUBE::MAMULBMXAC;
+  case LinxV5::BSTART_TMATMULMX_ACC:
+    return LinxV5Op::TileOPCUBE::MAMULBMX_ACC;
+  case LinxV5::BSTART_TGEMV:
+    return LinxV5Op::TileOPCUBE::TGEMV;
+  case LinxV5::BSTART_TGEMV_BIAS:
+    return LinxV5Op::TileOPCUBE::TGEMV_BIAS;
+  case LinxV5::BSTART_TGEMV_ACC:
+    return LinxV5Op::TileOPCUBE::TGEMV_ACC;
+  case LinxV5::BSTART_TGEMVMX:
+    return LinxV5Op::TileOPCUBE::TGEMVMX;
+  case LinxV5::BSTART_TGEMVMX_BIAS:
+    return LinxV5Op::TileOPCUBE::TGEMVMX_BIAS;
+  case LinxV5::BSTART_TGEMVMX_ACC:
+    return LinxV5Op::TileOPCUBE::TGEMVMX_ACC;
+  default:
+    return None;
+  }
+}
+
+static Optional<unsigned> getCubeTileOp(const MCInst &Inst) {
+  if (Inst.getOpcode() == LinxV5::BSTART_CUBE &&
+      Inst.getNumOperands() >= 2 && Inst.getOperand(1).isImm())
+    return Inst.getOperand(1).getImm();
+  return getFixedCubeTileOp(Inst.getOpcode());
+}
+
+static bool isTileBSTART(const MCInst &Inst, uint64_t TSFlags) {
+  if (!LinxV5II::isBSTART(TSFlags))
+    return false;
+  if (getCubeTileOp(Inst))
+    return true;
+  switch (Inst.getOpcode()) {
+  case LinxV5::BSTART_VPAR:
+  case LinxV5::BSTART_MPAR:
+  case LinxV5::BSTART_MSEQ:
+  case LinxV5::BSTART_VSEQ:
+  case LinxV5::BSTART_TMA:
+  case LinxV5::BSTART_TIMG2COL:
+  case LinxV5::BSTART_TLOAD:
+  case LinxV5::BSTART_TSTORE:
+  case LinxV5::BSTART_TMOV:
+  case LinxV5::BSTART_TPREFETCH:
+  case LinxV5::BSTART_MGATHER:
+  case LinxV5::BSTART_MSCATTER:
+  case LinxV5::BSTART_MGATHER_MASK:
+  case LinxV5::BSTART_MSCATTER_MASK:
+  case LinxV5::BSTART_MGATHER_CAS:
+  case LinxV5::BSTART_MGATHER_EXCH:
+  case LinxV5::BSTART_MGATHER_MAX:
+  case LinxV5::BSTART_MGATHER_MIN:
+  case LinxV5::BSTART_MGATHER_ADD:
+  case LinxV5::BSTART_MGATHER_INC:
+  case LinxV5::BSTART_MGATHER_DEC:
+  case LinxV5::BSTART_MGATHER_AND:
+  case LinxV5::BSTART_MGATHER_OR:
+  case LinxV5::BSTART_MGATHER_XOR:
+  case LinxV5::BSTART_MSCATTER_MAX:
+  case LinxV5::BSTART_MSCATTER_MIN:
+  case LinxV5::BSTART_MSCATTER_ADD:
+  case LinxV5::BSTART_MSCATTER_INC:
+  case LinxV5::BSTART_MSCATTER_DEC:
+  case LinxV5::BSTART_MSCATTER_AND:
+  case LinxV5::BSTART_MSCATTER_OR:
+  case LinxV5::BSTART_MSCATTER_XOR:
+  case LinxV5::BSTART_MSCATTER_POPC:
+    return true;
+  default:
+    return false;
+  }
 }
 
 static bool isBSTOP(MCInst &Inst) {
@@ -4333,7 +4470,7 @@ bool LinxV5AsmParser::maybeValidateInlineAsm(MCInst &Inst, SMLoc IDLoc) {
   const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
   uint64_t TSFlags = Desc.TSFlags;
   if (IAVS == IA_START) {
-    if (LinxV5II::isTileOp(TSFlags) || isTileBSTART(Inst))
+    if (LinxV5II::isTileOp(TSFlags) || isTileBSTART(Inst, TSFlags))
       IAVS = IA_TILE;
     else if (LinxV5II::isBSTART(TSFlags) || LinxV5II::isHeaderOnly(TSFlags))
       IAVS = IA_BLOCK;
@@ -4369,6 +4506,17 @@ bool LinxV5AsmParser::maybeValidateInlineAsm(MCInst &Inst, SMLoc IDLoc) {
 // TODO: Add legality check for instruction.
 bool LinxV5AsmParser::validateInstruction(MCInst &Inst, OperandVector &Operands,
                                           SMLoc IDLoc) {
+  switch (Inst.getOpcode()) {
+  case LinxV5::PRF:
+  case LinxV5::PRF_SW:
+  case LinxV5::PRF_UW:
+    if (!Inst.getOperand(2).isImm() ||
+        !isUInt<5>(Inst.getOperand(2).getImm()))
+      return true;
+    break;
+  default:
+    break;
+  }
   if (MII.get(Inst.getOpcode()).TSFlags &
       llvm::LinxV5II::IsDisassembleOnlyMask) {
     return true;
@@ -4377,8 +4525,15 @@ bool LinxV5AsmParser::validateInstruction(MCInst &Inst, OperandVector &Operands,
       !LinxV5II::isBlockModifier(MII.get(Inst.getOpcode()).TSFlags)) {
     unsigned Direction = 0;
     switch (Inst.getOpcode()) {
+    case LinxV5::BSTART_TLOAD:
     case LinxV5::BSTART_TIMG2COL:
       Direction = 1;
+      break;
+    case LinxV5::BSTART_TSTORE:
+      Direction = 2;
+      break;
+    case LinxV5::BSTART_TMOV:
+      Direction = 3;
       break;
     case LinxV5::BSTART_TMA:
       switch (Inst.getOperand(1).getImm()) {
@@ -4530,7 +4685,12 @@ void LinxV5AsmParser::emitToStreamer(MCStreamer &S, const MCInst &Inst) {
   MCInst CInst;
   bool Res =
       llvm::LinxV5::tryCompressInst(CInst, Inst, getSTI(), S.getContext());
-  S.emitInstruction((Res ? CInst : Inst), getSTI());
+  MCInst Emitted = Res ? CInst : Inst;
+  // Canonicalize every direct or pseudo-expanded B.IOT at the common
+  // streaming boundary. This keeps assembly output and object emission on the
+  // same unambiguous lifetime opcode family.
+  normalizeBIOTLifetimeOpcode(Emitted);
+  S.emitInstruction(Emitted, getSTI());
 }
 
 void LinxV5AsmParser::emitBStartWithTarget(MCInst &Inst, SMLoc IDLoc,
@@ -4791,11 +4951,9 @@ bool LinxV5AsmParser::processInstruction(MCInst &Inst, SMLoc IDLoc,
   Inst.setLoc(IDLoc);
   const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
   uint64_t TSFlags = Desc.TSFlags;
-  if (Inst.getOpcode() == LinxV5::BSTART_CUBE) {
-    assert(Inst.getNumOperands() > 1 && Inst.getOperand(1).isImm() &&
-           "BSTART.CUBE must carry a TileOP selector");
-    ActiveCubeTileOp = Inst.getOperand(1).getImm();
-  } else if (isTileBSTART(Inst) || LinxV5II::isBSTART(TSFlags) ||
+  if (Optional<unsigned> CubeTileOp = getCubeTileOp(Inst)) {
+    ActiveCubeTileOp = *CubeTileOp;
+  } else if (isTileBSTART(Inst, TSFlags) || LinxV5II::isBSTART(TSFlags) ||
              isBSTOP(Inst)) {
     ActiveCubeTileOp = -1;
   }

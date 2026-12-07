@@ -34,13 +34,6 @@ def linxv5_mcall   : SDNode<"LinxV5ISD::MCALL", SDT_LinxV5Call, [SDNPHasChain, S
 //       (4)Tile Element Type-A, (5)Tile Element Type-B, (6)Tile Output Size
 //       (7)TileSrc0, (8)TileSrc1, (9)....
 def linxv5_blk_matmul   : SDNode<"LinxV5ISD::BLK_MATMUL", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_blk_matmul_masked : SDNode<"LinxV5ISD::BLK_MATMUL_MASKED", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_tadd_masked : SDNode<"LinxV5ISD::EW_TADD_MASKED", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_tsub_masked : SDNode<"LinxV5ISD::EW_TSUB_MASKED", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_tbinary_gpr_masked : SDNode<"LinxV5ISD::EW_TBINARY_GPR_MASKED", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_tcmp : SDNode<"LinxV5ISD::EW_TCMP", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_tsel : SDNode<"LinxV5ISD::EW_TSEL", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_texpands : SDNode<"LinxV5ISD::EW_TEXPANDS", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
 def linxv5_blk_matmul_ac   : SDNode<"LinxV5ISD::BLK_MATMUL_AC", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
 
 // Format of Template Block MX Instruction:
@@ -56,6 +49,9 @@ def linxv5_blk_matmulmxb_ac  : SDNode<"LinxV5ISD::BLK_MATMULMXB_AC", SDT_LinxV5C
 def linxv5_blk_tload : SDNode<"LinxV5ISD::BLK_TLOAD", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
 
 def linxv5_blk_acccvt : SDNode<"LinxV5ISD::BLK_ACCCVT", SDT_LinxV5Call, [SDNPHasChain]>;
+
+def linxv5_sync_core : SDNode<"LinxV5ISD::SYNC_CORE", SDTNone,
+                              [SDNPHasChain]>;
 
 def DstRWithArrowAsmOperand : AsmOperandClass {
   let Name = "DstRWithArrow";
@@ -207,7 +203,11 @@ def ShamtImm : Operand<i64>, ImmLeaf<i64, [{return isUInt<5>(Imm);}]> {
 }
 
 class ALUrr_Base<bits<3> Func, LinxV5InstOpcode opc, LinxV5InstType type, RegWithSrcRType SrcROp, string opcstr> :
-    LinxV5Inst_B<SrcROp.Type, Func, type, opc, (outs DstRWithArrow:$DstR), (ins GPRSrc:$SrcL, SrcROp:$SrcR, ShamtImm:$Imm5), opcstr>;
+    // Binary ALU selectors differ from AGU/compare: sw=0, uw=1,
+    // negate/not=2, unmodified=3. Keep parser operand kinds shared.
+    LinxV5Inst_B<!and(!add(SrcROp.Type, 3), 3), Func, type, opc,
+                 (outs DstRWithArrow:$DstR),
+                 (ins GPRSrc:$SrcL, SrcROp:$SrcR, ShamtImm:$Imm5), opcstr>;
 
 class ALUrrZ5_Base<bits<3> Func, LinxV5InstOpcode opc, RegWithSrcRType SrcROp, string opcstr, LinxV5InstType type> :
 LinxV5Inst_B_Z5<SrcROp.Type, Func, type, opc, (outs DstRWithArrow:$DstR), (ins GPRSrc:$SrcL, SrcROp:$SrcR), opcstr>;
@@ -345,8 +345,6 @@ class FMAX_Base<bits<3> Func, bits<2> SrcType, string opcstr> :
 multiclass FMAX_RType<bits<3> Func, string opcstr> {
   def _FD : FMAX_Base<Func, 0b00, opcstr # ".fd">;
   def _FS : FMAX_Base<Func, 0b01, opcstr # ".fs">;
-  def _FH : FMAX_Base<Func, 0b10, opcstr # ".fh">;
-  def _FB : FMAX_Base<Func, 0b11, opcstr # ".fb">;
 }
 }
 
@@ -477,6 +475,29 @@ multiclass Load_Base_With_UnScaled<bits<3> Func, Operand ScaleImm, string opcstr
   def "I_U"  : Load_rri<Func, OPC_Load_Unscaled, simm12, opcstr#"i.u", type> {
     let Format = InstFormat_LoadI_UnScaled;
   }
+}
+
+// Short prefetches have an assigned, non-writing destination field. Emit
+// its canonical zero value and do not expose it in assembly.
+class Prefetch_rr<RegWithSrcRType SrcROp> :
+    LinxV5Inst_B<SrcROp.Type, 0b111, Type_100,
+                 OPC_Load_Register_Offset, (outs),
+                 (ins GPRSrc:$SrcL, SrcROp:$SrcR, ShamtImm:$Imm5), "prf"> {
+  let DstR = 0;
+  let AsmString = "prf\t[$SrcL, $SrcR$Imm5]";
+  let hasSideEffects = 1;
+}
+
+def PRF : Prefetch_rr<SrcRNONE>;
+def PRF_SW : Prefetch_rr<SrcRSW>;
+def PRF_UW : Prefetch_rr<SrcRUW>;
+
+def PRFI_U : LinxV5Inst_E<Type_100, OPC_Load_Unscaled, 0b111,
+                          (outs), (ins GPRSrc:$SrcL, simm12:$Imm12),
+                          "prfi.u"> {
+  let DstR = 0;
+  let AsmString = "prfi.u\t[$SrcL, $Imm12]";
+  let hasSideEffects = 1;
 }
 
 def LB : Load_rrr<0b000, OPC_Load_Register_Offset, SrcRNONE, "lb", Type_100>;
@@ -728,37 +749,21 @@ class Float_3Src_Two<bits<3> Func, bits<2> SrcType, string opcstr> :
 
 def FADD_FD : Float_3Src_Two<0b000, 0b00, "fadd.fd">;
 def FADD_FS : Float_3Src_Two<0b000, 0b01, "fadd.fs">;
-def FADD_FH : Float_3Src_Two<0b000, 0b10, "fadd.fh">;
-def FADD_FB : Float_3Src_Two<0b000, 0b11, "fadd.fb">;
 def FSUB_FD : Float_3Src_Two<0b001, 0b00, "fsub.fd">;
 def FSUB_FS : Float_3Src_Two<0b001, 0b01, "fsub.fs">;
-def FSUB_FH : Float_3Src_Two<0b001, 0b10, "fsub.fh">;
-def FSUB_FB : Float_3Src_Two<0b001, 0b11, "fsub.fb">;
 def FMUL_FD : Float_3Src_Two<0b010, 0b00, "fmul.fd">;
 def FMUL_FS : Float_3Src_Two<0b010, 0b01, "fmul.fs">;
-def FMUL_FH : Float_3Src_Two<0b010, 0b10, "fmul.fh">;
-def FMUL_FB : Float_3Src_Two<0b010, 0b11, "fmul.fb">;
 def FDIV_FD : Float_3Src_Two<0b011, 0b00, "fdiv.fd">;
 def FDIV_FS : Float_3Src_Two<0b011, 0b01, "fdiv.fs">;
-def FDIV_FH : Float_3Src_Two<0b011, 0b10, "fdiv.fh">;
-def FDIV_FB : Float_3Src_Two<0b011, 0b11, "fdiv.fb">;
 
 def FMADD_FD : Float_3Src_Base<0b100, 0b00, "fmadd.fd">;
 def FMADD_FS : Float_3Src_Base<0b100, 0b01, "fmadd.fs">;
-def FMADD_FH : Float_3Src_Base<0b100, 0b10, "fmadd.fh">;
-def FMADD_FB : Float_3Src_Base<0b100, 0b11, "fmadd.fb">;
 def FMSUB_FD : Float_3Src_Base<0b101, 0b00, "fmsub.fd">;
 def FMSUB_FS : Float_3Src_Base<0b101, 0b01, "fmsub.fs">;
-def FMSUB_FH : Float_3Src_Base<0b101, 0b10, "fmsub.fh">;
-def FMSUB_FB : Float_3Src_Base<0b101, 0b11, "fmsub.fb">;
 def FNMADD_FD: Float_3Src_Base<0b110, 0b00, "fnmadd.fd">;
 def FNMADD_FS: Float_3Src_Base<0b110, 0b01, "fnmadd.fs">;
-def FNMADD_FH: Float_3Src_Base<0b110, 0b10, "fnmadd.fh">;
-def FNMADD_FB: Float_3Src_Base<0b110, 0b11, "fnmadd.fb">;
 def FNMSUB_FD: Float_3Src_Base<0b111, 0b00, "fnmsub.fd">;
 def FNMSUB_FS: Float_3Src_Base<0b111, 0b01, "fnmsub.fs">;
-def FNMSUB_FH: Float_3Src_Base<0b111, 0b10, "fnmsub.fh">;
-def FNMSUB_FB: Float_3Src_Base<0b111, 0b11, "fnmsub.fb">;
 
 let Format = InstFormatFP in
 class Float_2Src_Compare<bits<3> Func, bits<2> SrcType, string opcstr> :
@@ -778,41 +783,26 @@ class Float_2Src_Compare_S<bits<3> Func, bits<2> SrcType, string opcstr> :
 
 def FEQ_FD: Float_2Src_Compare<0b000, 0b00, "feq.fd">;
 def FEQ_FS: Float_2Src_Compare<0b000, 0b01, "feq.fs">;
-def FEQ_FH: Float_2Src_Compare<0b000, 0b10, "feq.fh">;
-def FEQ_FB: Float_2Src_Compare<0b000, 0b11, "feq.fb">;
 def FNE_FD: Float_2Src_Compare<0b001, 0b00, "fne.fd">;
 def FNE_FS: Float_2Src_Compare<0b001, 0b01, "fne.fs">;
-def FNE_FH: Float_2Src_Compare<0b001, 0b10, "fne.fh">;
-def FNE_FB: Float_2Src_Compare<0b001, 0b11, "fne.fb">;
 def FLT_FD: Float_2Src_Compare<0b010, 0b00, "flt.fd">;
 def FLT_FS: Float_2Src_Compare<0b010, 0b01, "flt.fs">;
-def FLT_FH: Float_2Src_Compare<0b010, 0b10, "flt.fh">;
-def FLT_FB: Float_2Src_Compare<0b010, 0b11, "flt.fb">;
 def FGE_FD: Float_2Src_Compare<0b011, 0b00, "fge.fd">;
 def FGE_FS: Float_2Src_Compare<0b011, 0b01, "fge.fs">;
-def FGE_FH: Float_2Src_Compare<0b011, 0b10, "fge.fh">;
-def FGE_FB: Float_2Src_Compare<0b011, 0b11, "fge.fb">;
 
 def FEQS_FD: Float_2Src_Compare_S<0b000, 0b00, "feqs.fd">;
 def FEQS_FS: Float_2Src_Compare_S<0b000, 0b01, "feqs.fs">;
-def FEQS_FH: Float_2Src_Compare_S<0b000, 0b10, "feqs.fh">;
-def FEQS_FB: Float_2Src_Compare_S<0b000, 0b11, "feqs.fb">;
 def FNES_FD: Float_2Src_Compare_S<0b001, 0b00, "fnes.fd">;
 def FNES_FS: Float_2Src_Compare_S<0b001, 0b01, "fnes.fs">;
-def FNES_FH: Float_2Src_Compare_S<0b001, 0b10, "fnes.fh">;
-def FNES_FB: Float_2Src_Compare_S<0b001, 0b11, "fnes.fb">;
 def FLTS_FD: Float_2Src_Compare_S<0b010, 0b00, "flts.fd">;
 def FLTS_FS: Float_2Src_Compare_S<0b010, 0b01, "flts.fs">;
-def FLTS_FH: Float_2Src_Compare_S<0b010, 0b10, "flts.fh">;
-def FLTS_FB: Float_2Src_Compare_S<0b010, 0b11, "flts.fb">;
 def FGES_FD: Float_2Src_Compare_S<0b011, 0b00, "fges.fd">;
 def FGES_FS: Float_2Src_Compare_S<0b011, 0b01, "fges.fs">;
-def FGES_FH: Float_2Src_Compare_S<0b011, 0b10, "fges.fh">;
-def FGES_FB: Float_2Src_Compare_S<0b011, 0b11, "fges.fb">;
 
 let Format = InstFormatFP in
 class fALGO_Base<bits<3> Func, bits<2> SrcType, string opcstr>
     : LinxV5Inst_A<SrcType, Func, Type_101, OPC_FloatAlgorithm, (outs DstRWithArrow:$DstR), (ins GPRSrc:$SrcL), ""> {
+  let PE = PET_FP;
   let SrcD = 0b00000;
   let SrcR = 0b00000;
   let AsmString = opcstr # "\t$SrcL, $DstR";
@@ -821,13 +811,13 @@ class fALGO_Base<bits<3> Func, bits<2> SrcType, string opcstr>
 multiclass fALGO<bits<3> Func, string opcstr> {
 def _FD : fALGO_Base<Func, 0b00, opcstr # ".fd">;
 def _FS : fALGO_Base<Func, 0b01, opcstr # ".fs">;
-def _FH : fALGO_Base<Func, 0b10, opcstr # ".fh">;
-def _FB : fALGO_Base<Func, 0b11, opcstr # ".fb">;
 }
 
 defm FABS   : fALGO<0b000, "fabs">;
+let hasSideEffects = 1, isConvergent = 1, isNotDuplicable = 1 in
 defm FSQRT  : fALGO<0b001, "fsqrt">;
 defm FRECIP : fALGO<0b010, "frecip">;
+let hasSideEffects = 1, isConvergent = 1, isNotDuplicable = 1 in
 defm FEXP : fALGO<0b011, "fexp">;
 
 //===------------------------------------- End Linx040 Floating-point Operation Define -----------------------------===//
@@ -1314,6 +1304,10 @@ def BSTART_STD_WITHOUT_TARGET_32_RET : BSTART_WITHOUT_TARGET_32<0b111, 0b00000, 
 def BSTART_STD_WITHOUT_TARGET_32_IND : BSTART_WITHOUT_TARGET_32<0b101, 0b00000, ".STD ", "IND">;
 def BSTART_STD_WITHOUT_TARGET_32_ICALL : BSTART_WITHOUT_TARGET_32<0b110, 0b00000, ".STD ", "ICALL">;
 def BSTART_AUX_WITHOUT_TARGET_32_FALL : BSTART_WITHOUT_TARGET_32<0b001, 0b00001, ".AUX ", "FALL">;
+// Explicit 32-bit header reserved for the SYNC.CORE envelope.  It has the
+// same architectural encoding as BSTART.SYS FALL but is intentionally not
+// compressed by the MC layer.
+def BSTART_AUX_WITHOUT_TARGET_32_FALL_SYNC : BSTART_WITHOUT_TARGET_32<0b001, 0b00001, ".SYS ", "FALL">;
 def BSTART_AUX_WITHOUT_TARGET_32_RET : BSTART_WITHOUT_TARGET_32<0b111, 0b00001, ".AUX ", "RET">;
 def BSTART_AUX_WITHOUT_TARGET_32_IND : BSTART_WITHOUT_TARGET_32<0b101, 0b00001, ".AUX ", "IND">;
 def BSTART_AUX_WITHOUT_TARGET_32_ICALL : BSTART_WITHOUT_TARGET_32<0b110, 0b00001, ".AUX ", "ICALL">;
@@ -1556,13 +1550,103 @@ class Tile_DataType_FixedOp<bits<5> Opcode, bits<5> FixedTileOP,
   let AsmString = "BSTART" # HeadType # "\t$DataType";
 }
 
+class Tile_DataType_CubeFixedOp<bits<5> Opcode, bits<7> FixedTileOP,
+                               string HeadType, dag ins> : LinxV5InstBase {
+  let Format = InstFormat_BSTART_WITHOUT_TARGET_32;
+  field bits<32> SoftFail = 0;
+  field bits<32> Inst;
+  let Size = 4;
+
+  bits<5> DataType;
+
+  let OutOperandList = (outs );
+  let InOperandList = ins;
+
+  let Inst{31-27} = DataType;
+  let Inst{26-20} = FixedTileOP;
+  let Inst{19-15} = Opcode;
+  let Inst{14-12} = 0b001;
+  let Inst{11-7} = 0b00011;
+  let Inst{6-4} = 0b000;
+  let Inst{3-1} = 0b000;
+  let Inst{0} = 0b1;
+
+  let AsmString = "BSTART" # HeadType # "\t$DataType";
+}
+
 def BSTART_TMA : Tile_DataType_NoMode<0b00010, ".TLSU", (ins BstartDataType:$DataType, TileOPTMA:$TileOP)>;
 // PTO 0.58.6 (BSTART.TIMG2COL.asl): TIMG2COL is a standalone TLSU Function
 // 28 carrier whose canonical spelling is "BSTART.TIMG2COL DataType". The
 // generic .TLSU form "BSTART.TLSU TIMG2COL, DataType" encodes identically.
 def BSTART_TIMG2COL : Tile_DataType_FixedOp<0b00010, 28, ".TIMG2COL",
                                              (ins BstartDataType:$DataType)>;
+def BSTART_TLOAD : Tile_DataType_FixedOp<0b00010, 0, ".TLOAD",
+                                          (ins BstartDataType:$DataType)>;
+def BSTART_TSTORE : Tile_DataType_FixedOp<0b00010, 1, ".TSTORE",
+                                           (ins BstartDataType:$DataType)>;
+def BSTART_TMOV : Tile_DataType_FixedOp<0b00010, 2, ".TMOV",
+                                         (ins BstartDataType:$DataType)>;
+def BSTART_TPREFETCH : Tile_DataType_FixedOp<0b00010, 3, ".TPREFETCH",
+                                              (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER : Tile_DataType_FixedOp<0b00010, 4, ".MGATHER",
+                                            (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER : Tile_DataType_FixedOp<0b00010, 5, ".MSCATTER",
+                                             (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_MASK : Tile_DataType_FixedOp<0b00010, 6, ".MGATHER.MASK",
+                                                 (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER_MASK : Tile_DataType_FixedOp<0b00010, 7, ".MSCATTER.MASK",
+                                                  (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_CAS : Tile_DataType_FixedOp<0b00010, 8, ".MGATHER.CAS",
+                                               (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_EXCH : Tile_DataType_FixedOp<0b00010, 9, ".MGATHER.EXCH",
+                                                (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_MAX : Tile_DataType_FixedOp<0b00010, 10, ".MGATHER.MAX",
+                                               (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_MIN : Tile_DataType_FixedOp<0b00010, 11, ".MGATHER.MIN",
+                                               (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_ADD : Tile_DataType_FixedOp<0b00010, 12, ".MGATHER.ADD",
+                                               (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_INC : Tile_DataType_FixedOp<0b00010, 14, ".MGATHER.INC",
+                                               (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_DEC : Tile_DataType_FixedOp<0b00010, 15, ".MGATHER.DEC",
+                                               (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_AND : Tile_DataType_FixedOp<0b00010, 16, ".MGATHER.AND",
+                                               (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_OR : Tile_DataType_FixedOp<0b00010, 17, ".MGATHER.OR",
+                                              (ins BstartDataType:$DataType)>;
+def BSTART_MGATHER_XOR : Tile_DataType_FixedOp<0b00010, 18, ".MGATHER.XOR",
+                                               (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER_MAX : Tile_DataType_FixedOp<0b00010, 19, ".MSCATTER.MAX",
+                                                (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER_MIN : Tile_DataType_FixedOp<0b00010, 20, ".MSCATTER.MIN",
+                                                (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER_ADD : Tile_DataType_FixedOp<0b00010, 21, ".MSCATTER.ADD",
+                                                (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER_INC : Tile_DataType_FixedOp<0b00010, 22, ".MSCATTER.INC",
+                                                (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER_DEC : Tile_DataType_FixedOp<0b00010, 23, ".MSCATTER.DEC",
+                                                (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER_AND : Tile_DataType_FixedOp<0b00010, 24, ".MSCATTER.AND",
+                                                (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER_OR : Tile_DataType_FixedOp<0b00010, 25, ".MSCATTER.OR",
+                                               (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER_XOR : Tile_DataType_FixedOp<0b00010, 26, ".MSCATTER.XOR",
+                                                (ins BstartDataType:$DataType)>;
+def BSTART_MSCATTER_POPC : Tile_DataType_FixedOp<0b00010, 27, ".MSCATTER.POPC",
+                                                 (ins BstartDataType:$DataType)>;
 def BSTART_CUBE: Tile_DataType_NoMode<0b00110, ".CUBE", (ins BstartDataType:$DataType, TileOPCUBE:$TileOP)>;
+def BSTART_TMATMUL : Tile_DataType_CubeFixedOp<0b00110, 0, ".TMATMUL", (ins BstartDataType:$DataType)>;
+def BSTART_TMATMUL_BIAS : Tile_DataType_CubeFixedOp<0b00110, 1, ".TMATMUL.BIAS", (ins BstartDataType:$DataType)>;
+def BSTART_TMATMUL_ACC : Tile_DataType_CubeFixedOp<0b00110, 2, ".TMATMUL.ACC", (ins BstartDataType:$DataType)>;
+def BSTART_TMATMULMX : Tile_DataType_CubeFixedOp<0b00110, 4, ".TMATMULMX", (ins BstartDataType:$DataType)>;
+def BSTART_TMATMULMX_BIAS : Tile_DataType_CubeFixedOp<0b00110, 5, ".TMATMULMX.BIAS", (ins BstartDataType:$DataType)>;
+def BSTART_TMATMULMX_ACC : Tile_DataType_CubeFixedOp<0b00110, 6, ".TMATMULMX.ACC", (ins BstartDataType:$DataType)>;
+def BSTART_TGEMV : Tile_DataType_CubeFixedOp<0b00110, 16, ".TGEMV", (ins BstartDataType:$DataType)>;
+def BSTART_TGEMV_BIAS : Tile_DataType_CubeFixedOp<0b00110, 17, ".TGEMV.BIAS", (ins BstartDataType:$DataType)>;
+def BSTART_TGEMV_ACC : Tile_DataType_CubeFixedOp<0b00110, 18, ".TGEMV.ACC", (ins BstartDataType:$DataType)>;
+def BSTART_TGEMVMX : Tile_DataType_CubeFixedOp<0b00110, 20, ".TGEMVMX", (ins BstartDataType:$DataType)>;
+def BSTART_TGEMVMX_BIAS : Tile_DataType_CubeFixedOp<0b00110, 21, ".TGEMVMX.BIAS", (ins BstartDataType:$DataType)>;
+def BSTART_TGEMVMX_ACC : Tile_DataType_CubeFixedOp<0b00110, 22, ".TGEMVMX.ACC", (ins BstartDataType:$DataType)>;
 def BSTART_TEPL_NoMode: Tile_DataType_TEPL<0b00011, ".TEPL", (ins BstartDataType:$DataType, TileOPTEPL:$TileOP)>;
 def BSTART_GMOV : Tile_DataType_FixedOp<0b00010, 0b01101, ".GMOV",
                                        (ins BstartDataType:$DataType)>;
@@ -1970,6 +2054,29 @@ def BSTOP : LinxV5InstBase {
   let AsmString = "BSTOP";
 }
 
+// Four-PE rendezvous for the current Core.  The architectural encoding is a
+// fully fixed L32 word and the instruction is only legal as the sole body of
+// a BSTART.SYS FALL ... BSTOP envelope.  LinxV5EmitHeader constructs that
+// envelope for compiler-generated instances.
+def SYNC_CORE : LinxV5InstBase {
+  field bits<32> SoftFail = 0;
+  field bits<32> Inst;
+  let Size = 4;
+  let Inst{31-0} = 0x0330a02b;
+  let OutOperandList = (outs);
+  let InOperandList = (ins);
+  let AsmString = "sync.core";
+  let PE = PET_SYS;
+  let hasSideEffects = 1;
+  // The SelectionDAG chain carries the ordering edge; marking this patterned
+  // no-operand instruction as a load/store conflicts with its SDNode shape.
+  let mayLoad = 0;
+  let mayStore = 0;
+  let isNotDuplicable = 1;
+  let isConvergent = 1;
+  let Pattern = [(linxv5_sync_core)];
+}
+
 def XB : BlockModifierBase {
   field bits<32> SoftFail = 0;
   field bits<32> Inst;
@@ -2092,7 +2199,7 @@ def C_ADDPC : LinxV5InstBase {
   bits<5> imm6;
 
   let OutOperandList = (outs );
-  let InOperandList = (ins uimm6_lsb0:$imm6);
+  let InOperandList = (ins SetRetImm:$imm6);
 
   let Inst{15-11} = 0b01010;
   let Inst{10-6} = imm6;
@@ -2185,7 +2292,7 @@ def : InstAlias<"B.DATR $DataLayout, $SrcType, $PadValue, $RMode", (BDATR BArgFo
 //def : InstAlias<"BSTART.TEPL $TileOP, $Mode", (BSTART_TEPL 31, TileOPTEPL:$TileOP, TEPLMode:$Mode), 1>;
 
 def : InstAlias<"setret\t$imm20", (ADDPC uimm21_lsb0:$imm20), 0>;
-def : InstAlias<"c.setret\t$imm6", (C_ADDPC uimm6_lsb0:$imm6), 0>;
+def : InstAlias<"c.setret\t$imm6", (C_ADDPC SetRetImm:$imm6), 0>;
 def : InstAlias<"C.BSTART $BrType", (BSTART_STD_WITHOUT_TARGET_16 BStartWithoutTargetBrType:$BrType), 0>;
 def : InstAlias<"BSTART DIRECT, $Src", (BSTART_STD_WITH_TARGET_25_DIRECT simm26_lsb0_bnext:$Src), 0>;
 def : InstAlias<"BSTART CALL, $Src", (BSTART_STD_WITH_TARGET_25_DIRECT simm26_lsb0_bnext:$Src), 0>;
@@ -2231,7 +2338,7 @@ def : InstAlias<"C.BSTART.SYS $BrType", (BSTART_AUX_WITHOUT_TARGET_16 BStartWith
 
 //bstart.sys
 def : InstAlias<"BSTART.SYS", (BSTART_AUX_WITHOUT_TARGET_32_FALL), 0>;
-def : InstAlias<"BSTART.SYS FALL", (BSTART_AUX_WITHOUT_TARGET_32_FALL), 0>;
+def : InstAlias<"BSTART.SYS FALL", (BSTART_AUX_WITHOUT_TARGET_32_FALL_SYNC), 0>;
 def : InstAlias<"BSTART.SYS FALL, $Src", (BSTART_AUX_WITH_FIXUP_17_FALL simm18_lsb0_bnext:$Src), 0>;
 
 //hl.bstart
@@ -2260,11 +2367,19 @@ def MSET:     TMPL_MEM<0b001, "MSET">;
 
 let hasSideEffects = 1 in {
 def SSR_GET : LinxV5Inst_E<Type_101, OPC_SSR_Access, 0b000, (outs DstRWithArrow:$DstR), (ins uimm12:$Imm12), "ssrget"> {
+  let isConvergent = 1;
+  let isNotDuplicable = 1;
+  let mayLoad = 1;
+  let mayStore = 1;
   let SrcL = 0b00000;
   let AsmString = "ssrget\t$Imm12, $DstR";
 }
 
 def SSR_SET : LinxV5Inst_E<Type_101, OPC_SSR_Access, 0b001, (outs), (ins GPRSrc:$SrcL, uimm12:$Imm12), "ssrset"> {
+  let isConvergent = 1;
+  let isNotDuplicable = 1;
+  let mayLoad = 1;
+  let mayStore = 1;
   let DstR = 0b00000;
   let AsmString = "ssrset\t$SrcL, $Imm12";
 }
@@ -2346,13 +2461,16 @@ class CTRL_BASE<bits<3> Func, bits<12> imm, dag ins, string opcstr, string argst
 class EXECTRL_BASE<bits<12> imm, string opcstr>
     : CTRL_BASE<0b000, imm, (ins GPRSrc:$SrcL), opcstr, "$SrcL">;
 
-def BSE  : EXECTRL_BASE<0, "bse">;
+// BSE can commit an opt-in MSGB message. Preserve it even without a result.
+let hasSideEffects = 1, mayLoad = 1, mayStore = 1,
+    isConvergent = 1, isNotDuplicable = 1, PE = PET_SYS in
+  def BSE : EXECTRL_BASE<0, "bse">;
 def BWE  : EXECTRL_BASE<1, "bwe">;
 def BWI  : EXECTRL_BASE<2, "bwi">;
-let hasSideEffects = 1 in
-def TRAP : EXECTRL_BASE<3, "trap">;
-
-def : Pat<(trap), (TRAP (i64 R0))>;
+let hasSideEffects = 1 in {
+  let PE = PET_SYS in
+  def BWT : EXECTRL_BASE<3, "bwt">;
+}
 
 class FENCE_BASE<dag ins, bit inst, string opcstr, string argstr>
     : LinxV5Inst_F<Type_101, OPC_Execution_Control, 0b010, (outs), ins, opcstr> {
@@ -2394,15 +2512,24 @@ def FenceFlag : Operand<OtherVT> {
   let DecoderMethod = "decodeUImmOperand<4>";
 }
 
+// ACRE has a four-bit field, but only request types 0 and 1 are assigned.
+def ArchitectureEnterType : Operand<i64>, ImmLeaf<i64, [{return isUInt<1>(Imm);}]> {
+  let ParserMatchClass = UImmAsmOperand<1>;
+  let DecoderMethod = "decodeArchitectureEnterType";
+}
+
 let PE = PET_SYS in {
+  let hasSideEffects = 1, mayLoad = 1, mayStore = 1 in {
   def FENCE_D : FENCE_BASE<(ins FenceFlag:$PRED, FenceFlag:$SUCC), 0, "fence.d", "$PRED, $SUCC">;
   def FENCE_I : FENCE_BASE<(ins), 1, "fence.i", ""> {
     let PRED = 0b0000;
     let SUCC = 0b0000;
   }
 
+  } // Fences constrain memory scheduling.
+
   def ACRC : AC_BASE<(ins uimm4:$rType), 0, "acrc", " $rType">;
-  def ACRE : AC_BASE<(ins uimm4:$rType), 1, "acre", " $rType">;
+  def ACRE : AC_BASE<(ins ArchitectureEnterType:$rType), 1, "acre", " $rType">;
   def ASSERT : LinxV5Inst_F<Type_101, OPC_Execution_Control, 0b001, (outs), (ins GPRSrc:$SrcL), "assert"> {
   let Imm12 = 0;
   let Imm5 = 0;
@@ -2438,6 +2565,8 @@ defm BC : CACHE_CTRL_BASE<0b100, "bc">;
 defm IC : CACHE_CTRL_BASE<0b101, "ic">;
 defm DC : DCACHE_CTRL_BASE<0b110, "dc">;
 defm TLB : DCACHE_CTRL_TLB<0b111, "tlb">;
+
+let hasSideEffects = 1, mayLoad = 1, mayStore = 1 in {
 
 class LOAD_RESERVE_BASE<bits<4> width, bits<3> order, string opcstr>
     : LinxV5Inst_B_SYS<width, order, 0b000,
@@ -2523,19 +2652,20 @@ multiclass LOAD_ATOMIC_METHOD<bits<3> func, string opcstr> {
 defm LW : LOAD_ATOMIC_METHOD<0b010, "lw">;
 defm LD : LOAD_ATOMIC_METHOD<0b100, "ld">;
 
-class STORE_ATOMIC_BASE<bits<3> func, bits<4> method, bits<3> order, string opcstr>
-    : LinxV5Inst_B_SYS<method, order, func,
+class STORE_ATOMIC_BASE<bits<3> func, bits<5> method, bits<3> order, string opcstr>
+    : LinxV5Inst_B_SYS<method{3-0}, order, func,
                        (outs),
                        (ins GPRSrc:$SrcL, GPRSrc:$SrcR),
                        opcstr, " [$SrcL], $SrcR"> {
   let DstR = 0b00000;
+  let Inst{31} = method{4};
+  let Inst{30-27} = method{3-0};
+  let Inst{26} = 0;
 }
 
-multiclass STORE_ATOMIC_ORDER<bits<3> func, bits<4> method, string opcstr> {
+multiclass STORE_ATOMIC_ORDER<bits<3> func, bits<5> method, string opcstr> {
   def ""    : STORE_ATOMIC_BASE<func, method, 0b000, opcstr>;
   def _RL   : STORE_ATOMIC_BASE<func, method, 0b001, opcstr # ".rl">;
-  def _F   : STORE_ATOMIC_BASE<func, method, 0b100, opcstr # ".f">;
-  def _RLF   : STORE_ATOMIC_BASE<func, method, 0b101, opcstr # ".rlf">;
 }
 
 multiclass STORE_ATOMIC_METHOD<bits<3> func, string opcstr> {
@@ -2547,10 +2677,15 @@ multiclass STORE_ATOMIC_METHOD<bits<3> func, string opcstr> {
   defm _SMIN : STORE_ATOMIC_ORDER<func, 5, opcstr # ".smin">;
   defm _UMAX : STORE_ATOMIC_ORDER<func, 6, opcstr # ".umax">;
   defm _UMIN : STORE_ATOMIC_ORDER<func, 7, opcstr # ".umin">;
+  defm _SUB  : STORE_ATOMIC_ORDER<func, 8, opcstr # ".sub">;
 }
 
 defm SW : STORE_ATOMIC_METHOD<0b011, "sw">;
 defm SD : STORE_ATOMIC_METHOD<0b101, "sd">;
+defm SB_ADD : STORE_ATOMIC_ORDER<0b011, 16, "sb.add">;
+defm SB_SUB : STORE_ATOMIC_ORDER<0b011, 24, "sb.sub">;
+defm SH_ADD : STORE_ATOMIC_ORDER<0b101, 16, "sh.add">;
+defm SH_SUB : STORE_ATOMIC_ORDER<0b101, 24, "sh.sub">;
 
 class SWAP_BASE<bits<3> func, bits<4> width, bits<3> order, string opcstr>
     : LinxV5Inst_B_SYS<width, order, func,
@@ -2577,6 +2712,50 @@ multiclass  SWAP_WIDTH<bits<3> func, string opcstr> {
 }
 
 defm SWAP : SWAP_WIDTH<0b110, "swap">;
+
+// Short CAS has a third source in [31:27] and only aq/rl ordering bits.
+class CAS_BASE<bits<3> width, bits<2> order, string opcstr>
+    : LinxV5Inst<(outs DstRWithArrow:$DstR),
+                  (ins GPRSrc:$SrcL, GPRSrc:$SrcR, GPRSrc:$SrcD),
+                  opcstr, "[$SrcL], $SrcR, $SrcD, $DstR"> {
+  bits<5> SrcL;
+  bits<5> SrcR;
+  bits<5> SrcD;
+  bits<5> DstR;
+  let Inst{31-27} = SrcD;
+  let Inst{26-25} = order;
+  let Inst{24-20} = SrcR;
+  let Inst{19-15} = SrcL;
+  let Inst{14-12} = width;
+  let Inst{11-7} = DstR;
+  let Inst{6-0} = 0b0011011;
+  let PE = PET_SYS;
+}
+
+multiclass CAS_ORDER<bits<3> width, string opcstr> {
+  def "" : CAS_BASE<width, 0b00, opcstr>;
+  def _AQ : CAS_BASE<width, 0b10, opcstr # ".aq">;
+  def _RL : CAS_BASE<width, 0b01, opcstr # ".rl">;
+  def _AQRL : CAS_BASE<width, 0b11, opcstr # ".aqrl">;
+}
+
+defm CASB : CAS_ORDER<0, "casb">;
+defm CASH : CAS_ORDER<1, "cash">;
+defm CASW : CAS_ORDER<2, "casw">;
+defm CASD : CAS_ORDER<3, "casd">;
+
+def DMA : LinxV5Inst<(outs), (ins GPRSrc:$SrcL, GPRSrc:$SrcR),
+                      "dma", "[$SrcL], $SrcR"> {
+  bits<5> SrcL;
+  bits<5> SrcR;
+  let Inst{31-25} = 0;
+  let Inst{24-20} = SrcR;
+  let Inst{19-15} = SrcL;
+  let Inst{14-0} = 0x700b;
+  let PE = PET_SYS;
+}
+
+} // Scalar AMO side effects.
 
 // ===---------------------- DAG ISel Patterns ------------------------===
 
@@ -2862,7 +3041,6 @@ class PatRRVT<ValueType VT, SDPatternOperator N, Instruction I> :
 multiclass fPatRR<SDPatternOperator N, string I> {
   def : PatRRVT<f64, N, !cast<Instruction>(I # _FD)>;
   def : PatRRVT<f32, N, !cast<Instruction>(I # _FS)>;
-  def : PatRRVT<f16, N, !cast<Instruction>(I # _FH)>;
 }
 
 let Predicates = [isScalar, hasFloat, useDAGISel] in {
@@ -2878,7 +3056,6 @@ class fPatNEG<ValueType VT, Instruction I> :
 let Predicates = [isScalar, hasFloat, useDAGISel] in {
 def : fPatNEG<f64, FSUB_FD>;
 def : fPatNEG<f32, FSUB_FS>;
-def : fPatNEG<f16, FSUB_FH>;
 }
 
 // TODO: the operand sequence of FMADD_* is not same as fmadd.*
@@ -2888,7 +3065,6 @@ class fPatMACC<ValueType VT, SDPatternOperator N, Instruction I> :
 multiclass fPatMACC<SDPatternOperator N, string I> {
   def : fPatMACC<f64, N, !cast<Instruction>(I # _FD)>;
   def : fPatMACC<f32, N, !cast<Instruction>(I # _FS)>;
-  def : fPatMACC<f16, N, !cast<Instruction>(I # _FH)>;
 }
 
 let Predicates = [isScalar, hasFloat, useDAGISel] in {
@@ -3049,7 +3225,7 @@ def SharedTIDAsmOperand : AsmOperandClass {
   let ParserMethod = "parseSharedTID";
   let RenderMethod = "addImmOperands";
 }
-def SharedTIDOp : Operand<i64>, ImmLeaf<i64, [{return isUInt<6>(Imm);}]> {
+def SharedTIDOp : Operand<i64>, ImmLeaf<i64, [{return isUInt<7>(Imm);}]> {
   let ParserMatchClass = SharedTIDAsmOperand;
   let PrintMethod = "printSharedTID";
   let EncoderMethod = "getImmOpValueSharedTID";
@@ -3068,13 +3244,14 @@ def SharedTIDWithArrowOp : Operand<i64>, ImmLeaf<i64, [{return isUInt<6>(Imm);}]
   let EncoderMethod = "getImmOpValueSharedTID";
 }
 def SharedRegOp : RegisterOperand<Shared_ABS>;
+def SharedSrcRegOp : RegisterOperand<Shared_SRC>;
 class B_IOT_Base<bits<3> Func, dag outs, dag ins, string opcodestr="", string argstr="">
     : LinxV5Inst<outs, ins, opcodestr, argstr> {
 let Format = InstFormatBlockModifier;
 
   let Size = 4;
   let isDisassembleOnly = 0;
-  // v5 encoding (replaces v4):
+  // v5 encoding with source lifetime markers:
   //   [31:26] SrcTile1 (6b), [25:20] SrcTile0 (6b), [19] last,
   //   [18:15] SizeCode (4b), [14:12] Func (3b), [11:9] PEMode (3b),
   //   [8:7] DstTile (2b: T/U/M/N), [6:4]/[3:1] fixed, [0] fixed 1.
@@ -3083,8 +3260,11 @@ let Format = InstFormatBlockModifier;
   // reserved) and [11:9] carries the 3-bit PEMode expanded to a 4-PE mask.
   // The TSize operand drives the SizeCode field; the PE_MASK operand drives
   // the PEMode field (the PE_MASK encoder converts a 4-bit mask to PEMode).
-  // v5 replaces v4 Group bit[19] with last, size imm4[18:15] with SizeCode,
-  // and deletes source reuse (S0R/S1R bit{6}). acc is not encoded in B.IOT.
+  // v5 replaces v4 Group bit[19] with last and size imm4[18:15] with SizeCode.
+  // PTO issue #340 restores source lifetime: two-source Func encodes
+  // {Src0Reuse, Src1Reuse} as 010=last/last, 011=reuse/last, 111=last/reuse,
+  // 100=reuse/reuse, and one-source Func=101 uses bit 26 (SrcTile1[0]) as
+  // 0=reuse, 1=last. acc is not encoded in B.IOT.
   // The GroupOp operand is reused for the last flag (its semantics: ", last").
   bits<4> TSize;      // SizeCode value 0..12 (13..15 reserved)
   bits<3> PE_MASK;    // PEMode value (encoder maps a 4-bit mask to the 3-bit mode)
@@ -3302,7 +3482,8 @@ def B_IOT_TileSize_Op : Operand<i64>, ImmLeaf<i64, [{return isUInt<4>(Imm) && Im
 // source; 1..12 selects a Shared destination capacity (128B..256KB per PE).
 //   source:      B.IOS S12, mask=1111
 //   destination: B.IOS mask=0011, ->S12<128B>
-// Encoding (ADR 0097): [31:28]=0, [27:26]=0, [25:20]=SharedTID, [19]=0,
+// Encoding: [31:28]=0, [27]=0, [26]=source last-use, [25:20]=SharedTID,
+// [19]=0,
 //           [18:15]=SizeCode (4b), [14:12]=funct3=001, [11:9]=PEMode (3b),
 //           [8:7]=00, [6:0]=0x13. match=0x00001013, mask=0xf00871ff.
 class B_IOS_Base<bits<3> Role, dag outs, dag ins, string argstr="">
@@ -3311,13 +3492,15 @@ class B_IOS_Base<bits<3> Role, dag outs, dag ins, string argstr="">
   let Size = 4;
   let isDisassembleOnly = 0;
 
-  bits<6> SharedTID;
+  // Synthetic operand bit 6 is the lifetime bit; bits 5:0 are the ID.
+  bits<7> SharedTID;
   bits<4> TSize;      // SizeCode value 0..12 (13..15 reserved); 0 = source
   bits<3> PE_MASK;    // PEMode value (encoder maps a 4-bit mask to the 3-bit mode)
 
   let Inst{31-28} = 0b0000;
-  let Inst{27-26} = 0b00;
-  let Inst{25-20} = SharedTID;
+  let Inst{27} = 0b0;
+  let Inst{26} = SharedTID{6};
+  let Inst{25-20} = SharedTID{5-0};
   let Inst{19} = 0b0;
   let Inst{18-15} = TSize;   // SizeCode field
   let Inst{14-12} = Role;
@@ -3340,7 +3523,7 @@ def B_IOS : B_IOS_Base<0b001, (outs),
 }
 // Source input: "B.IOS S17, mask=1111" (TSize defaults to 0).
 def : InstAlias<"B.IOS\t$SharedTID, $PE_MASK",
-    (B_IOS SharedTIDWithArrowOp:$SharedTID, PE_MASK_Op:$PE_MASK, 0), 0>;
+    (B_IOS SharedTIDOp:$SharedTID, PE_MASK_Op:$PE_MASK, 0), 0>;
 // Destination input: "B.IOS mask=0011, ->S12<128B>". Must use the B.IOS
 // SizeCode operand (1..12); both Local B.IOT and Shared B.IOS use the active
 // 0.58.4 destination range.
@@ -3367,12 +3550,16 @@ def : InstAlias<"B.IOT\t$PE_MASK, $TSize, $Last, $DstTile",
     (B_IOT_NoSrc_Dst TILE_DstWithArrow:$DstTile, PE_MASK_Op:$PE_MASK,
                      B_IOT_TSize_Op:$TSize, GroupOp:$Last), 0>;
 
-def B_IOT_OneSrc_Dst: B_IOT_Base<0b101, (outs TILE_DstWithArrow:$DstTile),
+class B_IOT_OneSrc_Dst_Base<bits<1> LastUse>: B_IOT_Base<0b101, (outs TILE_DstWithArrow:$DstTile),
         (ins PE_MASK_Op:$PE_MASK, B_IOT_TileSize_Op:$TSize, GroupOp:$Last, TILE_Src_Reg:$SrcTile0)> {
-  let SrcTile1 = 0;
+  let SrcTile1{5-1} = 0;
+  let SrcTile1{0} = LastUse;
   let Format = InstFormat_STACK_SIZE;
   let AsmString = "B.IOT" # "\t$SrcTile0, ${PE_MASK}${Last}, $DstTile$TSize";
 }
+def B_IOT_OneSrc_Dst: B_IOT_OneSrc_Dst_Base<1>;
+let isCodeGenOnly = 1 in
+def B_IOT_OneSrc_Dst_Reuse: B_IOT_OneSrc_Dst_Base<0>;
 def : InstAlias<"B.IOT\t$SrcTile0, $PE_MASK, $TSize, $DstTile",
     (B_IOT_OneSrc_Dst TILE_DstWithArrow:$DstTile, PE_MASK_Op:$PE_MASK,
                       B_IOT_TSize_Op:$TSize, 0, TILE_Src_Reg:$SrcTile0), 0>;
@@ -3381,10 +3568,16 @@ def : InstAlias<"B.IOT\t$SrcTile0, $PE_MASK, $DstTile$TSize",
                       B_IOT_TileSize_Op:$TSize, 0,
                       TILE_Src_Reg:$SrcTile0), 0>;
 
-def B_IOT_TwoSrc_Dst: B_IOT_Base<0b100, (outs TILE_DstWithArrow:$DstTile),
+class B_IOT_TwoSrc_Dst_Base<bits<3> Func>: B_IOT_Base<Func, (outs TILE_DstWithArrow:$DstTile),
         (ins PE_MASK_Op:$PE_MASK, B_IOT_TileSize_Op:$TSize, GroupOp:$Last, TILE_Src_Reg:$SrcTile0, TILE_Src_Reg:$SrcTile1)> {
   let Format = InstFormat_STACK_SIZE;
   let AsmString = "B.IOT" # "\t$SrcTile0, $SrcTile1, ${PE_MASK}${Last}, $DstTile$TSize";
+}
+def B_IOT_TwoSrc_Dst: B_IOT_TwoSrc_Dst_Base<0b010>;
+let isCodeGenOnly = 1 in {
+def B_IOT_TwoSrc_Dst_Reuse0: B_IOT_TwoSrc_Dst_Base<0b011>;
+def B_IOT_TwoSrc_Dst_Reuse1: B_IOT_TwoSrc_Dst_Base<0b111>;
+def B_IOT_TwoSrc_Dst_ReuseBoth: B_IOT_TwoSrc_Dst_Base<0b100>;
 }
 def : InstAlias<"B.IOT\t$SrcTile0, $SrcTile1, $PE_MASK, $TSize, $DstTile",
     (B_IOT_TwoSrc_Dst TILE_DstWithArrow:$DstTile, PE_MASK_Op:$PE_MASK,
@@ -3395,13 +3588,16 @@ def : InstAlias<"B.IOT\t$SrcTile0, $SrcTile1, $PE_MASK, $DstTile$TSize",
                       B_IOT_TileSize_Op:$TSize, 0,
                       TILE_Src_Reg:$SrcTile0,
                       TILE_Src_Reg:$SrcTile1), 0>;
-
-def B_IOT_OneSrc_NoDst: B_IOT_Base<0b101, (outs), (ins PE_MASK_Op:$PE_MASK, GroupOp:$Last, TILE_Src_Reg:$SrcTile0)> {
-  let SrcTile1 = 0;
+class B_IOT_OneSrc_NoDst_Base<bits<1> LastUse>: B_IOT_Base<0b101, (outs), (ins PE_MASK_Op:$PE_MASK, GroupOp:$Last, TILE_Src_Reg:$SrcTile0)> {
+  let SrcTile1{5-1} = 0;
+  let SrcTile1{0} = LastUse;
   let DstTile = 0b00;
   let TSize = 0;
   let AsmString = "B.IOT" # "\t$SrcTile0, ${PE_MASK}${Last}";
 }
+def B_IOT_OneSrc_NoDst: B_IOT_OneSrc_NoDst_Base<1>;
+let isCodeGenOnly = 1 in
+def B_IOT_OneSrc_NoDst_Reuse: B_IOT_OneSrc_NoDst_Base<0>;
 def : InstAlias<"B.IOT\t$SrcTile0", (B_IOT_OneSrc_NoDst 0b1111, 0, TILE_Src_Reg:$SrcTile0), 0>;
 def : InstAlias<"B.IOT\t$SrcTile0, $PE_MASK",
     (B_IOT_OneSrc_NoDst PE_MASK_Op:$PE_MASK, 0,
@@ -3411,10 +3607,16 @@ def : InstAlias<"B.IOT\t$SrcTile0, $PE_MASK",
 // Local Tiles only). The retired no-src/no-dst TSize-only form is removed;
 // Shared size/mask are carried by B.IOS.
 
-def B_IOT_TwoSrc_NoDst: B_IOT_Base<0b100, (outs), (ins PE_MASK_Op:$PE_MASK, GroupOp:$Last, TILE_Src_Reg:$SrcTile0, TILE_Src_Reg:$SrcTile1)> {
+class B_IOT_TwoSrc_NoDst_Base<bits<3> Func>: B_IOT_Base<Func, (outs), (ins PE_MASK_Op:$PE_MASK, GroupOp:$Last, TILE_Src_Reg:$SrcTile0, TILE_Src_Reg:$SrcTile1)> {
   let DstTile = 0b00;
   let TSize = 0;
   let AsmString = "B.IOT" # "\t$SrcTile0, $SrcTile1, ${PE_MASK}${Last}";
+}
+def B_IOT_TwoSrc_NoDst: B_IOT_TwoSrc_NoDst_Base<0b010>;
+let isCodeGenOnly = 1 in {
+def B_IOT_TwoSrc_NoDst_Reuse0: B_IOT_TwoSrc_NoDst_Base<0b011>;
+def B_IOT_TwoSrc_NoDst_Reuse1: B_IOT_TwoSrc_NoDst_Base<0b111>;
+def B_IOT_TwoSrc_NoDst_ReuseBoth: B_IOT_TwoSrc_NoDst_Base<0b100>;
 }
 def : InstAlias<"B.IOT\t$SrcTile0, $SrcTile1", (B_IOT_TwoSrc_NoDst 0b1111, 0, TILE_Src_Reg:$SrcTile0, TILE_Src_Reg:$SrcTile1), 0>;
 def : InstAlias<"B.IOT\t$SrcTile0, $SrcTile1, $PE_MASK",
@@ -3502,7 +3704,7 @@ def PseudoTCOPYDesc : PseudoMCalllImpl<(outs TILE_DstWithArrow:$DstTile),
     (ins TileSizeWithBracket:$TileSize, TILE_Src_Reg:$SrcTile,
          TileCopyDimension:$ValidCol, TileCopyDimension:$ValidRow,
          TileCopyDimension:$PhysicalCol,
-         BstartDataType:$DataType, BArgFormat:$Layout)>;
+         BstartDataType:$DataType, BArgFormat:$Layout, variable_ops)>;
 
 // Identity TMOV preserving a one-row packed Predicate storage descriptor.
 let isCodeGenOnly = 1 in
@@ -3529,7 +3731,7 @@ def PseudoV5SharedL2S : Pseudo<(outs SharedRegOp:$SharedDst),
          PE_MASK_Op:$PE_MASK, TSize_Op:$TSize, TILE_Src_Reg:$SrcTile), []>;
 def PseudoV5SharedS2L : Pseudo<(outs TILE_DstWithArrow:$DstTile),
     (ins TileOPTMA:$Function, BstartDataType:$DataType,
-         SharedRegOp:$SharedSrc, PE_MASK_Op:$PE_MASK,
+         SharedSrcRegOp:$SharedSrc, PE_MASK_Op:$PE_MASK,
          TSize_Op:$TSize), []>;
 }
 
@@ -3563,11 +3765,13 @@ def PseudoTReload : PseudoMCalllImpl<(outs TILE_DstWithArrow:$DstTile), (ins GPR
   let mayLoad = 1;
 }
 
+// Optional trailing PredicateBasisType and PEMask retain a PredicateCell
+// descriptor until frame-index elimination expands its numeric transport.
 def PseudoTSpillDesc : PseudoMCalllImpl<(outs),
     (ins TILE_Src_Reg:$SrcTile, GPRSrc:$SrcR,
          uimm17:$ValidCol, uimm17:$ValidRow, uimm17:$PhysicalCol,
          BstartDataType:$DataType, BArgFormat:$Layout,
-         TileSizeWithBracket:$TileSize)> {
+         TileSizeWithBracket:$TileSize, variable_ops)> {
   let isCodeGenOnly = 1;
   let mayStore = 1;
 }
@@ -3575,7 +3779,7 @@ def PseudoTSpillDesc : PseudoMCalllImpl<(outs),
 def PseudoTReloadDesc : PseudoMCalllImpl<(outs TILE_DstWithArrow:$DstTile),
     (ins GPRSrc:$SrcR, uimm17:$ValidCol, uimm17:$ValidRow,
          uimm17:$PhysicalCol, BstartDataType:$DataType, BArgFormat:$Layout,
-         TileSizeWithBracket:$TileSize)> {
+         TileSizeWithBracket:$TileSize, variable_ops)> {
   let isCodeGenOnly = 1;
   let mayLoad = 1;
 }
@@ -3588,6 +3792,7 @@ class PseudoMTClImpl<dag outs, dag ins> : PseudoTileOplImpl<outs, ins> {
 def PseudoTLOAD_noDsrc_noDdst : PseudoMTClImpl<(outs TILE_DstWithArrow:$DstTile),
   (ins GPRPlusImm:$RegM, PlusImm17:$immM, GPRPlusImm:$RegN, PlusImm17:$immN, GPRPlusImm:$RegK, PlusImm17:$immK, BstartDataType:$DataType,
   TileSizeWithBracket:$TileSize, BArgFormat:$Layout, PadValue:$PadValue, GPRList:$List)> {
+    let mayLoad = 1;
     let AsmString = "TLOAD.$Layout\t<LB0: $RegM$immM, LB1: $RegN$immN, LB2: $RegK$immK, ${DataType}, ${PadValue}>" #"\t[$List], $DstTile$TileSize";
 }
 
@@ -3655,8 +3860,8 @@ def PseudoMGATHER_MASK_SizeI : PseudoMTClImpl<(outs TILE_DstWithArrow:$DstTile),
   (ins GPRPlusImm:$RegM, PlusImm17:$immM, GPRPlusImm:$RegN, PlusImm17:$immN,
        BstartDataType:$DataType, PadValue:$PadValue,
        TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       PRED_TILE_Src_Reg:$MaskTile, GPRList:$List)> {
-  let AsmString = "MGATHER.MASK\t<LB0: $RegM$immM, LB1: $RegN$immN, ${DataType}, ${PadValue}>\t[$List], $OffsetTile, $MaskTile, $DstTile$TileSize";
+       PRED_TILE_Src_Reg:$MaskTile, BArgFormat:$Layout, GPRList:$List)> {
+  let AsmString = "MGATHER.MASK.$Layout\t<LB0: $RegM$immM, LB1: $RegN$immN, ${DataType}, ${PadValue}>\t[$List], $OffsetTile, $MaskTile, $DstTile$TileSize";
 }
 
 def PseudoMGATHER_GPR_Masked_SizeI : PseudoMTClImpl<
@@ -3715,15 +3920,6 @@ def PseudoMSCATTER_ADD_SizeI : PseudoMTClImpl<(outs),
   let AsmString = "MSCATTER.ADD\t<LB0: $RegM$immM, LB1: $RegN$immN, ${DataType}>\t$SrcTile, $OffsetTile, [$List]";
 }
 
-let isCodeGenOnly = 1 in
-def PseudoMSCATTER_ADD_Predicate : PseudoMTClImpl<(outs),
-  (ins TILE_Src_Reg:$Value, TILE_Src_Reg:$Offsets,
-       PRED_TILE_Src_Reg:$Predicate, GPRSrc:$Base,
-       uimm16:$Rows, uimm16:$Columns, uimm16:$PhysicalColumns,
-       BstartDataType:$DataType, BArgFormat:$Layout, uimm1:$PredInv)> {
-  let mayLoad = 1;
-  let mayStore = 1;
-}
 
 // Cube Call
 class PseudoCCallImpl<dag outs, dag ins> : PseudoTileOplImpl<outs, ins> {
@@ -3784,19 +3980,6 @@ class PseudoTEPL_TBinary_Base :
 
 def PseudoTBinary_SizeI : PseudoTEPL_TBinary_Base;
 
-class PseudoTEPL_TBinary_GPR_Masked_Base :
-  PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, BArgFormat:$Layout,
-       TileSizeWithBracket:$TileSize,
-       TILE_Src_Reg:$SrcTile0, TILE_Src_Reg:$SrcTile1,
-       TileOPTEPL:$Selector, GPRSrc:$MaskLow, GPRSrc:$MaskHigh,
-       uimm1:$PredInv, uimm1:$Zero)> {
-  let isCodeGenOnly = 1;
-  let AsmString = "EW.TBINARY.GPR.MASKED\t<Rows: $RegM$immM, Cols: $RegN$immN, ${DataType}>, $SrcTile0, $SrcTile1, $Selector, $DstTile$TileSize";
-}
-def PseudoTBinary_GPR_Masked_SizeI : PseudoTEPL_TBinary_GPR_Masked_Base;
 
 class PseudoTEPL_TLEA_Base :
   PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
@@ -3810,30 +3993,7 @@ class PseudoTEPL_TLEA_Base :
 
 def PseudoTLEA_SizeI : PseudoTEPL_TLEA_Base;
 
-class PseudoTEPL_TNEG_GPR_Masked_Base :
-  PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, BArgFormat:$Layout,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$SrcTile,
-       GPRSrc:$ExecMask)> {
-  let isCodeGenOnly = 1;
-  let AsmString = "TNEG.GPR.MASKED\t<Rows: $RegM$immM, Cols: $RegN$immN, ${DataType}, $Layout>, $SrcTile, $ExecMask, $DstTile$TileSize";
-}
-def PseudoTNEG_GPR_Masked_SizeI : PseudoTEPL_TNEG_GPR_Masked_Base;
 
-class PseudoTEPL_TCVT_GPR_Masked_Base :
-  PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$SrcDataType, BstartDataType:$DstDataType,
-       BArgFormat:$Layout, TileSizeWithBracket:$TileSize,
-       TILE_Src_Reg:$SrcTile, RMode:$RMode, Sat:$Sat,
-       GPRSrc:$MaskLow, GPRSrc:$MaskHigh, uimm1:$PredInv, uimm1:$Zero)> {
-  let isCodeGenOnly = 1;
-  let AsmString = "TCVT.GPR.MASKED\t<Rows: $RegM$immM, Cols: $RegN$immN, ${SrcDataType}, ${DstDataType}, $Layout>, $SrcTile, $MaskLow, $MaskHigh, $DstTile$TileSize";
-}
-def PseudoTCVT_GPR_Masked_SizeI : PseudoTEPL_TCVT_GPR_Masked_Base;
 
 class PseudoTEPL_TCI_Row_Base :
   PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
@@ -3875,29 +4035,7 @@ class PseudoTEPL_TCMP_GPR_Base :
 }
 def PseudoTCMP_GPR : PseudoTEPL_TCMP_GPR_Base;
 
-class PseudoTEPL_TCMPS_GPR_Masked_Base :
-  PseudoTEPLImpl<(outs GPRDstWithOptionalArrow:$ResultMask),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, BArgFormat:$Layout,
-       TILE_Src_Reg:$SrcTile, GPRSrc:$Scalar, CmpMode:$CmpMode,
-       GPRSrc:$ExecMask)> {
-  let isCodeGenOnly = 1;
-  let AsmString = "TCMPS.GPR.MASKED\t<Rows: $RegM$immM, Cols: $RegN$immN, ${DataType}, $Layout, $CmpMode>, $SrcTile, $Scalar, $ExecMask, $ResultMask";
-}
-def PseudoTCMPS_GPR_Masked : PseudoTEPL_TCMPS_GPR_Masked_Base;
 
-class PseudoTEPL_TCMP_GPR_Masked_Base :
-  PseudoTEPLImpl<(outs GPRDstWithOptionalArrow:$ResultMask),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, BArgFormat:$Layout,
-       TILE_Src_Reg:$SrcTile0, TILE_Src_Reg:$SrcTile1, CmpMode:$CmpMode,
-       GPRSrc:$ExecMask)> {
-  let isCodeGenOnly = 1;
-  let AsmString = "TCMP.GPR.MASKED\t<Rows: $RegM$immM, Cols: $RegN$immN, ${DataType}, $Layout, $CmpMode>, $SrcTile0, $SrcTile1, $ExecMask, $ResultMask";
-}
-def PseudoTCMP_GPR_Masked : PseudoTEPL_TCMP_GPR_Masked_Base;
 
 class PseudoTEPL_TCMP_Row_Base :
   PseudoTEPLImpl<(outs PRED_TILE_DstWithArrow:$DstTile),
@@ -3967,7 +4105,8 @@ class PseudoTEPL_TEXPANDS_Row_Base :
   (ins GPRPlusImm:$RegM, PlusImm17:$immM,
        GPRPlusImm:$RegN, PlusImm17:$immN,
        BstartDataType:$DataType, BArgFormat:$Layout,
-       TileSizeWithBracket:$TileSize, GPRSrc:$Scalar, uimm16:$PhysicalCols)> {
+       TileSizeWithBracket:$TileSize, GPRSrc:$Scalar, uimm16:$PhysicalCols,
+       variable_ops)> {
   let AsmString = "TEXPANDS\t<Rows: $RegM$immM, Cols: $RegN$immN, ${DataType}>, $Scalar, $DstTile$TileSize";
 }
 
@@ -4004,7 +4143,7 @@ def PseudoMAMULB_Masked_SizeI : PseudoCUBE_MAMULB_Masked_Base_I<"TMATMUL">;
 class PseudoCUBE_MAMULB_SharedRight_Base_I<string TileOp> :
   PseudoCCallImpl<(outs TILE_DstWithArrow:$DstTile),
   (ins GPRPlusImm:$RegM, PlusImm17:$immM, GPRPlusImm:$RegN, PlusImm17:$immN, GPRPlusImm:$RegK, PlusImm17:$immK, BstartDataType:$DataTypeA, BstartDataType:$DataTypeB,
-  TileSizeWithBracket:$TileSize, TILE_Src_Reg:$SrcTile0, SharedRegOp:$SharedSrc)> {
+  TileSizeWithBracket:$TileSize, TILE_Src_Reg:$SrcTile0, SharedSrcRegOp:$SharedSrc)> {
     let AsmString = TileOp # "\t<M: $RegM$immM, N: $RegN$immN, K: $RegK$immK, ${DataTypeA}, ${DataTypeB}>" #"\t$SrcTile0, $SharedSrc, $DstTile$TileSize";
 }
 
@@ -4558,7 +4697,11 @@ def HL_PRFI_UA_L3 : LinxV5Inst_48_PRFI_A_Base<0b00010, "hl.prfi.ua.l3">;
 
 class V5Inst_48_Atomic<bits<4> Flag, bits<3> Mask, string opstr>
     : V5Inst_48_A_D<Flag, Mask, (outs DstRWithArrow:$Dst),
-                          (ins GPRSrc:$SrcL, GPRSrc:$SrcR, GPRSrc:$SrcD), opstr>;
+                          (ins GPRSrc:$SrcL, GPRSrc:$SrcR, GPRSrc:$SrcD), opstr> {
+  let hasSideEffects = 1;
+  let mayLoad = 1;
+  let mayStore = 1;
+}
 
 multiclass V5Inst_48_Atomic_Mul<bits<4> Flag, string opcstr> {
   def ""  : V5Inst_48_Atomic<Flag, 0b000, opcstr>;
@@ -4724,78 +4867,3 @@ defm L_CASBP : V5_Atomic_64_TwoDst_Mul<0b0000, "l.casbp">;
 defm L_CASHP : V5_Atomic_64_TwoDst_Mul<0b0001, "l.cashp">;
 defm L_CASWP : V5_Atomic_64_TwoDst_Mul<0b0010, "l.caswp">;
 defm L_CASDP : V5_Atomic_64_TwoDst_Mul<0b0011, "l.casdp">;
-
-// PTO #424 range-bearing counterparts. MinIndex excludes R0 even at zero.
-def PseudoMGATHER_MASK_SizeI_Range : PseudoMTClImpl<(outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM, GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, PadValue:$PadValue,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       PRED_TILE_Src_Reg:$MaskTile, GPRSrc:$Base, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMGATHER_GPR_Masked_SizeI_Range : PseudoMTClImpl<
-  (outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, PadValue:$PadValue, BArgFormat:$Layout,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       GPRSrc:$MaskLow, GPRSrc:$MaskHigh, GPRSrc:$Base,
-       uimm1:$PredInv, uimm1:$Zero, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMSCATTER_MASK_SizeI_Range : PseudoMTClImpl<(outs),
-  (ins TILE_Src_Reg:$SrcTile, GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN, BstartDataType:$DataType,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       PRED_TILE_Src_Reg:$MaskTile,
-       GPRSrc:$Base, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMSCATTER_GPR_Masked_SizeI_Range : PseudoMTClImpl<(outs),
-  (ins TILE_Src_Reg:$SrcTile, GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN, BstartDataType:$DataType,
-       BArgFormat:$Layout, TileSizeWithBracket:$TileSize,
-       TILE_Src_Reg:$OffsetTile, GPRSrc:$MaskLow, GPRSrc:$MaskHigh,
-       GPRSrc:$Base, uimm1:$PredInv, uimm1:$Zero, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMGATHER_ADD_SizeI_Range : PseudoMTClImpl<(outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM, GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, PadValue:$PadValue,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       TILE_Src_Reg:$ValueTile, GPRSrc:$Base, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMGATHER_ADD_Masked_SizeI_Range : PseudoMTClImpl<
-  (outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, PadValue:$PadValue, BArgFormat:$Layout,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       TILE_Src_Reg:$ValueTile, GPRSrc:$MaskLow, GPRSrc:$MaskHigh,
-       GPRSrc:$Base, uimm1:$PredInv, uimm1:$Zero, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMSCATTER_ADD_SizeI_Range : PseudoMTClImpl<(outs),
-  (ins TILE_Src_Reg:$SrcTile, GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN, BstartDataType:$DataType,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       GPRSrc:$Base, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMSCATTER_ADD_Predicate_Range : PseudoMTClImpl<(outs),
-  (ins TILE_Src_Reg:$Value, TILE_Src_Reg:$Offsets,
-       PRED_TILE_Src_Reg:$Predicate, GPRSrc:$Base,
-       uimm16:$Rows, uimm16:$Columns, uimm16:$PhysicalColumns,
-       BstartDataType:$DataType, BArgFormat:$Layout, uimm1:$PredInv, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-  let mayLoad = 1;
-  let mayStore = 1;
-}

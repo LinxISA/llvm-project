@@ -11,6 +11,7 @@
 #include "LinxV5InstrInfo.h"
 #include "LinxV5TargetMachine.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
@@ -92,6 +93,7 @@ public:
   void emitFunctionBlockHeader(MachineBasicBlock &MBB,
                                MachineBasicBlock::iterator MBBI);
   void appendBstopToFunction(MachineFunction &MF);
+  void completeSyncCoreEnvelopes(MachineFunction &MF);
   bool isBlockWithoutHeader(const MachineBasicBlock *MBB);
   bool isBlockWithoutHeader(MachineBasicBlock *MBB);
   bool splitMultiBranchBlock(MachineBasicBlock &MBB);
@@ -142,16 +144,11 @@ void LinxV5EmitHeader::instIsolate(MachineFunction &MF) {
       MachineInstr &MI = *I;
       if (MI.isDebugInstr() || MI.isCFIInstruction())
         continue;
-      uint64_t TSFlags = MI.getDesc().TSFlags;
       // Shared transfers are expanded by the MC emitter into complete TLSU
       // bundles, but their codegen-only pseudos do not carry TileOp flags.
       // Isolate them just like ordinary Tile operations so a Local TCOPY/TMOV
       // inserted by TRegToOffset cannot become part of the same final block.
-      if (LinxV5II::isTileOp(TSFlags) || LinxV5II::isHeaderOnly(TSFlags) ||
-          MI.getOpcode() == LinxV5::SSR_GET ||
-          MI.getOpcode() == LinxV5::HL_SSR_GET ||
-          MI.getOpcode() == LinxV5::PseudoV5SharedL2S ||
-          MI.getOpcode() == LinxV5::PseudoV5SharedS2L) {
+      if (LinxV5::isHeaderIsolationInstr(MI)) {
         if (MI.getIterator() == MBB->getLastNonDebugInstr()) {
           if (MI.getIterator() == MBB->getFirstNonDebugInstr())
             break;
@@ -184,12 +181,66 @@ static void verifyTLSUBlockComposition(MachineFunction &MF) {
   }
 }
 
+// CARG is block-local architectural state, not a value carried by CFG edges.
+// Check before insertBlockHeader erases the consuming branch pseudos.
+static void verifyBlockLocalCARG(MachineFunction &MF) {
+  for (MachineBasicBlock &MBB : MF) {
+    bool HasCondition = false;
+    bool HasTarget = false;
+    for (MachineInstr &MI : MBB) {
+      switch (MI.getOpcode()) {
+      case LinxV5::SETC_TGT:
+      case LinxV5::C_SETC_TGT:
+        HasTarget = true;
+        break;
+      case LinxV5::C_SETC_EQ:
+      case LinxV5::C_SETC_NE:
+      case LinxV5::HL_SETC_EQI:
+      case LinxV5::HL_SETC_NEI:
+      case LinxV5::HL_SETC_ANDI:
+      case LinxV5::HL_SETC_ORI:
+      case LinxV5::HL_SETC_LTI:
+      case LinxV5::HL_SETC_GEI:
+      case LinxV5::HL_SETC_LTUI:
+      case LinxV5::HL_SETC_GEUI:
+        HasCondition = true;
+        break;
+      default:
+        HasCondition |= MI.definesRegister(LinxV5::CARG);
+        break;
+      }
+
+      bool MissingSetup = false;
+      switch (MI.getOpcode()) {
+      case LinxV5::PseudoBRCondCARG:
+        MissingSetup = !HasCondition;
+        break;
+      case LinxV5::PseudoBRIndCARG:
+      case LinxV5::PseudoCALLIndCARG:
+      case LinxV5::PseudoTAILIndCARG:
+      case LinxV5::PseudoRETCARG:
+        MissingSetup = !HasTarget;
+        break;
+      default:
+        break;
+      }
+      if (MissingSetup) {
+        errs() << "Missing block-local CARG setup in " << MF.getName() << ":\n"
+               << MBB;
+        report_fatal_error(
+            "LinxV5 CARG setup crosses a dynamic block boundary");
+      }
+    }
+  }
+}
+
 void LinxV5EmitHeader::addKillInst(MachineBasicBlock &MBB) {
   if (KILLInsertScene == KillScene::NONE)
     return;
 
   for (MachineInstr &MI : MBB)
-    if (LinxV5::isIsolateInstr(MI))
+    if (LinxV5::isIsolateInstr(MI) ||
+        LinxV5II::getPEMask(MI.getDesc().TSFlags) == LinxV5II::PET_SYS)
       return;
 
   DebugLoc DL = DebugLoc();
@@ -203,6 +254,8 @@ void LinxV5EmitHeader::addKillInst(MachineBasicBlock &MBB) {
   unsigned ActiveRegBitsMap = 0x0;
   for (const auto &LI : MBB.liveins()) {
     unsigned Reg = LI.PhysReg;
+    if (!LinxV5::GRRegClass.contains(Reg))
+      continue;
     ActiveRegBitsMap |= (0b1 << (Reg - LinxV5::R0));
   }
   ActiveRegBitsMap |= (0b1 << (LinxV5::R0 - LinxV5::R0));  // zero
@@ -250,6 +303,21 @@ void LinxV5EmitHeader::insertBlockHeader(MachineBasicBlock &MBB) {
   // skip EHLABEL
   auto HeaderPos = MBB.SkipPHIsLabelsAndDebug(MBB.begin());
   MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
+
+  // System blocks have sequential fallthrough only. Isolate each SYS access
+  // from scalar branches/returns; SYNC.CORE additionally needs an exact header.
+  for (MachineInstr &MI : MBB) {
+    if (LinxV5II::getPEMask(MI.getDesc().TSFlags) == LinxV5II::PET_SYS) {
+      BuildMI(MBB, MI, MI.getDebugLoc(),
+              TII->get(LinxV5::BSTART_AUX_WITHOUT_TARGET_32_FALL));
+      // The existing completion pass gives SYNC.CORE its exact header and
+      // stop; other scalar SYS instructions need an explicit stop here.
+      if (MI.getOpcode() != LinxV5::SYNC_CORE)
+        BuildMI(MBB, std::next(MI.getIterator()), MI.getDebugLoc(),
+                TII->get(LinxV5::BSTOP));
+      return;
+    }
+  }
 
   if (isBlockWithoutHeader(&MBB)) {
     return;
@@ -339,9 +407,21 @@ static bool isTileBlockInstruction(const MachineInstr &MI) {
   StringRef Asm =
       StringRef(MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName())
           .ltrim();
-  return Asm.startswith("BSTART.TEPL") || Asm.startswith("BSTART.VEC") ||
-         Asm.startswith("BSTART.SFU") || Asm.startswith("BSTART.TLSU") ||
-         Asm.startswith("BSTART.CUBE") || Asm.startswith("BSTART.GMOV");
+  StringRef Header = Asm.split('\n').first.trim();
+  StringRef Mnemonic = Header.take_while(
+      [](char C) { return !isSpace(C); });
+  // The public API may spell a Tile family header (BSTART.CUBE TGEMV, ...)
+  // or its canonical operation header (BSTART.TGEMV ...).  Both start the
+  // same architectural Tile block and must suppress a synthetic STD header.
+  // Canonical Tile operations are the T* surface plus the MGATHER/MSCATTER
+  // families; scalar BSTART.STD/FP/AUX/SYS remain outside this predicate.
+  return Mnemonic.startswith_insensitive("BSTART.T") ||
+         Mnemonic.startswith_insensitive("BSTART.VEC") ||
+         Mnemonic.startswith_insensitive("BSTART.SFU") ||
+         Mnemonic.startswith_insensitive("BSTART.CUBE") ||
+         Mnemonic.startswith_insensitive("BSTART.GMOV") ||
+         Mnemonic.startswith_insensitive("BSTART.MGATHER") ||
+         Mnemonic.startswith_insensitive("BSTART.MSCATTER");
 }
 
 static bool startsBlock(const MachineInstr &MI) {
@@ -474,10 +554,13 @@ unsigned LinxV5EmitHeader::getPEType(MachineBasicBlock &MBB) {
   unsigned Mask = LinxV5II::PET_ALL;
   for (MachineInstr &MI : MBB) {
     if (MI.getOpcode() == LinxV5::SSR_GET ||
-        MI.getOpcode() == LinxV5::HL_SSR_GET)
+        MI.getOpcode() == LinxV5::HL_SSR_GET ||
+        MI.getOpcode() == LinxV5::SSR_SET ||
+        MI.getOpcode() == LinxV5::HL_SSR_SET) {
       Mask &= LinxV5II::PET_SYS;
-    else
-      Mask &= LinxV5II::getPEMask(MI.getDesc().TSFlags);
+      continue;
+    }
+    Mask &= LinxV5II::getPEMask(MI.getDesc().TSFlags);
     if (Mask == 0) {
       errs() << "Block PEType conflict at:\n";
       errs() << MI;
@@ -657,6 +740,32 @@ void LinxV5EmitHeader::appendBstopToFunction(MachineFunction &MF) {
   emitBlockStartWithoutTargetFall(MF.back(), MF.back().end());
 }
 
+void LinxV5EmitHeader::completeSyncCoreEnvelopes(MachineFunction &MF) {
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : make_early_inc_range(MBB)) {
+      if (MI.getOpcode() != LinxV5::SYNC_CORE)
+        continue;
+
+      // Ordinary SYS fall headers are compressible.  Give this envelope a
+      // distinct opcode with the same encoding so the explicit 32-bit header
+      // survives the MC compression pass.
+      for (auto It = MI.getIterator(); It != MBB.begin();) {
+        --It;
+        if (It->isDebugInstr() || It->isCFIInstruction())
+          continue;
+        if (It->getOpcode() == LinxV5::BSTART_AUX_WITHOUT_TARGET_32_FALL)
+          It->setDesc(TII->get(LinxV5::BSTART_AUX_WITHOUT_TARGET_32_FALL_SYNC));
+        break;
+      }
+
+      // SYNC.CORE must retain an explicit L32 BSTOP; unlike ordinary blocks,
+      // a following BSTART is not an architectural substitute for this stop.
+      BuildMI(MBB, std::next(MI.getIterator()), MI.getDebugLoc(),
+              TII->get(LinxV5::BSTOP));
+    }
+  }
+}
+
 // split block if end with two or more terminators
 bool LinxV5EmitHeader::splitMultiBranchBlock(MachineBasicBlock &MBB) {
   if (MBB.getParent()->getSubtarget<LinxV5Subtarget>().isSIMT())
@@ -807,12 +916,15 @@ bool LinxV5EmitHeader::runOnMachineFunction(MachineFunction &MF) {
     splitMultiBranchBlock(MBB);
   }
 
+  verifyBlockLocalCARG(MF);
+
   for (auto &MBB : MF) {
     addKillInst(MBB);
     insertBlockHeader(MBB);
 
     emitBranchHint(&MBB);
   }
+  completeSyncCoreEnvelopes(MF);
   appendBstopToFunction(MF);
   omitRedundantFallthroughHeaders(MF);
 

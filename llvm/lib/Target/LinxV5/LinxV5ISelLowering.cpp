@@ -18,6 +18,7 @@
 #include "LinxV5Subtarget.h"
 #include "LinxV5TargetMachine.h"
 #include "MCTargetDesc/LinxV5MatInt.h"
+#include "MCTargetDesc/LinxV5BaseInfo.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/LegacyDivergenceAnalysis.h"
@@ -296,6 +297,20 @@ LinxV5TargetLowering::LinxV5TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::FMA, FPVTs, Legal);
   }
 
+  if (Subtarget.isScalar() && !Subtarget.enableLegacyISel()) {
+    // Keep f16 carriers legal for the ABI, loads/stores and conversions, but
+    // never select the reserved FSU SrcType=2 arithmetic encodings. Operation
+    // promotion inserts an explicit FP_ROUND back to half after each result.
+    // Use double precision rather than an intermediate single rounding.
+    for (unsigned Opc : {ISD::FADD, ISD::FSUB, ISD::FMUL, ISD::FDIV,
+                         ISD::FMA, ISD::STRICT_FADD, ISD::STRICT_FSUB,
+                         ISD::STRICT_FMUL, ISD::STRICT_FDIV, ISD::STRICT_FMA})
+      setOperationPromotedToType(Opc, MVT::f16, MVT::f64);
+    setOperationAction(ISD::SETCC, MVT::f16, Promote);
+    // Negation is a bit operation; it must preserve signed zero and NaNs.
+    setOperationAction(ISD::FNEG, MVT::f16, Custom);
+  }
+
   setOperationAction(ISD::GlobalAddress, XLenVT, Custom);
   setOperationAction(ISD::BlockAddress, XLenVT, Custom);
   setOperationAction(ISD::ConstantPool, XLenVT, Custom);
@@ -303,10 +318,29 @@ LinxV5TargetLowering::LinxV5TargetLowering(const TargetMachine &TM,
 
   setOperationAction(ISD::GlobalTLSAddress, XLenVT, Custom);
 
-  setOperationAction(ISD::TRAP, MVT::Other, Legal);
-  setOperationAction(ISD::DEBUGTRAP, MVT::Other, Legal);
+  // PTO BWT is a nonblocking wait request, not a trap. Use LLVM's abort
+  // fallback rather than manufacturing trap semantics for that opcode.
+  setOperationAction(ISD::TRAP, MVT::Other, Expand);
+  setOperationAction(ISD::DEBUGTRAP, MVT::Other, Expand);
 
-  setMaxAtomicSizeInBitsSupported(0);
+  // Native scalar atomics access exactly their IR width, including byte and
+  // halfword CAS. Keep the existing libcall path for legacy and SIMT functions.
+  bool NativeScalar = Subtarget.isScalar() && !Subtarget.enableLegacyISel();
+  setMaxAtomicSizeInBitsSupported(NativeScalar ? 64 : 0);
+  if (NativeScalar) {
+    setMinCmpXchgSizeInBits(8);
+    for (unsigned Opc : {ISD::ATOMIC_CMP_SWAP,
+                         ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS, ISD::ATOMIC_SWAP,
+                         ISD::ATOMIC_LOAD_ADD, ISD::ATOMIC_LOAD_SUB,
+                         ISD::ATOMIC_LOAD_AND, ISD::ATOMIC_LOAD_OR,
+                         ISD::ATOMIC_LOAD_XOR, ISD::ATOMIC_LOAD_MIN,
+                         ISD::ATOMIC_LOAD_MAX, ISD::ATOMIC_LOAD_UMIN,
+                         ISD::ATOMIC_LOAD_UMAX, ISD::ATOMIC_LOAD,
+                         ISD::ATOMIC_STORE})
+      setOperationAction(Opc, MVT::i64, Legal);
+    setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
+    setOperationAction(ISD::PREFETCH, MVT::Other, Legal);
+  }
 
   setBooleanContents(ZeroOrOneBooleanContent);
   MVT INTVTs[] = {MVT::Other, MVT::i1, MVT::i8,  MVT::i16, MVT::i32, MVT::i64,
@@ -336,6 +370,25 @@ LinxV5TargetLowering::LinxV5TargetLowering(const TargetMachine &TM,
 
   if (!Subtarget.enableLegacyISel())
     setTargetDAGCombine(ISD::GlobalAddress);
+}
+
+TargetLowering::AtomicExpansionKind
+LinxV5TargetLowering::shouldExpandAtomicRMWInIR(AtomicRMWInst *AI) const {
+  if (!Subtarget.isScalar() || Subtarget.enableLegacyISel())
+    return TargetLowering::shouldExpandAtomicRMWInIR(AI);
+  unsigned Bits = AI->getType()->getPrimitiveSizeInBits();
+  auto Op = AI->getOperation();
+  if (Op == AtomicRMWInst::Xchg)
+    return AtomicExpansionKind::None;
+  // Store-only byte/halfword add/sub have no acquire bit. Preserve these
+  // only when the old value is unused and no acquire semantics are needed.
+  if (Bits < 32 && AI->use_empty() &&
+      !isAcquireOrStronger(AI->getOrdering()) &&
+      (Op == AtomicRMWInst::Add || Op == AtomicRMWInst::Sub))
+    return AtomicExpansionKind::None;
+  if (AI->isFloatingPointOperation() || Op == AtomicRMWInst::Nand || Bits < 32)
+    return AtomicExpansionKind::CmpXChg;
+  return AtomicExpansionKind::None;
 }
 
 const char *LinxV5TargetLowering::getTargetNodeName(unsigned Opcode) const {
@@ -378,36 +431,6 @@ const char *LinxV5TargetLowering::getTargetNodeName(unsigned Opcode) const {
     MAKE_CASE(LinxV5ISD::VCALL)
     MAKE_CASE(LinxV5ISD::MCALL)
     MAKE_CASE(LinxV5ISD::BLK_MATMUL)
-    MAKE_CASE(LinxV5ISD::BLK_MATMUL_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_TADD_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_TSUB_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_TBINARY)
-    MAKE_CASE(LinxV5ISD::EW_TBINARY_GPR_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_TNEG_GPR_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_TCVT_GPR_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_TLEA)
-    MAKE_CASE(LinxV5ISD::EW_TCI)
-    MAKE_CASE(LinxV5ISD::EW_TCI_ROW)
-    MAKE_CASE(LinxV5ISD::EW_TCMPS_GPR)
-    MAKE_CASE(LinxV5ISD::EW_TCMPS_GPR_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_INDEXED_RANGE)
-    MAKE_CASE(LinxV5ISD::EW_MGATHER_GPR_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_MGATHER_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_MSCATTER_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_MSCATTER_GPR_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_MGATHER_ADD)
-    MAKE_CASE(LinxV5ISD::EW_MGATHER_ADD_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_MSCATTER_ADD)
-    MAKE_CASE(LinxV5ISD::EW_MSCATTER_ADD_PREDICATE)
-    MAKE_CASE(LinxV5ISD::EW_TCMP)
-    MAKE_CASE(LinxV5ISD::EW_TCMP_ROW)
-    MAKE_CASE(LinxV5ISD::EW_TCMP_GPR)
-    MAKE_CASE(LinxV5ISD::EW_TCMP_GPR_MASKED)
-    MAKE_CASE(LinxV5ISD::EW_TSEL)
-    MAKE_CASE(LinxV5ISD::EW_TSEL_ROW)
-    MAKE_CASE(LinxV5ISD::EW_TSEL_GPR)
-    MAKE_CASE(LinxV5ISD::EW_TEXPANDS)
-    MAKE_CASE(LinxV5ISD::EW_TEXPANDS_ROW)
     MAKE_CASE(LinxV5ISD::BLK_MATMUL_AC)
     MAKE_CASE(LinxV5ISD::BLK_MATMULMX)
     MAKE_CASE(LinxV5ISD::BLK_MATMULMXB)
@@ -429,6 +452,7 @@ const char *LinxV5TargetLowering::getTargetNodeName(unsigned Opcode) const {
     MAKE_CASE(LinxV5ISD::Copy2PTerm)
     MAKE_CASE(LinxV5ISD::MERGE_CF)
     MAKE_CASE(LinxV5ISD::IMPLICIT_DEF)
+    MAKE_CASE(LinxV5ISD::SYNC_CORE)
   }
 #undef MAKE_CASE
   return nullptr;
@@ -861,6 +885,16 @@ SDValue LinxV5TargetLowering::LowerOperation(SDValue Op,
     return lowerLOAD(Op, DAG);
   case ISD::STORE:
     return lowerSTORE(Op, DAG);
+  case ISD::FNEG: {
+    // Half carriers live in the low 16 bits of a scalar GPR. Avoid the
+    // generic stack-based bitcast expansion and preserve all payload bits.
+    SDLoc DL(Op);
+    SDValue Bits = DAG.getNode(LinxV5ISD::BITCAST, DL, MVT::i64,
+                               Op.getOperand(0));
+    Bits = DAG.getNode(ISD::XOR, DL, MVT::i64, Bits,
+                       DAG.getConstant(0x8000, DL, MVT::i64));
+    return DAG.getNode(LinxV5ISD::BITCAST, DL, MVT::f16, Bits);
+  }
   case ISD::BITCAST: {
     if (!Subtarget.enableLegacyISel()) {
       SDLoc DL(Op);
@@ -907,6 +941,117 @@ SDValue LinxV5TargetLowering::LowerOperation(SDValue Op,
       unsigned uNum = calcNumTileUses(Op);
       return lowerTileOpWithBody(DL, Op, dNum, uNum, DAG, LinxV5ISD::MCALL);
     }
+    if (IntID == Intrinsic::linx_scalar_load ||
+        IntID == Intrinsic::linx_scalar_atomic) {
+      if (!Subtarget.isScalar() || Subtarget.enableLegacyISel())
+        report_fatal_error("scoped memory requires native scalar codegen");
+      bool Atomic = IntID == Intrinsic::linx_scalar_atomic;
+      auto Imm = [&](unsigned I) {
+        auto *C = dyn_cast<ConstantSDNode>(Op.getOperand(I));
+        if (!C) report_fatal_error("scoped memory requires immediate selectors");
+        return C->getZExtValue();
+      };
+      unsigned Bytes = Imm(Atomic ? 5 : 3);
+      unsigned Scope = Imm(Atomic ? 6 : 4);
+      if ((Bytes != 1 && Bytes != 2 && Bytes != 4 && Bytes != 8) || Scope > 2)
+        report_fatal_error("invalid scoped memory width or scope");
+      unsigned W = Bytes == 1 ? 0 : Bytes == 2 ? 1 : Bytes == 4 ? 2 : 3;
+      unsigned Opc;
+      SDValue Chain = Op.getOperand(0);
+      SDValue Address = Op.getOperand(2);
+      if (auto *FI = dyn_cast<FrameIndexSDNode>(Address))
+        Address = SDValue(DAG.getMachineNode(LinxV5::ADDI, DL, MVT::i64,
+            DAG.getTargetFrameIndex(FI->getIndex(), MVT::i64),
+            DAG.getTargetConstant(0, DL, MVT::i64)), 0);
+      SmallVector<SDValue, 5> Args{Address};
+      unsigned Order = 0;
+      auto Fence = [&]() {
+        auto Mask = DAG.getTargetConstant(3, DL, MVT::i64);
+        Chain = SDValue(DAG.getMachineNode(LinxV5::FENCE_D, DL, MVT::Other,
+                                         {Mask, Mask, Chain}), 0);
+      };
+      if (!Atomic) {
+        const unsigned Loads[] = {LinxV5::LBUI, LinxV5::LHUI, LinxV5::LWUI, LinxV5::LDI};
+        Opc = Loads[W];
+        Args.push_back(DAG.getTargetConstant(0, DL, MVT::i64));
+      } else {
+        Order = Imm(7);
+        unsigned Kind = Imm(8);
+        if (Order > 4 || Kind > 11 ||
+            ((Kind == 0 || Kind >= 5) && Bytes < 4) ||
+            (Kind == 3 && (Order == 1 || Order == 3)) ||
+            (Kind == 4 && (Order == 2 || Order == 3)))
+          report_fatal_error("invalid scoped atomic operation, order, or width");
+        if (Order == 4) Fence();
+        unsigned O = Order == 4 ? (Kind == 3 ? 2 : Kind == 4 ? 1 : 3) : Order;
+#define SCOPED_ORDERS(N) {LinxV5::N, LinxV5::N##_RL, LinxV5::N##_AQ, LinxV5::N##_AQRL}
+        static const unsigned CAS[4][4] = {SCOPED_ORDERS(CASB), SCOPED_ORDERS(CASH), SCOPED_ORDERS(CASW), SCOPED_ORDERS(CASD)};
+        static const unsigned Swap[4][4] = {SCOPED_ORDERS(SWAPB), SCOPED_ORDERS(SWAPH), SCOPED_ORDERS(SWAPW), SCOPED_ORDERS(SWAPD)};
+        static const unsigned LR[4][2] = {{LinxV5::LR_B, LinxV5::LR_B_AQ}, {LinxV5::LR_H, LinxV5::LR_H_AQ}, {LinxV5::LR_W, LinxV5::LR_W_AQ}, {LinxV5::LR_D, LinxV5::LR_D_AQ}};
+        static const unsigned SC[4][2] = {{LinxV5::SC_B, LinxV5::SC_B_RL}, {LinxV5::SC_H, LinxV5::SC_H_RL}, {LinxV5::SC_W, LinxV5::SC_W_RL}, {LinxV5::SC_D, LinxV5::SC_D_RL}};
+        switch (Kind) {
+        case 1: Opc = Swap[W][O]; break;
+        case 2: Opc = CAS[W][O]; break;
+        case 3: Opc = LR[W][O >> 1]; break;
+        case 4: Opc = SC[W][O & 1]; break;
+#define SCOPED_RMW(K, N) case K: { static const unsigned Ops[2][4] = {SCOPED_ORDERS(LW_##N), SCOPED_ORDERS(LD_##N)}; Opc = Ops[W-2][O]; break; }
+        SCOPED_RMW(0, ADD)
+        SCOPED_RMW(5, AND)
+        SCOPED_RMW(6, OR)
+        SCOPED_RMW(7, XOR)
+        SCOPED_RMW(8, SMIN)
+        SCOPED_RMW(9, SMAX)
+        SCOPED_RMW(10, UMIN)
+        SCOPED_RMW(11, UMAX)
+#undef SCOPED_RMW
+#undef SCOPED_ORDERS
+        default: llvm_unreachable("validated scoped atomic kind");
+        }
+        if (Kind == 4) {
+          Args.clear();
+          Args.push_back(Op.getOperand(3));
+          Args.push_back(Address);
+        } else if (Kind != 3) Args.push_back(Op.getOperand(3));
+        if (Kind == 2) Args.push_back(Op.getOperand(4));
+      }
+      Opc = LinxV5Shareability::codegenOpcode(Opc, Scope);
+      if (!Opc) report_fatal_error("missing scoped scalar opcode");
+      Args.push_back(Chain);
+      auto *Node = DAG.getMachineNode(Opc, DL, DAG.getVTList(MVT::i64, MVT::Other), Args);
+      // Unknown provenance and volatile flags keep machine optimizers as
+      // conservative as the IR intrinsic. In particular, preserve atomic
+      // ordering on the selected request instead of dropping its MMO.
+      auto Flags = MachineMemOperand::MOLoad | MachineMemOperand::MOVolatile;
+      if (Atomic && Imm(8) != 3)
+        Flags |= MachineMemOperand::MOStore;
+      static const AtomicOrdering Orders[] = {
+          AtomicOrdering::Monotonic, AtomicOrdering::Release,
+          AtomicOrdering::Acquire, AtomicOrdering::AcquireRelease,
+          AtomicOrdering::SequentiallyConsistent};
+      AtomicOrdering Ordering = Atomic ? Orders[Order] : AtomicOrdering::NotAtomic;
+      AtomicOrdering Failure = Atomic && Imm(8) == 2
+          ? AtomicCmpXchgInst::getStrongestFailureOrdering(Ordering)
+          : AtomicOrdering::NotAtomic;
+      auto *MMO = DAG.getMachineFunction().getMachineMemOperand(
+          MachinePointerInfo(), Flags, Bytes, Atomic ? Align(Bytes) : Align(1),
+          AAMDNodes(), nullptr, SyncScope::System, Ordering, Failure);
+      DAG.setNodeMemRefs(Node, {MMO});
+      Chain = SDValue(Node, 1);
+      if (Order == 4) Fence();
+      return DAG.getMergeValues({SDValue(Node, 0), Chain}, DL);
+    }
+    if (IntID == Intrinsic::linx_scalar_fsqrt ||
+        IntID == Intrinsic::linx_scalar_fexp) {
+      EVT VT = Op.getValueType();
+      if (!Subtarget.isScalar() || Subtarget.enableLegacyISel() ||
+          !Subtarget.hasFloat() || (VT != MVT::f32 && VT != MVT::f64))
+        report_fatal_error("scalar FP intrinsic requires native scalar f32/f64");
+      unsigned Opc = IntID == Intrinsic::linx_scalar_fsqrt
+                         ? (VT == MVT::f32 ? LinxV5::FSQRT_FS : LinxV5::FSQRT_FD)
+                         : (VT == MVT::f32 ? LinxV5::FEXP_FS : LinxV5::FEXP_FD);
+      return SDValue(DAG.getMachineNode(Opc, DL, DAG.getVTList(VT, MVT::Other),
+                                       {Op.getOperand(2), Op.getOperand(0)}), 0);
+    }
     switch (IntID) {
     default: {
       Op->print(errs(), &DAG);
@@ -929,6 +1074,18 @@ SDValue LinxV5TargetLowering::LowerOperation(SDValue Op,
       return lowerV5SharedS2L(Op, DAG, LinxV5Op::TileOPTMA::TMOV);
     case Intrinsic::linx_get_simt_ret:
       return lowerGetSIMTRet(Op, DAG);
+    case Intrinsic::linx_msgb_read: {
+      if (!Subtarget.isScalar() || Subtarget.enableLegacyISel())
+        report_fatal_error("MSGB requires native scalar codegen");
+      auto *Address = dyn_cast<ConstantSDNode>(Op.getOperand(2));
+      if (!Address || Address->getZExtValue() < 0x0830 ||
+          Address->getZExtValue() > 0x084b)
+        report_fatal_error("MSGB address must be in 0x0830..0x084b");
+      return SDValue(DAG.getMachineNode(
+          LinxV5::SSR_GET, DL, MVT::i64, MVT::Other,
+          DAG.getTargetConstant(Address->getZExtValue(), DL, MVT::i64),
+          Op.getOperand(0)), 0);
+    }
     case Intrinsic::linx_get_sysreg: {
       return lowerSysGet(Op, DAG);
     }
@@ -942,67 +1099,6 @@ SDValue LinxV5TargetLowering::LowerOperation(SDValue Op,
       return lowerShuffle(LinxV5ISD::SHFLXOR, DL, Op.getOperand(0), Op, DAG);
 case Intrinsic::linx_blk_matmul:
       return lowerTemplateBLK(LinxV5ISD::BLK_MATMUL, DL, Op, 2, DAG);
-    case Intrinsic::linx_experimental_ew_cube_matmul_masked:
-      return lowerTemplateBLKMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tadd_masked:
-      return lowerElementwiseTAddMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tsub_masked:
-      return lowerElementwiseTSubMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tbinary:
-      return lowerElementwiseTBinary(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tbinary_gpr_masked:
-      return lowerElementwiseTBinaryGPRMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tneg_gpr_masked:
-      return lowerElementwiseTNegGPRMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tcvt_gpr_masked:
-      return lowerElementwiseTCVTGPRMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tlea:
-      return lowerElementwiseTLEA(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tci:
-      return lowerElementwiseTCI(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tci_row:
-      return lowerElementwiseTCI(DL, Op, DAG, true);
-    case Intrinsic::linx_experimental_ew_tcmps_gpr_masked:
-      return lowerElementwiseTCMPSGPR(DL, Op, DAG, true);
-    case Intrinsic::linx_experimental_ew_tcmps_gpr:
-      return lowerElementwiseTCMPSGPR(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_mgather_masked_range:
-    case Intrinsic::linx_experimental_ew_mgather_gpr_masked_range:
-    case Intrinsic::linx_experimental_ew_mgather_add_range:
-    case Intrinsic::linx_experimental_ew_mgather_add_masked_range:
-      return lowerIndexedTLSURange(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_mgather_gpr_masked:
-      return lowerElementwiseMGatherGPRMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_mgather_masked:
-      return lowerElementwiseMGatherMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_mgather_add:
-      return lowerElementwiseMGatherAdd(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_mgather_add_masked:
-      return lowerElementwiseMGatherAddMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_mscatter_masked:
-      return lowerElementwiseMScatterMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_mscatter_gpr_masked:
-      return lowerElementwiseMScatterGPRMasked(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_mscatter_add:
-      return lowerElementwiseMScatterAdd(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tcmp:
-      return lowerElementwiseTCmp(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tcmp_row:
-      return lowerElementwiseTCmp(DL, Op, DAG, true);
-    case Intrinsic::linx_experimental_ew_tcmp_gpr_masked:
-      return lowerElementwiseTCmpGPR(DL, Op, DAG, true);
-    case Intrinsic::linx_experimental_ew_tcmp_gpr:
-      return lowerElementwiseTCmpGPR(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tsel:
-      return lowerElementwiseTSel(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_tsel_row:
-      return lowerElementwiseTSel(DL, Op, DAG, true);
-    case Intrinsic::linx_experimental_ew_tsel_gpr:
-      return lowerElementwiseTSelGPR(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_texpands:
-      return lowerElementwiseTExpands(DL, Op, DAG);
-    case Intrinsic::linx_experimental_ew_texpands_row:
-      return lowerElementwiseTExpands(DL, Op, DAG, true);
     case Intrinsic::linx_blk_matmul_shared:
       return lowerTemplateBLKShared(DL, Op, DAG);
     case Intrinsic::linx_blk_matmul_ac:
@@ -1396,1258 +1492,6 @@ SDValue LinxV5TargetLowering::lowerTemplateBLK(unsigned Opcode, SDLoc &DL,
   return VCall;
 }
 
-SDValue LinxV5TargetLowering::lowerTemplateBLKMasked(SDLoc &DL, SDValue Op,
-                                                     SelectionDAG &DAG) const {
-  // PR #352 execution masks are currently defined only for Local CUBE_M16 and
-  // CUBE_M32. Keep the contract explicit at the intrinsic boundary so an
-  // arbitrary element-wise call cannot silently become a malformed bundle.
-  uint64_t DimM = getV5ConstantOperand(Op.getOperand(2), "masked CUBE M",
-                                       32, false);
-  uint64_t DimN = getV5ConstantOperand(Op.getOperand(3), "masked CUBE N",
-                                       0xffff, false);
-  uint64_t DimK = getV5ConstantOperand(Op.getOperand(4), "masked CUBE K",
-                                       0xffff, false);
-  if (DimM != 16 && DimM != 32)
-    report_fatal_error("masked CUBE execution mask requires M=16 or M=32");
-  if (DimN == 0 || DimK == 0)
-    report_fatal_error("masked CUBE execution mask requires positive N and K");
-
-  getV5ConstantOperand(Op.getOperand(11), "masked CUBE PredInv", 1);
-  getV5ConstantOperand(Op.getOperand(12), "masked CUBE Zero", 1);
-
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  Ops.push_back(Op.getOperand(2));
-  Ops.push_back(Op.getOperand(3));
-  Ops.push_back(Op.getOperand(4));
-
-  for (unsigned Index : {5u, 6u}) {
-    unsigned Type = getV5ConstantOperand(Op.getOperand(Index),
-                                          "masked CUBE data type", 31);
-    Ops.push_back(DAG.getTargetConstant(Type, DL, MVT::i64));
-  }
-
-  Ops.push_back(DAG.getTargetConstant(
-      calculateVCallSizeMask(Op.getValueType()), DL, MVT::i64));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(Op.getOperand(8));
-  Ops.push_back(Op.getOperand(9));
-  Ops.push_back(Op.getOperand(10));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(11), "masked CUBE PredInv", 1),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(12), "masked CUBE Zero", 1),
-      DL, MVT::i64));
-  Ops.push_back(Op.getOperand(0));
-  return DAG.getNode(LinxV5ISD::BLK_MATMUL_MASKED, DL,
-                     DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTAddMasked(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  getV5ConstantOperand(Op.getOperand(2), "masked TADD rows", 32, false);
-  getV5ConstantOperand(Op.getOperand(3), "masked TADD cols", 32, false);
-  getV5ConstantOperand(Op.getOperand(4), "masked TADD data type", 31);
-  getV5ConstantOperand(Op.getOperand(5), "masked TADD layout", 31);
-  getV5ConstantOperand(Op.getOperand(9), "masked TADD PredInv", 1);
-  getV5ConstantOperand(Op.getOperand(10), "masked TADD Zero", 1);
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  for (unsigned Index : {2u, 3u}) {
-    if (isa<ConstantSDNode>(Op.getOperand(Index))) {
-      Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-      Ops.push_back(DAG.getTargetConstant(
-          cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-          MVT::i64));
-    } else {
-      Ops.push_back(Op.getOperand(Index));
-      Ops.push_back(DAG.getTargetConstant(0, DL, MVT::i64));
-    }
-  }
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(4), "masked TADD data type", 31),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(5), "masked TADD layout", 31),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      calculateVCallSizeMask(Op.getValueType()), DL, MVT::i64));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(Op.getOperand(8));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(9), "masked TADD PredInv", 1),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(10), "masked TADD Zero", 1),
-      DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_TADD_MASKED, DL,
-                     DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTSubMasked(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  getV5ConstantOperand(Op.getOperand(2), "masked TSUB rows", 32, false);
-  getV5ConstantOperand(Op.getOperand(3), "masked TSUB cols", 32, false);
-  getV5ConstantOperand(Op.getOperand(4), "masked TSUB data type", 31);
-  getV5ConstantOperand(Op.getOperand(5), "masked TSUB layout", 31);
-  getV5ConstantOperand(Op.getOperand(9), "masked TSUB PredInv", 1);
-  getV5ConstantOperand(Op.getOperand(10), "masked TSUB Zero", 1);
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  // TLSU contract uses LB0=columns and LB1=rows.
-  for (unsigned Index : {3u, 2u}) {
-    if (isa<ConstantSDNode>(Op.getOperand(Index))) {
-      Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-      Ops.push_back(DAG.getTargetConstant(
-          cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-          MVT::i64));
-    } else {
-      Ops.push_back(Op.getOperand(Index));
-      Ops.push_back(DAG.getTargetConstant(0, DL, MVT::i64));
-    }
-  }
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(4), "masked TSUB data type", 31),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(5), "masked TSUB layout", 31),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      calculateVCallSizeMask(Op.getValueType()), DL, MVT::i64));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(Op.getOperand(8));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(9), "masked TSUB PredInv", 1),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(10), "masked TSUB Zero", 1),
-      DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_TSUB_MASKED, DL,
-                     DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTLEA(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  const uint64_t Rows =
-      getV5ConstantOperand(Op.getOperand(2), "TLEA rows", 32, false);
-  const uint64_t Cols =
-      getV5ConstantOperand(Op.getOperand(3), "TLEA columns", 32, false);
-  const uint64_t DataType = getV5ConstantOperand(
-      Op.getOperand(4), "TLEA source data type", 31);
-  if (DataType != LinxV5Op::DataType::S32 &&
-      DataType != LinxV5Op::DataType::U32 &&
-      DataType != LinxV5Op::DataType::S64 &&
-      DataType != LinxV5Op::DataType::U64)
-    report_fatal_error("TLEA source data type must be S32, U32, S64 or U64");
-  const uint64_t Layout =
-      getV5ConstantOperand(Op.getOperand(5), "TLEA layout", 31);
-  if (Layout != 0 && Layout != 29)
-    report_fatal_error("TLEA layout must be RowMajor or CUBE_M32");
-  const uint64_t ElementBits =
-      getV5ConstantOperand(Op.getOperand(7), "TLEA element width", 64);
-  if (ElementBits != 8 && ElementBits != 16 && ElementBits != 32 &&
-      ElementBits != 64)
-    report_fatal_error("TLEA element width must be 8, 16, 32 or 64 bits");
-  EVT SourceVT = Op.getOperand(6).getValueType();
-  EVT ResultVT = Op.getValueType();
-  if (!SourceVT.isFixedLengthVector() || !ResultVT.isFixedLengthVector() ||
-      !SourceVT.getScalarType().isInteger() ||
-      !ResultVT.getScalarType().isInteger() ||
-      SourceVT.getVectorNumElements() != ResultVT.getVectorNumElements() ||
-      Rows > UINT64_MAX / Cols ||
-      Rows * Cols != SourceVT.getVectorNumElements() ||
-      (Layout == 29 && Rows != 32) ||
-      (SourceVT.getScalarSizeInBits() != 32 &&
-       SourceVT.getScalarSizeInBits() != 64) ||
-      ResultVT.getScalarSizeInBits() != 64)
-    report_fatal_error(
-        "TLEA requires equal-lane i32/i64 source and i64 destination Tiles");
-  if (((DataType == LinxV5Op::DataType::S32 ||
-        DataType == LinxV5Op::DataType::U32) &&
-       SourceVT.getScalarSizeInBits() != 32) ||
-      ((DataType == LinxV5Op::DataType::S64 ||
-        DataType == LinxV5Op::DataType::U64) &&
-       SourceVT.getScalarSizeInBits() != 64))
-    report_fatal_error("TLEA source data type does not match index Tile width");
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  for (unsigned Index : {2u, 3u}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(
-        cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-        MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DataType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(calculateVCallSizeMask(ResultVT), DL,
-                                      MVT::i64));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(DAG.getConstant(ElementBits, DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_TLEA, DL,
-                     DAG.getVTList(ResultVT, MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTBinary(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  const uint64_t Rows =
-      getV5ConstantOperand(Op.getOperand(2), "element binary rows", 32, false);
-  const uint64_t Cols =
-      getV5ConstantOperand(Op.getOperand(3), "element binary columns", 32,
-                           false);
-  const uint64_t DataType = getV5ConstantOperand(
-      Op.getOperand(4), "element binary data type", 31);
-  const uint64_t Layout =
-      getV5ConstantOperand(Op.getOperand(5), "element binary layout", 31);
-  const uint64_t Opcode =
-      getV5ConstantOperand(Op.getOperand(6), "element binary opcode", 9);
-
-  EVT ResultVT = Op.getValueType();
-  EVT LHSVT = Op.getOperand(7).getValueType();
-  EVT RHSVT = Op.getOperand(8).getValueType();
-  const bool IntegerProfile = DataType == LinxV5Op::DataType::U32 ||
-                              DataType == LinxV5Op::DataType::S32;
-  const bool F32Norm =
-      DataType == LinxV5Op::DataType::FP32 && Layout == 0 &&
-      ((Rows == 16 && Cols == 32 && ResultVT == MVT::v512f32) ||
-       (Rows == 1 && Cols == 32 && ResultVT == MVT::v32f32));
-  const bool IntegerCube = Rows == 32 && Cols == 1 && IntegerProfile &&
-                           Layout == 29 && ResultVT == MVT::v32i32;
-  if ((!IntegerCube && !F32Norm) || LHSVT != ResultVT || RHSVT != ResultVT)
-    report_fatal_error(
-        "element binary requires an exact U32/S32 CUBE_M32 or FP32 NORM "
-        "profile");
-
-  static constexpr uint64_t PTOSelectors[] = {
-      LinxV5Op::TileOPTEPL::TADD, LinxV5Op::TileOPTEPL::TSUB,
-      LinxV5Op::TileOPTEPL::TMUL, LinxV5Op::TileOPTEPL::TDIV,
-      LinxV5Op::TileOPTEPL::TREM, LinxV5Op::TileOPTEPL::TAND,
-      LinxV5Op::TileOPTEPL::TOR,  LinxV5Op::TileOPTEPL::TXOR,
-      LinxV5Op::TileOPTEPL::TSHL, LinxV5Op::TileOPTEPL::TSHR};
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  for (unsigned Index : {2u, 3u}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(
-        cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-        MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DataType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(calculateVCallSizeMask(ResultVT), DL,
-                                      MVT::i64));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(Op.getOperand(8));
-  Ops.push_back(DAG.getTargetConstant(PTOSelectors[Opcode], DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_TBINARY, DL,
-                     DAG.getVTList(ResultVT, MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTBinaryGPRMasked(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  const uint64_t Rows = getV5ConstantOperand(
-      Op.getOperand(2), "GPR-masked element binary rows", 32, false);
-  const uint64_t Cols = getV5ConstantOperand(
-      Op.getOperand(3), "GPR-masked element binary columns", 32, false);
-  const uint64_t DataType = getV5ConstantOperand(
-      Op.getOperand(4), "GPR-masked element binary data type", 31);
-  const uint64_t Layout = getV5ConstantOperand(
-      Op.getOperand(5), "GPR-masked element binary layout", 31);
-  const uint64_t Opcode = getV5ConstantOperand(
-      Op.getOperand(6), "GPR-masked element binary opcode", 9);
-  const uint64_t PredInv = getV5ConstantOperand(
-      Op.getOperand(11), "GPR-masked element binary PredInv", 1);
-  const uint64_t Zero = getV5ConstantOperand(
-      Op.getOperand(12), "GPR-masked element binary Zero", 1);
-  const auto *MaskHigh = dyn_cast<ConstantSDNode>(Op.getOperand(10));
-  EVT ResultVT = Op.getValueType();
-  const bool IntegerProfile = DataType == LinxV5Op::DataType::U32 ||
-                              DataType == LinxV5Op::DataType::S32;
-  const bool WideIntegerProfile = DataType == LinxV5Op::DataType::U64 ||
-                                  DataType == LinxV5Op::DataType::S64;
-  const bool F32Profile = DataType == LinxV5Op::DataType::FP32;
-  const bool F16Profile = DataType == LinxV5Op::DataType::FP16;
-  const bool DenseInteger =
-      IntegerProfile && Rows == 32 && Cols == 2 && ResultVT == MVT::v64i32;
-  const bool NativeWideInteger = WideIntegerProfile && Rows == 32 &&
-                                 Cols == 1 && ResultVT == MVT::v32i64;
-  const bool DenseWideAddress = WideIntegerProfile && Rows == 32 && Cols == 2 &&
-                                ResultVT == MVT::v64i64;
-  const bool DenseF16 = F16Profile && Rows == 32 && Cols == 2 &&
-                        ResultVT == MVT::v64f16 && Opcode <= 1;
-  if (Rows != 32 ||
-      (Cols != 1 && !DenseF16 && !DenseInteger && !DenseWideAddress) ||
-      (!IntegerProfile && !WideIntegerProfile && !F32Profile && !F16Profile) ||
-      Layout != 29 ||
-      (F32Profile   ? ResultVT != MVT::v32f32 || Opcode > 1
-       : F16Profile ? !DenseF16
-       : WideIntegerProfile ? !NativeWideInteger && !DenseWideAddress
-                            : (ResultVT != MVT::v32i32 && !DenseInteger)) ||
-      Op.getOperand(7).getValueType() != ResultVT ||
-      Op.getOperand(8).getValueType() != ResultVT ||
-      Op.getOperand(9).getValueType() != MVT::i64 ||
-      Op.getOperand(10).getValueType() != MVT::i64 || !MaskHigh ||
-      MaskHigh->getZExtValue() != 0 || PredInv != 0 || Zero != 1)
-    report_fatal_error(
-        "GPR-masked element binary requires an exact admitted logical32 or "
-        "dense64 CUBE_M32 Tile, one low mask word and zero inactive lanes");
-  static constexpr uint64_t PTOSelectors[] = {
-      LinxV5Op::TileOPTEPL::TADD, LinxV5Op::TileOPTEPL::TSUB,
-      LinxV5Op::TileOPTEPL::TMUL, LinxV5Op::TileOPTEPL::TDIV,
-      LinxV5Op::TileOPTEPL::TREM, LinxV5Op::TileOPTEPL::TAND,
-      LinxV5Op::TileOPTEPL::TOR,  LinxV5Op::TileOPTEPL::TXOR,
-      LinxV5Op::TileOPTEPL::TSHL, LinxV5Op::TileOPTEPL::TSHR};
-  SmallVector<SDValue> Ops = {Op.getOperand(0)};
-  for (uint64_t Dim : {Rows, Cols}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(Dim, DL, MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DataType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(calculateVCallSizeMask(ResultVT), DL,
-                                      MVT::i64));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(Op.getOperand(8));
-  Ops.push_back(DAG.getTargetConstant(PTOSelectors[Opcode], DL, MVT::i64));
-  Ops.push_back(Op.getOperand(9));
-  Ops.push_back(Op.getOperand(10));
-  Ops.push_back(DAG.getTargetConstant(PredInv, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Zero, DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_TBINARY_GPR_MASKED, DL,
-                     DAG.getVTList(ResultVT, MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTNegGPRMasked(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  const uint64_t Rows = getV5ConstantOperand(Op.getOperand(2), "masked TNEG rows", 32, false);
-  const uint64_t Cols = getV5ConstantOperand(Op.getOperand(3), "masked TNEG columns", 32, false);
-  const uint64_t DType = getV5ConstantOperand(Op.getOperand(4), "masked TNEG data type", 31);
-  const uint64_t Layout = getV5ConstantOperand(Op.getOperand(5), "masked TNEG layout", 31);
-  const bool FP32Profile = DType == LinxV5Op::DataType::FP32 && Cols == 1 &&
-                           Op.getValueType() == MVT::v32f32;
-  const bool FP16Profile = DType == LinxV5Op::DataType::FP16 && Cols == 2 &&
-                           Op.getValueType() == MVT::v64f16;
-  if (Rows != 32 || (!FP32Profile && !FP16Profile) || Layout != 29 ||
-      Op.getOperand(6).getValueType() != Op.getValueType() ||
-      Op.getOperand(7).getValueType() != MVT::i64)
-    report_fatal_error("GPR-masked TNEG requires exact 32x1 FP32 CUBE_M32 "
-                       "Tiles and one low mask word");
-  SmallVector<SDValue> Ops = {Op.getOperand(0)};
-  for (uint64_t Dim : {Rows, Cols}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(Dim, DL, MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(calculateVCallSizeMask(Op.getValueType()), DL, MVT::i64));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  return DAG.getNode(LinxV5ISD::EW_TNEG_GPR_MASKED, DL,
-                     DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTCVTGPRMasked(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  const uint64_t Rows =
-      getV5ConstantOperand(Op.getOperand(2), "masked TCVT rows", 32, false);
-  const uint64_t Cols =
-      getV5ConstantOperand(Op.getOperand(3), "masked TCVT columns", 32, false);
-  const uint64_t SrcDType = getV5ConstantOperand(
-      Op.getOperand(4), "masked TCVT source data type", 31);
-  const uint64_t DstDType = getV5ConstantOperand(
-      Op.getOperand(5), "masked TCVT destination data type", 31);
-  const uint64_t Layout =
-      getV5ConstantOperand(Op.getOperand(6), "masked TCVT layout", 31);
-  const uint64_t RMode =
-      getV5ConstantOperand(Op.getOperand(7), "masked TCVT rounding mode", 7);
-  const uint64_t Sat =
-      getV5ConstantOperand(Op.getOperand(8), "masked TCVT saturation", 1);
-  const uint64_t PredInv = getV5ConstantOperand(
-      Op.getOperand(12), "masked TCVT predicate inversion", 1);
-  const uint64_t Zero =
-      getV5ConstantOperand(Op.getOperand(13), "masked TCVT zeroing", 1);
-  EVT ResultVT = Op.getValueType();
-  EVT SourceVT = Op.getOperand(9).getValueType();
-  const bool SourceType = SrcDType == LinxV5Op::DataType::S64 ||
-                          SrcDType == LinxV5Op::DataType::U64;
-  const bool DestinationType = DstDType == LinxV5Op::DataType::S32 ||
-                               DstDType == LinxV5Op::DataType::U32;
-  const auto *MaskHigh = dyn_cast<ConstantSDNode>(Op.getOperand(11));
-  if (Rows != 32 || Cols != 1 || !SourceType || !DestinationType ||
-      Layout != 29 || RMode != 0 || Sat != 0 || ResultVT != MVT::v32i32 ||
-      SourceVT != MVT::v32i64 ||
-      Op.getOperand(10).getValueType() != MVT::i64 ||
-      Op.getOperand(11).getValueType() != MVT::i64 || !MaskHigh ||
-      MaskHigh->getZExtValue() != 0 || PredInv != 0 || Zero != 1)
-    report_fatal_error(
-        "GPR-masked TCVT requires exact logical32 S64/U64 to S32/U32 "
-        "CUBE_M32 narrowing, RNONE, Sat=0, one low mask word and zero "
-        "inactive lanes");
-
-  SmallVector<SDValue> Ops = {Op.getOperand(0)};
-  for (uint64_t Dim : {Rows, Cols}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(Dim, DL, MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(SrcDType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(DstDType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(calculateVCallSizeMask(ResultVT), DL,
-                                      MVT::i64));
-  Ops.push_back(Op.getOperand(9));
-  Ops.push_back(DAG.getTargetConstant(RMode, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Sat, DL, MVT::i64));
-  Ops.push_back(Op.getOperand(10));
-  Ops.push_back(Op.getOperand(11));
-  Ops.push_back(DAG.getTargetConstant(PredInv, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Zero, DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_TCVT_GPR_MASKED, DL,
-                     DAG.getVTList(ResultVT, MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTCI(SDLoc &DL, SDValue Op,
-                                                  SelectionDAG &DAG,
-                                                  bool ExplicitRow) const {
-  unsigned PhysicalCols = 0;
-  if (ExplicitRow) {
-    PhysicalCols = getV5ConstantOperand(Op.getOperand(8),
-                                        "NORM physical columns", 2048, false);
-    uint64_t ValidCols = getV5ConstantOperand(
-        Op.getOperand(3), "NORM valid columns", 2048, false);
-    if (getV5ConstantOperand(Op.getOperand(2), "NORM rows", 1, false) != 1 ||
-        getV5ConstantOperand(Op.getOperand(4), "NORM dtype", 31) != 25 ||
-        getV5ConstantOperand(Op.getOperand(5), "NORM layout", 31) != 0 ||
-        !((PhysicalCols == 128 && (ValidCols == 32 || ValidCols == 128)) ||
-          (PhysicalCols == 2048 && ValidCols == 2048)))
-      report_fatal_error("unsupported NORM U32 row descriptor");
-  }
-
-  uint64_t Rows = getV5ConstantOperand(Op.getOperand(2), "TCI rows", 32, false);
-  uint64_t Cols =
-      getV5ConstantOperand(Op.getOperand(3), "TCI columns", 2048, false);
-  uint64_t DType = getV5ConstantOperand(Op.getOperand(4), "TCI data type", 31);
-  uint64_t Layout = getV5ConstantOperand(Op.getOperand(5), "TCI layout", 31);
-  EVT ResultVT = Op.getValueType();
-  if (!ResultVT.isFixedLengthVector() ||
-      !ResultVT.getScalarType().isInteger() || Rows > UINT64_MAX / Cols ||
-      (ExplicitRow ? PhysicalCols : Rows * Cols) !=
-          ResultVT.getVectorNumElements() ||
-      (Layout != 0 && Layout != 29) || (Layout == 29 && Rows != 32) ||
-      ((DType == LinxV5Op::DataType::S32 || DType == LinxV5Op::DataType::U32)
-           ? ResultVT.getScalarSizeInBits() != 32
-       : (DType == LinxV5Op::DataType::S64 || DType == LinxV5Op::DataType::U64)
-           ? ResultVT.getScalarSizeInBits() != 64
-           : true))
-    report_fatal_error(
-        "TCI requires an exact-shape integer S32/U32/S64/U64 Tile");
-  SmallVector<SDValue> Ops = {Op.getOperand(0)};
-  for (uint64_t Dim : {Rows, Cols}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(Dim, DL, MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(calculateVCallSizeMask(Op.getValueType()),
-                                      DL, MVT::i64));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  if (ExplicitRow)
-    Ops.push_back(DAG.getTargetConstant(PhysicalCols, DL, MVT::i64));
-  return DAG.getNode(ExplicitRow ? LinxV5ISD::EW_TCI_ROW : LinxV5ISD::EW_TCI,
-                     DL, DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTCMPSGPR(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG, bool Masked) const {
-  uint64_t Rows = getV5ConstantOperand(Op.getOperand(2), "TCMPS rows", 32, false);
-  uint64_t Cols = getV5ConstantOperand(Op.getOperand(3), "TCMPS columns", 32, false);
-  uint64_t DType = getV5ConstantOperand(Op.getOperand(4), "TCMPS data type", 31);
-  uint64_t Layout = getV5ConstantOperand(Op.getOperand(5), "TCMPS layout", 31);
-  uint64_t Cmp = getV5ConstantOperand(Op.getOperand(8), "TCMPS comparison", 5);
-  EVT SourceVT = Op.getOperand(6).getValueType();
-  const bool F32Profile = Masked && DType == LinxV5Op::DataType::FP32;
-  const bool F16Profile = Masked && DType == LinxV5Op::DataType::FP16;
-  if (!SourceVT.isFixedLengthVector() ||
-      (!SourceVT.getScalarType().isInteger() && !F32Profile && !F16Profile) ||
-      Rows > UINT64_MAX / Cols ||
-      Rows * Cols != SourceVT.getVectorNumElements() || Rows * Cols > 64 ||
-      Layout != 29 || Rows != 32 ||
-      ((DType == LinxV5Op::DataType::S32 || DType == LinxV5Op::DataType::U32)
-           ? SourceVT.getScalarSizeInBits() != 32
-       : (DType == LinxV5Op::DataType::S64 || DType == LinxV5Op::DataType::U64)
-           ? SourceVT.getScalarSizeInBits() != 64
-       : F32Profile ? SourceVT != MVT::v32f32
-       : F16Profile ? SourceVT != MVT::v64f16
-                    : true) ||
-      Op.getOperand(7).getValueType() != MVT::i64 ||
-      (Masked &&
-       ((!F32Profile && !F16Profile) || (F16Profile ? Cols != 2 : Cols != 1) ||
-        Op.getOperand(9).getValueType() != MVT::i64)))
-    report_fatal_error(
-        "TCMPS GPR requires a 32-row exact-shape integer CUBE_M32 Tile; masked FP32 supports the same shape");
-  SmallVector<SDValue> Ops = {Op.getOperand(0)};
-  for (uint64_t Dim : {Rows, Cols}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(Dim, DL, MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(DAG.getTargetConstant(Cmp, DL, MVT::i64));
-  if (Masked)
-    Ops.push_back(Op.getOperand(9));
-  return DAG.getNode(Masked ? LinxV5ISD::EW_TCMPS_GPR_MASKED
-                            : LinxV5ISD::EW_TCMPS_GPR, DL,
-                     DAG.getVTList(MVT::i64, MVT::Other), Ops);
-}
-
-
-SDValue LinxV5TargetLowering::lowerIndexedTLSURange(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  SDValue Base;
-  switch (cast<ConstantSDNode>(Op.getOperand(1))->getZExtValue()) {
-  case Intrinsic::linx_experimental_ew_mgather_masked_range:
-    Base = lowerElementwiseMGatherMasked(DL, Op, DAG);
-    break;
-  case Intrinsic::linx_experimental_ew_mgather_gpr_masked_range:
-    Base = lowerElementwiseMGatherGPRMasked(DL, Op, DAG);
-    break;
-  case Intrinsic::linx_experimental_ew_mscatter_masked_range:
-    Base = lowerElementwiseMScatterMasked(DL, Op, DAG);
-    break;
-  case Intrinsic::linx_experimental_ew_mscatter_gpr_masked_range:
-    Base = lowerElementwiseMScatterGPRMasked(DL, Op, DAG);
-    break;
-  case Intrinsic::linx_experimental_ew_mgather_add_range:
-    Base = lowerElementwiseMGatherAdd(DL, Op, DAG);
-    break;
-  case Intrinsic::linx_experimental_ew_mgather_add_masked_range:
-    Base = lowerElementwiseMGatherAddMasked(DL, Op, DAG);
-    break;
-  case Intrinsic::linx_experimental_ew_mscatter_add_range:
-    Base = lowerElementwiseMScatterAdd(DL, Op, DAG);
-    break;
-  case Intrinsic::linx_experimental_ew_mscatter_add_predicate_range:
-    Base = lowerElementwiseMScatterAddPredicate(DL, Op, DAG);
-    break;
-  default: llvm_unreachable("unexpected indexed range intrinsic");
-  }
-  unsigned Count = Op.getNumOperands();
-  SDValue Minimum = Op.getOperand(Count - 2);
-  SDValue Maximum = Op.getOperand(Count - 1);
-  if (Minimum.getValueType() != MVT::i64 || Maximum.getValueType() != MVT::i64)
-    report_fatal_error("indexed TLSU range bounds must be i64 byte displacements");
-  // An explicit singleton zero range must not become the absent selector pair.
-  Register Bound = DAG.getMachineFunction().getRegInfo().createVirtualRegister(
-      &LinxV5::GRNoR0RegClass);
-  SDValue Chain = DAG.getCopyToReg(Base.getOperand(0), DL, Bound, Minimum);
-  Minimum = DAG.getCopyFromReg(Chain, DL, Bound, MVT::i64);
-  SmallVector<SDValue> Operands(Base->op_begin(), Base->op_end());
-  Operands[0] = Minimum.getValue(1);
-  Operands.push_back(Minimum);
-  Operands.push_back(Maximum);
-  Operands.push_back(DAG.getTargetConstant(Base.getOpcode(), DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_INDEXED_RANGE, DL, Base->getVTList(), Operands);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseMGatherMasked(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  getV5ConstantOperand(Op.getOperand(2), "masked MGATHER rows", 32, false);
-  getV5ConstantOperand(Op.getOperand(3), "masked MGATHER cols", 32, false);
-  getV5ConstantOperand(Op.getOperand(4), "masked MGATHER data type", 31);
-  getV5ConstantOperand(Op.getOperand(5), "masked MGATHER pad", 3);
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  // TLSU contract uses LB0=columns and LB1=rows.
-  for (unsigned Index : {3u, 2u}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(
-        cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-        MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(4), "masked MGATHER data type", 31),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(5), "masked MGATHER pad", 3), DL,
-      MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      calculateVCallSizeMask(Op.getValueType()), DL, MVT::i64));
-  Ops.push_back(Op.getOperand(6)); // base pointer
-  Ops.push_back(Op.getOperand(7)); // logical element offsets
-  Ops.push_back(Op.getOperand(8)); // predicate tile
-  return DAG.getNode(LinxV5ISD::EW_MGATHER_MASKED, DL,
-                     DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseMGatherGPRMasked(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  uint64_t Rows = getV5ConstantOperand(
-      Op.getOperand(2), "GPR-masked MGATHER rows", 32, false);
-  uint64_t Cols = getV5ConstantOperand(
-      Op.getOperand(3), "GPR-masked MGATHER cols", 32, false);
-  uint64_t DType = getV5ConstantOperand(
-      Op.getOperand(4), "GPR-masked MGATHER data type", 31);
-  uint64_t Pad = getV5ConstantOperand(
-      Op.getOperand(5), "GPR-masked MGATHER pad", 3);
-  uint64_t Layout = getV5ConstantOperand(
-      Op.getOperand(6), "GPR-masked MGATHER layout", 31);
-  uint64_t IndexDType = getV5ConstantOperand(
-      Op.getOperand(7), "GPR-masked MGATHER index data type", 31);
-  uint64_t PredInv = getV5ConstantOperand(
-      Op.getOperand(12), "GPR-masked MGATHER PredInv", 1);
-  uint64_t Zero = getV5ConstantOperand(
-      Op.getOperand(13), "GPR-masked MGATHER Zero", 1);
-  EVT ResultVT = Op.getValueType();
-  EVT OffsetVT = Op.getOperand(9).getValueType();
-  const auto *MaskHigh = dyn_cast<ConstantSDNode>(Op.getOperand(11));
-  const bool ValidValue =
-      (DType == LinxV5Op::DataType::U32 &&
-       (ResultVT == MVT::v32i32 || ResultVT == MVT::v64i32)) ||
-      ((DType == LinxV5Op::DataType::S64 ||
-        DType == LinxV5Op::DataType::U64) && ResultVT == MVT::v32i64) ||
-      (DType == LinxV5Op::DataType::U16 && ResultVT == MVT::v64i16) ||
-      (DType == LinxV5Op::DataType::FP32 && ResultVT == MVT::v32f32) ||
-      (DType == LinxV5Op::DataType::FP16 && ResultVT == MVT::v64f16);
-  if (!ValidValue ||
-      (IndexDType != LinxV5Op::DataType::S64 &&
-       IndexDType != LinxV5Op::DataType::U64) ||
-      Layout != 29 || Rows != 32 ||
-      ((DType == LinxV5Op::DataType::FP16 ||
-        DType == LinxV5Op::DataType::U16 || ResultVT == MVT::v64i32)
-           ? Cols != 2
-           : Cols != 1) ||
-      Pad != LinxV5Op::PadValue::Zero || PredInv != 0 || Zero != 1 ||
-      MaskHigh == nullptr || MaskHigh->getZExtValue() != 0 ||
-      OffsetVT != (Cols == 2 ? MVT::v64i64 : MVT::v32i64) ||
-      Op.getOperand(10).getValueType() != MVT::i64 ||
-      Op.getOperand(11).getValueType() != MVT::i64)
-    report_fatal_error(
-        "GPR-masked MGATHER requires an exact admitted S64/U64/U16/U32/FP16/FP32 "
-        "element profile, S64/U64 byte "
-        "offsets, CUBE_M32, one low GPR mask word and zero inactive lanes");
-
-  SmallVector<SDValue> Ops = {Op.getOperand(0)};
-  for (uint64_t Dim : {Cols, Rows}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(Dim, DL, MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Pad, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(calculateVCallSizeMask(ResultVT), DL,
-                                      MVT::i64));
-  Ops.push_back(Op.getOperand(8));  // base pointer
-  Ops.push_back(Op.getOperand(9));  // U64 byte offsets
-  Ops.push_back(Op.getOperand(10)); // execution-mask low word
-  Ops.push_back(Op.getOperand(11)); // execution-mask high word
-  Ops.push_back(DAG.getTargetConstant(PredInv, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Zero, DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_MGATHER_GPR_MASKED, DL,
-                     DAG.getVTList(ResultVT, MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseMScatterMasked(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  getV5ConstantOperand(Op.getOperand(2), "masked MSCATTER rows", 32, false);
-  getV5ConstantOperand(Op.getOperand(3), "masked MSCATTER cols", 32, false);
-  getV5ConstantOperand(Op.getOperand(4), "masked MSCATTER data type", 31);
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  // TLSU contract uses LB0=columns and LB1=rows.
-  for (unsigned Index : {3u, 2u}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(
-        cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-        MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(4), "masked MSCATTER data type", 31),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      calculateVCallSizeMask(Op.getOperand(6).getValueType()), DL, MVT::i64));
-  Ops.push_back(Op.getOperand(5)); // base pointer
-  Ops.push_back(Op.getOperand(6)); // source tile
-  Ops.push_back(Op.getOperand(7)); // logical element offsets
-  Ops.push_back(Op.getOperand(8)); // predicate tile
-  return DAG.getNode(LinxV5ISD::EW_MSCATTER_MASKED, DL,
-                     DAG.getVTList(MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseMScatterGPRMasked(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  const uint64_t Rows = getV5ConstantOperand(
-      Op.getOperand(2), "GPR-masked MSCATTER rows", 32, false);
-  const uint64_t Cols = getV5ConstantOperand(
-      Op.getOperand(3), "GPR-masked MSCATTER columns", 32, false);
-  const uint64_t DataType = getV5ConstantOperand(
-      Op.getOperand(4), "GPR-masked MSCATTER data type", 31);
-  const uint64_t Layout = getV5ConstantOperand(
-      Op.getOperand(5), "GPR-masked MSCATTER layout", 31);
-  const uint64_t IndexDataType = getV5ConstantOperand(
-      Op.getOperand(6), "GPR-masked MSCATTER index data type", 31);
-  const uint64_t PredInv = getV5ConstantOperand(
-      Op.getOperand(12), "GPR-masked MSCATTER PredInv", 1);
-  const uint64_t Zero = getV5ConstantOperand(
-      Op.getOperand(13), "GPR-masked MSCATTER Zero", 1);
-  const auto *MaskHigh = dyn_cast<ConstantSDNode>(Op.getOperand(11));
-  const EVT ValueVT = Op.getOperand(9).getValueType();
-  const bool ValidValue =
-      ((DataType == LinxV5Op::DataType::S32 ||
-        DataType == LinxV5Op::DataType::U32) &&
-       (ValueVT == MVT::v32i32 || ValueVT == MVT::v64i32)) ||
-      ((DataType == LinxV5Op::DataType::S64 ||
-        DataType == LinxV5Op::DataType::U64) && ValueVT == MVT::v32i64) ||
-      (DataType == LinxV5Op::DataType::U16 && ValueVT == MVT::v64i16) ||
-      (DataType == LinxV5Op::DataType::FP32 && ValueVT == MVT::v32f32) ||
-      (DataType == LinxV5Op::DataType::FP16 && ValueVT == MVT::v64f16);
-  if (Rows != 32 ||
-      ((DataType == LinxV5Op::DataType::FP16 ||
-        DataType == LinxV5Op::DataType::U16 || ValueVT == MVT::v64i32)
-           ? Cols != 2
-           : Cols != 1) ||
-      !ValidValue || Layout != 29 ||
-      (IndexDataType != LinxV5Op::DataType::S64 &&
-       IndexDataType != LinxV5Op::DataType::U64) ||
-      Op.getOperand(8).getValueType() !=
-          (Cols == 2 ? MVT::v64i64 : MVT::v32i64) ||
-      Op.getOperand(10).getValueType() != MVT::i64 ||
-      Op.getOperand(11).getValueType() != MVT::i64 || !MaskHigh ||
-      MaskHigh->getZExtValue() != 0 || Zero != 0)
-    report_fatal_error(
-        "GPR-masked MSCATTER requires an exact admitted S64/U64/U16/S32/U32/FP16/FP32 "
-        "element profile, S64/U64 "
-        "byte offsets, CUBE_M32, one low mask word and merge-inactive stores");
-  SmallVector<SDValue> Ops = {Op.getOperand(0)};
-  for (uint64_t Dim : {Cols, Rows}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(Dim, DL, MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DataType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      calculateVCallSizeMask(Op.getOperand(9).getValueType()), DL, MVT::i64));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(Op.getOperand(8));
-  Ops.push_back(Op.getOperand(9));
-  Ops.push_back(Op.getOperand(10));
-  Ops.push_back(Op.getOperand(11));
-  Ops.push_back(DAG.getTargetConstant(PredInv, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Zero, DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_MSCATTER_GPR_MASKED, DL,
-                     DAG.getVTList(MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseMGatherAdd(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  getV5ConstantOperand(Op.getOperand(2), "MGATHER_ADD rows", 32, false);
-  getV5ConstantOperand(Op.getOperand(3), "MGATHER_ADD cols", 32, false);
-  getV5ConstantOperand(Op.getOperand(4), "MGATHER_ADD data type", 31);
-  getV5ConstantOperand(Op.getOperand(5), "MGATHER_ADD pad", 3);
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  for (unsigned Index : {3u, 2u}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(
-        cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-        MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(4), "MGATHER_ADD data type", 31),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(5), "MGATHER_ADD pad", 3), DL,
-      MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      calculateVCallSizeMask(Op.getValueType()), DL, MVT::i64));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(Op.getOperand(8));
-  return DAG.getNode(LinxV5ISD::EW_MGATHER_ADD, DL,
-                     DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseMGatherAddMasked(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  uint64_t Rows = getV5ConstantOperand(Op.getOperand(2), "masked MGATHER_ADD rows", 32, false);
-  uint64_t Cols = getV5ConstantOperand(Op.getOperand(3), "masked MGATHER_ADD cols", 32, false);
-  uint64_t DType = getV5ConstantOperand(Op.getOperand(4), "masked MGATHER_ADD data type", 31);
-  uint64_t Pad = getV5ConstantOperand(Op.getOperand(5), "masked MGATHER_ADD pad", 3);
-  uint64_t Layout = getV5ConstantOperand(Op.getOperand(6), "masked MGATHER_ADD layout", 31);
-  EVT ResultVT = Op.getValueType();
-  EVT OffsetVT = Op.getOperand(8).getValueType();
-  EVT ValueVT = Op.getOperand(9).getValueType();
-  const auto *MaskHigh = dyn_cast<ConstantSDNode>(Op.getOperand(11));
-  if (DType != LinxV5Op::DataType::U32 || Layout != 29 || Rows != 32 ||
-      Cols > 2 || MaskHigh == nullptr || MaskHigh->getZExtValue() != 0 ||
-      !ResultVT.isFixedLengthVector() || !OffsetVT.isFixedLengthVector() ||
-      !ValueVT.isFixedLengthVector() ||
-      !ResultVT.getScalarType().isInteger() ||
-      !OffsetVT.getScalarType().isInteger() ||
-      !ValueVT.getScalarType().isInteger() || Rows > UINT64_MAX / Cols ||
-      Rows * Cols != ResultVT.getVectorNumElements() ||
-      ResultVT.getVectorNumElements() != OffsetVT.getVectorNumElements() ||
-      ResultVT.getVectorNumElements() != ValueVT.getVectorNumElements() ||
-      ResultVT.getScalarSizeInBits() != 32 ||
-      ValueVT.getScalarSizeInBits() != 32 ||
-      OffsetVT.getScalarSizeInBits() != 64 ||
-      Op.getOperand(10).getValueType() != MVT::i64 ||
-      Op.getOperand(11).getValueType() != MVT::i64)
-    report_fatal_error(
-        "masked MGATHER_ADD requires exact-shape U32 values, U64 offsets, CUBE_M32 and one low GPR mask word");
-  SmallVector<SDValue> Ops = {Op.getOperand(0)};
-  for (uint64_t Dim : {Cols, Rows}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(Dim, DL, MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Pad, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(calculateVCallSizeMask(Op.getValueType()),
-                                      DL, MVT::i64));
-  for (unsigned Index = 7; Index <= 11; ++Index)
-    Ops.push_back(Op.getOperand(Index));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(12), "masked MGATHER_ADD PredInv", 1),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(13), "masked MGATHER_ADD Zero", 1),
-      DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_MGATHER_ADD_MASKED, DL,
-                     DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseMScatterAddPredicate(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  uint64_t Rows = getV5ConstantOperand(
-      Op.getOperand(2), "predicate atomic rows", 65535, false);
-  uint64_t Columns = getV5ConstantOperand(
-      Op.getOperand(3), "predicate atomic columns", 65535, false);
-  uint64_t PhysicalColumns = getV5ConstantOperand(
-      Op.getOperand(4), "predicate atomic physical columns", 65535, false);
-  uint64_t DataType = getV5ConstantOperand(
-      Op.getOperand(5), "predicate atomic data type", 31);
-  uint64_t Layout = getV5ConstantOperand(
-      Op.getOperand(6), "predicate atomic layout", 31);
-  uint64_t Invert = getV5ConstantOperand(
-      Op.getOperand(11), "predicate atomic inversion", 1);
-  EVT ValueType = Op.getOperand(8).getValueType();
-  EVT OffsetType = Op.getOperand(9).getValueType();
-  EVT PredicateType = Op.getOperand(10).getValueType();
-  unsigned ElementBits = DataType == LinxV5Op::DataType::U32 ||
-                                 DataType == LinxV5Op::DataType::S32 ||
-                                 DataType == LinxV5Op::DataType::FP32 ? 32 : 0;
-  if (ElementBits == 0 || Layout != 29 ||
-      Rows > 32 || Columns > PhysicalColumns ||
-      !isPowerOf2_64(PhysicalColumns) || !ValueType.isFixedLengthVector() ||
-      !OffsetType.isFixedLengthVector() || !PredicateType.isFixedLengthVector() ||
-      ValueType.getScalarSizeInBits() != ElementBits ||
-      !(ValueType.getScalarType().isInteger() ||
-        (ValueType.getScalarType() == MVT::f32 &&
-         DataType == LinxV5Op::DataType::FP32)) ||
-      !OffsetType.getScalarType().isInteger() ||
-      (OffsetType.getScalarSizeInBits() != 64 &&
-       OffsetType.getScalarSizeInBits() != 32) ||
-      (PredicateType.getScalarType() != MVT::i8 &&
-       PredicateType.getScalarType() != MVT::i32) ||
-      ValueType.getVectorNumElements() != 32 * PhysicalColumns ||
-      ValueType.getSizeInBits() > 262144 * 8 ||
-      OffsetType.getSizeInBits() < 32 * Columns * 64 ||
-      OffsetType.getSizeInBits() % 2048 != 0 ||
-      !isPowerOf2_64(OffsetType.getSizeInBits() / 2048) ||
-      OffsetType.getSizeInBits() > 262144 * 8 ||
-      PredicateType.getSizeInBits() < 32 * Columns * 8 ||
-      PredicateType.getSizeInBits() % 1024 != 0 ||
-      !isPowerOf2_64(PredicateType.getSizeInBits() / 1024) ||
-      PredicateType.getSizeInBits() < 1024 ||
-      PredicateType.getSizeInBits() > 262144 * 8)
-    report_fatal_error("predicate MSCATTER_ADD requires Local CUBE M32, "
-                       "exact physical S32/U32/FP32 values, 64-bit byte offsets "
-                       "and a U8 PredicateCell carrier");
-  SmallVector<SDValue> Operands = {
-      Op.getOperand(0), Op.getOperand(8), Op.getOperand(9),
-      Op.getOperand(10), Op.getOperand(7)};
-  for (unsigned Index : {1u, 2u, 3u})
-    while (Operands[Index].getOpcode() == ISD::BITCAST)
-      Operands[Index] = Operands[Index].getOperand(0);
-  for (uint64_t Immediate : {Rows, Columns, PhysicalColumns, DataType, Layout,
-                             Invert})
-    Operands.push_back(DAG.getTargetConstant(Immediate, DL, MVT::i64));
-  return DAG.getNode(LinxV5ISD::EW_MSCATTER_ADD_PREDICATE, DL,
-                     DAG.getVTList(MVT::Other), Operands);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseMScatterAdd(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  getV5ConstantOperand(Op.getOperand(2), "MSCATTER_ADD rows", 32, false);
-  getV5ConstantOperand(Op.getOperand(3), "MSCATTER_ADD cols", 32, false);
-  getV5ConstantOperand(Op.getOperand(4), "MSCATTER_ADD data type", 31);
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  for (unsigned Index : {3u, 2u}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(
-        cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-        MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(4), "MSCATTER_ADD data type", 31),
-      DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      calculateVCallSizeMask(Op.getOperand(6).getValueType()), DL, MVT::i64));
-  Ops.push_back(Op.getOperand(5));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  return DAG.getNode(LinxV5ISD::EW_MSCATTER_ADD, DL,
-                     DAG.getVTList(MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTCmp(SDLoc &DL, SDValue Op,
-                                                   SelectionDAG &DAG,
-                                                   bool ExplicitRow) const {
-  unsigned PhysicalCols = 0;
-  if (ExplicitRow) {
-    PhysicalCols = getV5ConstantOperand(Op.getOperand(9),
-                                        "NORM physical columns", 2048, false);
-    uint64_t Rows = getV5ConstantOperand(Op.getOperand(2), "NORM rows", 16,
-                                        false);
-    uint64_t ValidCols = getV5ConstantOperand(
-        Op.getOperand(3), "NORM valid columns", 2048, false);
-    uint64_t DType =
-        getV5ConstantOperand(Op.getOperand(4), "NORM dtype", 31);
-    bool U32Row =
-        Rows == 1 && DType == LinxV5Op::DataType::U32 &&
-        ((PhysicalCols == 128 && (ValidCols == 32 || ValidCols == 128)) ||
-         (PhysicalCols == 2048 && ValidCols == 2048));
-    bool F32Tile = DType == LinxV5Op::DataType::FP32 &&
-                   PhysicalCols == 32 && ValidCols == 32 &&
-                   (Rows == 1 || Rows == 16);
-    if (getV5ConstantOperand(Op.getOperand(5), "NORM layout", 31) != 0 ||
-        (!U32Row && !F32Tile))
-      report_fatal_error("unsupported NORM numeric descriptor");
-  }
-
-  if (ExplicitRow) {
-    uint64_t Rows = cast<ConstantSDNode>(Op.getOperand(2))->getZExtValue();
-    uint64_t DType = cast<ConstantSDNode>(Op.getOperand(4))->getZExtValue();
-    unsigned PhysicalElements = Rows * PhysicalCols;
-    auto IsData = [&](EVT T) {
-      return T.isFixedLengthVector() &&
-             T.getScalarType() ==
-                 (DType == LinxV5Op::DataType::FP32 ? MVT::f32 : MVT::i32) &&
-             T.getVectorNumElements() == PhysicalElements;
-    };
-    auto IsPredicate = [&](EVT T) {
-      return T.isFixedLengthVector() && T.getScalarType() == MVT::i32 &&
-             T.getVectorNumElements() == std::max(32u, PhysicalElements / 4);
-    };
-    if (!IsPredicate(Op.getValueType()) ||
-        !IsData(Op.getOperand(6).getValueType()) ||
-        !IsData(Op.getOperand(7).getValueType()))
-      report_fatal_error("NORM TCMP requires matching numeric sources and "
-                         "packed predicate capacity");
-  }
-  getV5ConstantOperand(Op.getOperand(2), "TCMP rows", 32, false);
-  getV5ConstantOperand(Op.getOperand(3), "TCMP cols", 2048, false);
-  getV5ConstantOperand(Op.getOperand(4), "TCMP data type", 31);
-  getV5ConstantOperand(Op.getOperand(5), "TCMP layout", 31);
-  getV5ConstantOperand(Op.getOperand(8), "TCMP mode", 7);
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  for (unsigned Index : {2u, 3u}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(
-        cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-        MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(4), "TCMP data type", 31), DL,
-      MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      LinxV5Op::ArgFormat::NORM, DL,
-      MVT::i64));
-  // Predicate vectors are packed, but Local allocations still have the
-  // architectural 128-byte minimum. Do not widen them to U32 lane storage.
-  uint64_t PredicateBytes =
-      std::max(uint64_t(128), (Op.getValueType().getFixedSizeInBits() + 7) / 8);
-  if (!isPowerOf2_64(PredicateBytes))
-    report_fatal_error("TCMP predicate capacity must be a power of two");
-  Ops.push_back(
-      DAG.getTargetConstant(Log2_64(PredicateBytes) - 6, DL, MVT::i64));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(8), "TCMP mode", 7), DL, MVT::i64));
-  if (ExplicitRow)
-    Ops.push_back(DAG.getTargetConstant(PhysicalCols, DL, MVT::i64));
-  return DAG.getNode(ExplicitRow ? LinxV5ISD::EW_TCMP_ROW : LinxV5ISD::EW_TCMP,
-                     DL, DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTCmpGPR(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG, bool Masked) const {
-  const uint64_t Rows = getV5ConstantOperand(Op.getOperand(2), "TCMP GPR rows", 32, false);
-  const uint64_t Cols = getV5ConstantOperand(Op.getOperand(3), "TCMP GPR columns", 32, false);
-  const uint64_t DataType = getV5ConstantOperand(Op.getOperand(4), "TCMP GPR data type", 31);
-  const uint64_t Layout = getV5ConstantOperand(Op.getOperand(5), "TCMP GPR layout", 31);
-  const uint64_t Cmp = getV5ConstantOperand(Op.getOperand(8), "TCMP GPR comparison", 5);
-  const bool F32Profile = Masked && DataType == LinxV5Op::DataType::FP32;
-  const bool F16Profile = Masked && DataType == LinxV5Op::DataType::FP16;
-  const bool NativeI64 = !Masked && Cols == 1 &&
-                         (DataType == LinxV5Op::DataType::S64 ||
-                          DataType == LinxV5Op::DataType::U64);
-  const bool DenseInteger = !Masked && Rows == 32 && Cols == 2 &&
-                            (DataType == LinxV5Op::DataType::S32 ||
-                             DataType == LinxV5Op::DataType::U32);
-  EVT SourceVT = F16Profile     ? MVT::v64f16
-                 : F32Profile   ? MVT::v32f32
-                 : DenseInteger ? MVT::v64i32
-                 : NativeI64    ? MVT::v32i64
-                                : MVT::v32i32;
-  if (Rows != 32 || ((F16Profile || DenseInteger) ? Cols != 2 : Cols != 1) ||
-      Layout != 29 ||
-      (!NativeI64 && DataType != LinxV5Op::DataType::S32 &&
-       DataType != LinxV5Op::DataType::U32 && !F32Profile && !F16Profile) ||
-      Op.getOperand(6).getValueType() != SourceVT ||
-      Op.getOperand(7).getValueType() != SourceVT ||
-      (Masked && ((!F32Profile && !F16Profile) ||
-                  Op.getOperand(9).getValueType() != MVT::i64)))
-    report_fatal_error(
-        "TCMP GPR requires exact 32x1 S32/U32 CUBE_M32 Tiles; masked FP32 "
-        "supports the same shape");
-  SmallVector<SDValue> Ops = {Op.getOperand(0)};
-  for (uint64_t Dim : {Rows, Cols}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(Dim, DL, MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DataType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(DAG.getTargetConstant(Cmp, DL, MVT::i64));
-  if (Masked)
-    Ops.push_back(Op.getOperand(9));
-  return DAG.getNode(Masked ? LinxV5ISD::EW_TCMP_GPR_MASKED
-                            : LinxV5ISD::EW_TCMP_GPR, DL,
-                     DAG.getVTList(MVT::i64, MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTSel(SDLoc &DL, SDValue Op,
-                                                   SelectionDAG &DAG,
-                                                   bool ExplicitRow) const {
-  unsigned PhysicalCols = 0;
-  if (ExplicitRow) {
-    PhysicalCols = getV5ConstantOperand(Op.getOperand(9),
-                                        "NORM physical columns", 2048, false);
-    uint64_t Rows = getV5ConstantOperand(Op.getOperand(2), "NORM rows", 16,
-                                        false);
-    uint64_t ValidCols = getV5ConstantOperand(
-        Op.getOperand(3), "NORM valid columns", 2048, false);
-    uint64_t DType =
-        getV5ConstantOperand(Op.getOperand(4), "NORM dtype", 31);
-    bool U32Row =
-        Rows == 1 && DType == LinxV5Op::DataType::U32 &&
-        ((PhysicalCols == 128 && (ValidCols == 32 || ValidCols == 128)) ||
-         (PhysicalCols == 2048 && ValidCols == 2048));
-    bool F32Tile = DType == LinxV5Op::DataType::FP32 &&
-                   PhysicalCols == 32 && ValidCols == 32 &&
-                   (Rows == 1 || Rows == 16);
-    if (getV5ConstantOperand(Op.getOperand(5), "NORM layout", 31) != 0 ||
-        (!U32Row && !F32Tile))
-      report_fatal_error("unsupported NORM numeric descriptor");
-  }
-
-  if (ExplicitRow) {
-    uint64_t Rows = cast<ConstantSDNode>(Op.getOperand(2))->getZExtValue();
-    uint64_t DType = cast<ConstantSDNode>(Op.getOperand(4))->getZExtValue();
-    unsigned PhysicalElements = Rows * PhysicalCols;
-    auto IsData = [&](EVT T) {
-      return T.isFixedLengthVector() &&
-             T.getScalarType() ==
-                 (DType == LinxV5Op::DataType::FP32 ? MVT::f32 : MVT::i32) &&
-             T.getVectorNumElements() == PhysicalElements;
-    };
-    auto IsPredicate = [&](EVT T) {
-      return T.isFixedLengthVector() && T.getScalarType() == MVT::i32 &&
-             T.getVectorNumElements() == std::max(32u, PhysicalElements / 4);
-    };
-    if (!IsData(Op.getValueType()) ||
-        !IsPredicate(Op.getOperand(6).getValueType()) ||
-        !IsData(Op.getOperand(7).getValueType()) ||
-        !IsData(Op.getOperand(8).getValueType()))
-      report_fatal_error("NORM TSEL requires a packed predicate and matching "
-                         "numeric carriers");
-  }
-  getV5ConstantOperand(Op.getOperand(2), "TSEL rows", 32, false);
-  getV5ConstantOperand(Op.getOperand(3), "TSEL cols", 2048, false);
-  getV5ConstantOperand(Op.getOperand(4), "TSEL data type", 31);
-  getV5ConstantOperand(Op.getOperand(5), "TSEL layout", 31);
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Op.getOperand(0));
-  for (unsigned Index : {2u, 3u}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(
-        cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-        MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(4), "TSEL data type", 31), DL,
-      MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(5), "TSEL layout", 31), DL,
-      MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      calculateVCallSizeMask(Op.getValueType()), DL, MVT::i64));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  Ops.push_back(Op.getOperand(8));
-  if (ExplicitRow)
-    Ops.push_back(DAG.getTargetConstant(PhysicalCols, DL, MVT::i64));
-  return DAG.getNode(ExplicitRow ? LinxV5ISD::EW_TSEL_ROW : LinxV5ISD::EW_TSEL,
-                     DL, DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTSelGPR(
-    SDLoc &DL, SDValue Op, SelectionDAG &DAG) const {
-  const uint64_t Rows = getV5ConstantOperand(Op.getOperand(2), "TSEL GPR rows", 32, false);
-  const uint64_t Cols = getV5ConstantOperand(Op.getOperand(3), "TSEL GPR columns", 32, false);
-  const uint64_t DataType = getV5ConstantOperand(Op.getOperand(4), "TSEL GPR data type", 31);
-  const uint64_t Layout = getV5ConstantOperand(Op.getOperand(5), "TSEL GPR layout", 31);
-  const auto *MaskHigh = dyn_cast<ConstantSDNode>(Op.getOperand(7));
-  EVT ResultVT = Op.getValueType();
-  const bool F32Profile = DataType == LinxV5Op::DataType::FP32;
-  const bool F16Profile = DataType == LinxV5Op::DataType::FP16;
-  const bool U16Profile = DataType == LinxV5Op::DataType::U16;
-  const bool NativeI64 = Cols == 1 &&
-                         (DataType == LinxV5Op::DataType::S64 ||
-                          DataType == LinxV5Op::DataType::U64);
-  const bool DenseInteger = Cols == 2 && (DataType == LinxV5Op::DataType::S32 ||
-                                          DataType == LinxV5Op::DataType::U32);
-  if (Rows != 32 ||
-      ((F16Profile || U16Profile || DenseInteger) ? Cols != 2 : Cols != 1) ||
-      Layout != 29 ||
-      (DataType != LinxV5Op::DataType::S32 &&
-       DataType != LinxV5Op::DataType::U32 && !F32Profile && !F16Profile &&
-       !U16Profile && !NativeI64) ||
-      (U16Profile     ? ResultVT != MVT::v64i16
-       : F16Profile   ? ResultVT != MVT::v64f16
-       : F32Profile   ? ResultVT != MVT::v32f32
-       : DenseInteger ? ResultVT != MVT::v64i32
-       : NativeI64    ? ResultVT != MVT::v32i64
-                      : ResultVT != MVT::v32i32) ||
-      Op.getOperand(6).getValueType() != MVT::i64 || !MaskHigh ||
-      MaskHigh->getZExtValue() != 0 ||
-      Op.getOperand(8).getValueType() != ResultVT ||
-      Op.getOperand(9).getValueType() != ResultVT)
-    report_fatal_error(
-        "TSEL GPR requires an exact admitted 32x1 or dense64 CUBE_M32 Tile "
-        "and one low mask word");
-  SmallVector<SDValue> Ops = {Op.getOperand(0)};
-  for (uint64_t Dim : {Rows, Cols}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(Dim, DL, MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(DataType, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(calculateVCallSizeMask(ResultVT), DL,
-                                      MVT::i64));
-  Ops.push_back(Op.getOperand(8));
-  Ops.push_back(Op.getOperand(9));
-  Ops.push_back(Op.getOperand(6));
-  Ops.push_back(Op.getOperand(7));
-  return DAG.getNode(LinxV5ISD::EW_TSEL_GPR, DL,
-                     DAG.getVTList(ResultVT, MVT::Other), Ops);
-}
-
-SDValue LinxV5TargetLowering::lowerElementwiseTExpands(SDLoc &DL, SDValue Op,
-                                                       SelectionDAG &DAG,
-                                                       bool ExplicitRow) const {
-  unsigned PhysicalCols = 0;
-  if (ExplicitRow) {
-    PhysicalCols = getV5ConstantOperand(Op.getOperand(7),
-                                        "NORM physical columns", 2048, false);
-    uint64_t Rows = getV5ConstantOperand(Op.getOperand(2), "NORM rows", 16,
-                                        false);
-    uint64_t ValidCols = getV5ConstantOperand(
-        Op.getOperand(3), "NORM valid columns", 2048, false);
-    uint64_t DType =
-        getV5ConstantOperand(Op.getOperand(4), "NORM dtype", 31);
-    bool U32Row =
-        Rows == 1 && DType == LinxV5Op::DataType::U32 &&
-        ((PhysicalCols == 128 && (ValidCols == 32 || ValidCols == 128)) ||
-         (PhysicalCols == 2048 && ValidCols == 2048));
-    bool F32Tile = DType == LinxV5Op::DataType::FP32 &&
-                   PhysicalCols == 32 && ValidCols == 32 &&
-                   (Rows == 1 || Rows == 16);
-    if (getV5ConstantOperand(Op.getOperand(5), "NORM layout", 31) != 0 ||
-        (!U32Row && !F32Tile))
-      report_fatal_error("unsupported NORM numeric descriptor");
-  }
-
-  const uint64_t Rows = getV5ConstantOperand(Op.getOperand(2), "TEXPANDS rows", 32, false);
-  const uint64_t Cols =
-      getV5ConstantOperand(Op.getOperand(3), "TEXPANDS cols", 2048, false);
-  const uint64_t DType = getV5ConstantOperand(Op.getOperand(4), "TEXPANDS data type", 31);
-  const uint64_t Layout = getV5ConstantOperand(Op.getOperand(5), "TEXPANDS layout", 31);
-  if (Op.getOperand(6).getValueType().isInteger() &&
-      (DType != LinxV5Op::DataType::U32 || Layout != 0 || Rows != 1 ||
-       (Cols != 128 && Cols != 2048 && !(ExplicitRow && Cols == 32)) ||
-       !Op.getValueType().isFixedLengthVector() ||
-       Op.getValueType().getVectorNumElements() !=
-           (ExplicitRow ? PhysicalCols : Cols) ||
-       Op.getValueType().getScalarType() != MVT::i32 ||
-       Op.getOperand(6).getValueType() != MVT::i64))
-    report_fatal_error("integer TEXPANDS requires an exact full NORM U32 row");
-  if (DType == LinxV5Op::DataType::FP32) {
-    bool AdmittedProfile =
-        (Rows == 32 && Cols == 1 && Layout == 29 &&
-         Op.getValueType() == MVT::v32f32) ||
-        (ExplicitRow && Layout == 0 && Cols == 32 && PhysicalCols == 32 &&
-         ((Rows == 1 && Op.getValueType() == MVT::v32f32) ||
-          (Rows == 16 && Op.getValueType() == MVT::v512f32)));
-    if (!AdmittedProfile || Op.getOperand(6).getValueType() != MVT::f32)
-      report_fatal_error(
-          "FP32 TEXPANDS requires an exact admitted f32 Tile and scalar");
-  }
-  SDValue Chain = Op.getOperand(0);
-  SDValue Scalar = Op.getOperand(6);
-  if (ExplicitRow && DType == LinxV5Op::DataType::U32) {
-    // Keep an explicit source binding even for zero. Its temporary belongs to
-    // the register allocator; no physical scratch register is borrowed.
-    Register BoundScalar =
-        DAG.getMachineFunction().getRegInfo().createVirtualRegister(
-            &LinxV5::GRNoR0RegClass);
-    Chain = DAG.getCopyToReg(Chain, DL, BoundScalar, Scalar);
-    Scalar = DAG.getCopyFromReg(Chain, DL, BoundScalar, MVT::i64);
-    Chain = Scalar.getValue(1);
-  }
-  SmallVector<SDValue> Ops;
-  Ops.push_back(Chain);
-  for (unsigned Index : {2u, 3u}) {
-    Ops.push_back(DAG.getRegister(LinxV5::R0, MVT::i64));
-    Ops.push_back(DAG.getTargetConstant(
-        cast<ConstantSDNode>(Op.getOperand(Index))->getZExtValue(), DL,
-        MVT::i64));
-  }
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(4), "TEXPANDS data type", 31), DL,
-      MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      getV5ConstantOperand(Op.getOperand(5), "TEXPANDS layout", 31), DL,
-      MVT::i64));
-  Ops.push_back(DAG.getTargetConstant(
-      calculateVCallSizeMask(Op.getValueType()), DL, MVT::i64));
-  Ops.push_back(Scalar);
-  if (ExplicitRow)
-    Ops.push_back(DAG.getTargetConstant(PhysicalCols, DL, MVT::i64));
-  return DAG.getNode(ExplicitRow ? LinxV5ISD::EW_TEXPANDS_ROW
-                                 : LinxV5ISD::EW_TEXPANDS,
-                     DL, DAG.getVTList(Op.getValueType(), MVT::Other), Ops);
-}
-
 /// Intrinsic Ops for blk_matmul_shared:
 /// (0)Chain; (1)IntNo; (2,3,4): Dimensions;
 /// (5): Tile Element Type A; (6): Tile Element Type B;
@@ -2831,6 +1675,20 @@ SDValue LinxV5TargetLowering::lowerACCCVT(SDLoc &DL, SDValue Op,
   return Res;
 }
 
+// B.DIM consumes unsigned 16-bit dimensions. Split oversized flat transfers
+// into equal rows without dropping any elements. Both callers start with
+// Rows=1. Legal load Tiles have power-of-two capacities, but stores derive
+// Cols from MemVT; reject inexact splits in release builds too.
+static void fitVectorMemoryRectangle(unsigned &Cols, unsigned &Rows) {
+  while (Cols > UINT16_MAX) {
+    if (Cols % 2 != 0 || Rows > UINT16_MAX / 2)
+      report_fatal_error("LinxV5 vector transfer cannot be represented by an "
+                         "exact 16-bit B.DIM rectangle");
+    Cols /= 2;
+    Rows *= 2;
+  }
+}
+
 SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
   LoadSDNode *LD = cast<LoadSDNode>(Op);
@@ -2846,17 +1704,6 @@ SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
   if (VT.isFixedLengthVector()) {
     SmallVector<SDValue> Ops;
     Ops.push_back(LD->getChain());
-    bool Elementwise =
-        DAG.getMachineFunction().getFunction().hasFnAttribute(
-            "linx.elementwise");
-    unsigned ColValid = Elementwise ? VT.getVectorNumElements() / 16
-                                    : VT.getFixedSizeInBits() / 64;
-    unsigned RowValid = Elementwise ? 16 : 1;
-    unsigned Col = Elementwise ? 1 : ColValid;
-    Ops.push_back(DAG.getTargetConstant(ColValid, DL, MVT::i64)); // Dim-X
-    Ops.push_back(DAG.getTargetConstant(RowValid, DL, MVT::i64)); // Dim-Y
-    Ops.push_back(DAG.getTargetConstant(Col, DL, MVT::i64)); // Dim-Z
-
     unsigned DataType = LinxV5Op::DataType::S64;
     if (VT.getVectorElementType() == MVT::f32)
       DataType = LinxV5Op::DataType::FP32;
@@ -2868,6 +1715,20 @@ SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
       DataType = LinxV5Op::DataType::S16;
     else if (VT.getVectorElementType() == MVT::i32)
       DataType = LinxV5Op::DataType::S32;
+    // SizeCode describes allocation capacity, not transfer coverage. Match
+    // the column count to the selected transfer dtype, including raw S64
+    // fallback for unmapped element types.
+    unsigned TransferBits = DataType == LinxV5Op::DataType::S64
+                                ? 64
+                                : VT.getScalarSizeInBits();
+    unsigned ColValid = VT.getFixedSizeInBits() / TransferBits;
+    unsigned RowValid = 1;
+    fitVectorMemoryRectangle(ColValid, RowValid);
+    unsigned Col = ColValid;
+    Ops.push_back(DAG.getTargetConstant(ColValid, DL, MVT::i64)); // Dim-X
+    Ops.push_back(DAG.getTargetConstant(RowValid, DL, MVT::i64)); // Dim-Y
+    Ops.push_back(DAG.getTargetConstant(Col, DL, MVT::i64)); // Dim-Z
+
     SDValue DataTypeValue =
         DAG.getTargetConstant(DataType, DL, MVT::i64);
     Ops.push_back(DataTypeValue); // DataType
@@ -2875,19 +1736,15 @@ SDValue LinxV5TargetLowering::lowerLOAD(SDValue Op, SelectionDAG &DAG) const {
     SDValue SizeValue = DAG.getTargetConstant(TileSize, DL, MVT::i64);
     Ops.push_back(SizeValue);
 
-    const unsigned Layout =
-        Elementwise && VT.getVectorElementType() == MVT::f32
-            ? LinxV5Op::ArgFormat::ND2M16
-            : LinxV5Op::ArgFormat::NORM;
+    const unsigned Layout = LinxV5Op::ArgFormat::NORM;
     Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
     Ops.push_back(
         DAG.getTargetConstant(LinxV5Op::PadValue::Zero, DL, MVT::i64));
 
     Ops.push_back(LD->getBasePtr());
     SDValue RowStride = DAG.getRegister(LinxV5::R0, MVT::i64);
-    if (Elementwise) {
-      const unsigned ElementBytes =
-          VT.getVectorElementType().getStoreSize().getFixedValue();
+    if (RowValid > 1) {
+      const unsigned ElementBytes = TransferBits / 8;
       RowStride = DAG.getConstant(ColValid * ElementBytes, DL, MVT::i64);
     }
     Ops.push_back(RowStride);
@@ -2912,17 +1769,6 @@ SDValue LinxV5TargetLowering::lowerSTORE(SDValue Op, SelectionDAG &DAG) const {
   if (ValueVT.isFixedLengthVector()) {
     SmallVector<SDValue> Ops;
     Ops.push_back(ST->getChain());
-    bool Elementwise =
-        DAG.getMachineFunction().getFunction().hasFnAttribute(
-            "linx.elementwise");
-    unsigned ColValid = Elementwise ? MemVT.getVectorNumElements() / 16
-                                    : MemVT.getFixedSizeInBits() / 64;
-    unsigned RowValid = Elementwise ? 16 : 1;
-    unsigned Col = Elementwise ? 1 : ColValid;
-    Ops.push_back(DAG.getTargetConstant(ColValid, DL, MVT::i64)); // Dim-X
-    Ops.push_back(DAG.getTargetConstant(RowValid, DL, MVT::i64)); // Dim-Y
-    Ops.push_back(DAG.getTargetConstant(Col, DL, MVT::i64)); // Dim-Z
-
     unsigned DataType = LinxV5Op::DataType::S64;
     if (MemVT.getVectorElementType() == MVT::f32)
       DataType = LinxV5Op::DataType::FP32;
@@ -2934,21 +1780,31 @@ SDValue LinxV5TargetLowering::lowerSTORE(SDValue Op, SelectionDAG &DAG) const {
       DataType = LinxV5Op::DataType::S16;
     else if (MemVT.getVectorElementType() == MVT::i32)
       DataType = LinxV5Op::DataType::S32;
+    // SizeCode describes allocation capacity, not transfer coverage. Match
+    // the column count to the selected transfer dtype, including raw S64
+    // fallback for unmapped element types.
+    unsigned TransferBits = DataType == LinxV5Op::DataType::S64
+                                ? 64
+                                : MemVT.getScalarSizeInBits();
+    unsigned ColValid = MemVT.getFixedSizeInBits() / TransferBits;
+    unsigned RowValid = 1;
+    fitVectorMemoryRectangle(ColValid, RowValid);
+    unsigned Col = ColValid;
+    Ops.push_back(DAG.getTargetConstant(ColValid, DL, MVT::i64)); // Dim-X
+    Ops.push_back(DAG.getTargetConstant(RowValid, DL, MVT::i64)); // Dim-Y
+    Ops.push_back(DAG.getTargetConstant(Col, DL, MVT::i64)); // Dim-Z
+
     SDValue DataTypeValue =
         DAG.getTargetConstant(DataType, DL, MVT::i64);
     Ops.push_back(DataTypeValue); // DataType
 
-    const unsigned Layout =
-        Elementwise && MemVT.getVectorElementType() == MVT::f32
-            ? LinxV5Op::ArgFormat::M162ND
-            : LinxV5Op::ArgFormat::NORM;
+    const unsigned Layout = LinxV5Op::ArgFormat::NORM;
     Ops.push_back(DAG.getTargetConstant(Layout, DL, MVT::i64));
 
     Ops.push_back(ST->getBasePtr());
     SDValue RowStride = DAG.getRegister(LinxV5::R0, MVT::i64);
-    if (Elementwise) {
-      const unsigned ElementBytes =
-          MemVT.getVectorElementType().getStoreSize().getFixedValue();
+    if (RowValid > 1) {
+      const unsigned ElementBytes = TransferBits / 8;
       RowStride = DAG.getConstant(ColValid * ElementBytes, DL, MVT::i64);
     }
     Ops.push_back(RowStride);
@@ -2973,11 +1829,66 @@ SDValue LinxV5TargetLowering::LowerINTRINSIC_VOID(SDValue Op,
     }
     return uNum;
   };
-  if (IntNo == Intrinsic::linx_experimental_ew_mscatter_masked_range ||
-      IntNo == Intrinsic::linx_experimental_ew_mscatter_gpr_masked_range ||
-      IntNo == Intrinsic::linx_experimental_ew_mscatter_add_range ||
-      IntNo == Intrinsic::linx_experimental_ew_mscatter_add_predicate_range)
-    return lowerIndexedTLSURange(DL, Op, DAG);
+  if (IntNo == Intrinsic::linx_scalar_store) {
+    if (!Subtarget.isScalar() || Subtarget.enableLegacyISel())
+      report_fatal_error("scoped memory requires native scalar codegen");
+    auto *Width = dyn_cast<ConstantSDNode>(Op.getOperand(4));
+    auto *Scope = dyn_cast<ConstantSDNode>(Op.getOperand(5));
+    if (!Width || !Scope || Scope->getZExtValue() > 2)
+      report_fatal_error("invalid scoped store selectors");
+    unsigned Bytes = Width->getZExtValue();
+    unsigned W = Bytes == 1 ? 0 : Bytes == 2 ? 1 : Bytes == 4 ? 2 : 3;
+    if (Bytes != 1 && Bytes != 2 && Bytes != 4 && Bytes != 8)
+      report_fatal_error("invalid scoped store width");
+    const unsigned Stores[] = {LinxV5::SBI, LinxV5::SHI, LinxV5::SWI, LinxV5::SDI};
+    unsigned Opc = LinxV5Shareability::codegenOpcode(Stores[W], Scope->getZExtValue());
+    SDValue Address = Op.getOperand(2);
+    if (auto *FI = dyn_cast<FrameIndexSDNode>(Address))
+      Address = SDValue(DAG.getMachineNode(LinxV5::ADDI, DL, MVT::i64,
+          DAG.getTargetFrameIndex(FI->getIndex(), MVT::i64),
+          DAG.getTargetConstant(0, DL, MVT::i64)), 0);
+    auto *Node = DAG.getMachineNode(Opc, DL, MVT::Other,
+        {Op.getOperand(3), Address, DAG.getTargetConstant(0, DL, MVT::i64), Chain});
+    auto *MMO = DAG.getMachineFunction().getMachineMemOperand(
+        MachinePointerInfo(), MachineMemOperand::MOStore | MachineMemOperand::MOVolatile,
+        Bytes, Align(1));
+    DAG.setNodeMemRefs(Node, {MMO});
+    return SDValue(Node, 0);
+  }
+  if (IntNo == Intrinsic::linx_msgb_write ||
+      IntNo == Intrinsic::linx_msgb_send) {
+    if (!Subtarget.isScalar() || Subtarget.enableLegacyISel())
+      report_fatal_error("MSGB requires native scalar codegen");
+    if (IntNo == Intrinsic::linx_msgb_send)
+      return SDValue(DAG.getMachineNode(LinxV5::BSE, DL, MVT::Other,
+                                        Op.getOperand(2), Chain), 0);
+    auto *Address = dyn_cast<ConstantSDNode>(Op.getOperand(2));
+    if (!Address || Address->getZExtValue() < 0x0830 ||
+        Address->getZExtValue() > 0x084b)
+      report_fatal_error("MSGB address must be in 0x0830..0x084b");
+    return SDValue(DAG.getMachineNode(
+        LinxV5::SSR_SET, DL, MVT::Other, Op.getOperand(3),
+        DAG.getTargetConstant(Address->getZExtValue(), DL, MVT::i64), Chain), 0);
+  }
+  if (IntNo == Intrinsic::linx_scalar_dma ||
+      IntNo == Intrinsic::linx_scalar_bwt ||
+      IntNo == Intrinsic::linx_scalar_sync_core) {
+    if (!Subtarget.isScalar() || Subtarget.enableLegacyISel())
+      report_fatal_error("scalar system intrinsic requires native scalar codegen");
+    unsigned Opc = IntNo == Intrinsic::linx_scalar_dma ? LinxV5::DMA
+                   : IntNo == Intrinsic::linx_scalar_bwt ? LinxV5::BWT
+                                                        : LinxV5::SYNC_CORE;
+    SmallVector<SDValue, 3> Ops;
+    if (IntNo == Intrinsic::linx_scalar_dma) {
+      // LLVM follows memcpy's (destination, source) convention; the encoded
+      // instruction uses [SrcL=source], SrcR=destination.
+      Ops = {Op.getOperand(3), Op.getOperand(2)};
+    } else if (IntNo == Intrinsic::linx_scalar_bwt) {
+      Ops.push_back(Op.getOperand(2));
+    }
+    Ops.push_back(Chain);
+    return SDValue(DAG.getMachineNode(Opc, DL, MVT::Other, Ops), 0);
+  }
   if (canCallSIMT(DAG) && IntNo == Intrinsic::linx_set_loop_iterations) {
     return lowerSetLoopIterations(Op, DAG);
   } else if (Intrinsic::getBaseName(IntNo).startswith("llvm.linx.vcall.par")) {
@@ -2988,14 +1899,8 @@ SDValue LinxV5TargetLowering::LowerINTRINSIC_VOID(SDValue Op,
     return lowerTileOpWithBody(DL, Op, 0, uNum, DAG, LinxV5ISD::MCALL);
   } else if (IntNo == Intrinsic::linx_blk_tstore) {
     return lowerTStore(LinxV5ISD::BLK_TSTORE, DL, Op, DAG);
-  } else if (IntNo == Intrinsic::linx_experimental_ew_mscatter_masked) {
-    return lowerElementwiseMScatterMasked(DL, Op, DAG);
-  } else if (IntNo == Intrinsic::linx_experimental_ew_mscatter_gpr_masked) {
-    return lowerElementwiseMScatterGPRMasked(DL, Op, DAG);
-  } else if (IntNo == Intrinsic::linx_experimental_ew_mscatter_add) {
-    return lowerElementwiseMScatterAdd(DL, Op, DAG);
-  } else if (IntNo == Intrinsic::linx_experimental_ew_mscatter_add_predicate) {
-    return lowerElementwiseMScatterAddPredicate(DL, Op, DAG);
+  } else if (IntNo == Intrinsic::linx_sync_core) {
+    return DAG.getNode(LinxV5ISD::SYNC_CORE, DL, MVT::Other, Chain);
   } else if (IntNo == Intrinsic::blkv_end_cf) {
     SDValue OldMask = Op->getOperand(2);
     SDValue RestoreMask =
@@ -3320,7 +2225,8 @@ SDValue LinxV5TargetLowering::lowerShiftLeftParts(SDValue Op,
 SDValue LinxV5TargetLowering::lowerGetThreadIdx(SDValue Op,
                                                 SelectionDAG &DAG) const {
   SDLoc DL(Op);
-  SDValue SSRId = DAG.getTargetConstant(0x0802, DL, MVT::i64);
+  // PTO ISA SystemRegister_THREAD_ID is at SSR address 0x0026.
+  SDValue SSRId = DAG.getTargetConstant(0x0026, DL, MVT::i64);
   return SDValue(DAG.getMachineNode(LinxV5::SSR_GET, DL, Op.getValueType(),
                                     SSRId),
                  0);

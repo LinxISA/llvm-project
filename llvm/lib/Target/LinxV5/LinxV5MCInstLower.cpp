@@ -117,9 +117,11 @@ void llvm::LowerLinxV5MachineInstrToMCInst(const MachineInstr *MI,
                                            const AsmPrinter &AP) {
   OutMI.setOpcode(MI->getOpcode());
 
-  for (const MachineOperand &MO : MI->operands()) {
+  for (unsigned OpNo = 0; OpNo != MI->getNumOperands(); ++OpNo) {
+    const MachineOperand &MO = MI->getOperand(OpNo);
     MCOperand MCOp;
-    if (LowerLinxV5MachineOperandToMCOperand(MO, MCOp, AP))
+    if (LowerLinxV5MachineOperandToMCOperand(MO, MCOp, AP)) {
       OutMI.addOperand(MCOp);
+    }
   }
 }

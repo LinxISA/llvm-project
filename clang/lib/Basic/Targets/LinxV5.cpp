@@ -74,6 +74,7 @@ void LinxV5TargetInfo::getTargetDefines(const LangOptions &Opts,
   Builder.defineMacro("__linx_v5");
   Builder.defineMacro("__linx_xlen", "64");
   Builder.defineMacro("__linx_indexed_tlsu_range", "1");
+  Builder.defineMacro("__linx_scalar_shareability", "1");
   StringRef CodeModel = getTargetOpts().CodeModel;
   if (CodeModel == "default")
     CodeModel = "small";

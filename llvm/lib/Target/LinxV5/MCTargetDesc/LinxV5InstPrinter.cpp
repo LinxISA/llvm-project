@@ -18,6 +18,7 @@
 #include "MCTargetDesc/LinxV5CompressInst.h"
 #include "MCTargetDesc/LinxV5TileMacroReport.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/Optional.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCExpr.h"
@@ -66,6 +67,40 @@ static cl::opt<bool>
                           "ABI names (such as r1 instead of sp)"),
                  cl::init(false), cl::Hidden);
 
+static Optional<unsigned> getCubeTileOp(const MCInst &MI) {
+  if (MI.getOpcode() == LinxV5::BSTART_CUBE && MI.getNumOperands() >= 2 &&
+      MI.getOperand(1).isImm())
+    return MI.getOperand(1).getImm();
+  switch (MI.getOpcode()) {
+  case LinxV5::BSTART_TMATMUL:
+    return LinxV5Op::TileOPCUBE::MAMULB;
+  case LinxV5::BSTART_TMATMUL_BIAS:
+    return LinxV5Op::TileOPCUBE::MAMULBAC;
+  case LinxV5::BSTART_TMATMUL_ACC:
+    return LinxV5Op::TileOPCUBE::MAMULB_ACC;
+  case LinxV5::BSTART_TMATMULMX:
+    return LinxV5Op::TileOPCUBE::MAMULBMX;
+  case LinxV5::BSTART_TMATMULMX_BIAS:
+    return LinxV5Op::TileOPCUBE::MAMULBMXAC;
+  case LinxV5::BSTART_TMATMULMX_ACC:
+    return LinxV5Op::TileOPCUBE::MAMULBMX_ACC;
+  case LinxV5::BSTART_TGEMV:
+    return LinxV5Op::TileOPCUBE::TGEMV;
+  case LinxV5::BSTART_TGEMV_BIAS:
+    return LinxV5Op::TileOPCUBE::TGEMV_BIAS;
+  case LinxV5::BSTART_TGEMV_ACC:
+    return LinxV5Op::TileOPCUBE::TGEMV_ACC;
+  case LinxV5::BSTART_TGEMVMX:
+    return LinxV5Op::TileOPCUBE::TGEMVMX;
+  case LinxV5::BSTART_TGEMVMX_BIAS:
+    return LinxV5Op::TileOPCUBE::TGEMVMX_BIAS;
+  case LinxV5::BSTART_TGEMVMX_ACC:
+    return LinxV5Op::TileOPCUBE::TGEMVMX_ACC;
+  default:
+    return None;
+  }
+}
+
 void LinxV5InstPrinter::printInst(const MCInst *MI, uint64_t Address,
                                   StringRef Annot, const MCSubtargetInfo &STI,
                                   raw_ostream &O) {
@@ -74,18 +109,16 @@ void LinxV5InstPrinter::printInst(const MCInst *MI, uint64_t Address,
   // feeds instructions sequentially through this printer, so remember
   // whether the current bundle head is a CUBE Matrix operation. Any other
   // BSTART or the bundle terminator (BSTOP) leaves the CUBE context.
-  if (MI->getOpcode() == LinxV5::BSTART_CUBE) {
+  if (Optional<unsigned> CubeTileOp = getCubeTileOp(*MI)) {
     // TileOPCUBE functions 0-2/4-6 (TMATMUL family) and 16-18/20-22 (TGEMV
     // family) are the Matrix operations whose B.DATR PadValueOrByteId is
     // the CCTRL union; the operand order is (DataType, TileOP).
     InCUBEHeader = false;
-    if (MI->getNumOperands() >= 2 && MI->getOperand(1).isImm()) {
-      unsigned Fn = MI->getOperand(1).getImm();
-      InCUBEHeader = (Fn <= 6 && Fn != 3) || (Fn >= 16 && Fn != 19);
-    }
-  } else if (MI->getOpcode() == LinxV5::BSTART_TMA ||
-             MI->getOpcode() == LinxV5::BSTART_TEPL_NoMode ||
-             MI->getOpcode() == LinxV5::BSTART_GMOV ||
+    unsigned Fn = *CubeTileOp;
+    InCUBEHeader = (Fn <= 6 && Fn != 3) || (Fn >= 16 && Fn != 19);
+  } else if ((LinxV5II::isBSTART(MII.get(MI->getOpcode()).TSFlags) &&
+              !LinxV5II::isBlockModifier(
+                  MII.get(MI->getOpcode()).TSFlags)) ||
              MI->getOpcode() == LinxV5::BSTOP) {
     InCUBEHeader = false;
   }
@@ -185,7 +218,8 @@ void LinxV5InstPrinter::printBranchOperand(const MCInst *MI, uint64_t Address,
                                            const MCSubtargetInfo &STI,
                                            raw_ostream &O) {
   const MCOperand &MO = MI->getOperand(OpNo);
-  if (!MO.isImm())
+  // C.SETRET displays the raw halfword count even in objdump address mode.
+  if (MI->getOpcode() == LinxV5::C_ADDPC || !MO.isImm())
     return printOperand(MI, OpNo, STI, O);
 
   if (PrintBranchImmAsAddress) {
@@ -479,6 +513,8 @@ void LinxV5InstPrinter::printTileSrcReg(const MCInst *MI, unsigned OpNo,
                   const MCSubtargetInfo &STI,raw_ostream &O) {
   const MCOperand &MO = MI->getOperand(OpNo);
   if (MO.isReg()) {
+    // Reuse registers have canonical names ending in `.reuse`; the selected
+    // B.IOT opcode carries the same lifetime decision in the encoding.
     O << getRegisterName(MO.getReg());
     return;
   }
@@ -543,7 +579,7 @@ void LinxV5InstPrinter::printSharedTID(const MCInst *MI, unsigned OpNo,
       MO.getExpr()->print(O, &MAI);
     return;
   }
-  O << "S" << Value;
+  O << "S" << (Value & 0x3f);
 }
 
 void LinxV5InstPrinter::printSharedTIDWithArrow(const MCInst *MI, unsigned OpNo,
@@ -592,6 +628,8 @@ void LinxV5InstPrinter::printB_IOS(const MCInst *MI, const MCSubtargetInfo &STI,
   if (TSize == 0) {
     // source form
     printSharedTID(MI, 0, STI, O);
+    if ((MI->getOperand(0).getImm() & 0x40) == 0)
+      O << ".reuse";
     O << ", ";
     printPE_MASK(MI, 1, STI, O);
   } else {
@@ -894,18 +932,8 @@ void LinxV5InstPrinter::printGPRList(const MCInst *MI, unsigned OpNo,
 void LinxV5InstPrinter::printFenceFlag(const MCInst *MI, unsigned OpNo,
                                        const MCSubtargetInfo &STI,
                                        raw_ostream &O) {
-  unsigned Flag = MI->getOperand(OpNo).getImm();
-  if (!(Flag & LinxV5Op::FF_MASK)) {
-    O << "unexpected fence.d operand";
-  }
-  if (Flag & LinxV5Op::FF_DEVI)
-    O << 'i';
-  if (Flag & LinxV5Op::FF_DEVO)
-    O << 'o';
-  if (Flag & LinxV5Op::FF_MEMR)
-    O << 'r';
-  if (Flag & LinxV5Op::FF_MEMW)
-    O << 'w';
+  // The normative syntax uses explicit raw four-bit masks, including zero.
+  O << MI->getOperand(OpNo).getImm();
 }
 
 void LinxV5InstPrinter::printBstartDataType(const MCInst *MI, unsigned OpNo,

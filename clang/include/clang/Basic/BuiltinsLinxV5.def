@@ -17,10 +17,24 @@
 
 BUILTIN(__builtin_linx_get_system_reg, "ULiULi", "n")
 
+// Explicit per-request Scalar GM scope. Width/scope/order/op are immediates.
+BUILTIN(__builtin_linx_scalar_load, "ULLivC*IiIi", "")
+BUILTIN(__builtin_linx_scalar_store, "vv*ULLiIiIi", "")
+BUILTIN(__builtin_linx_scalar_atomic, "ULLiv*ULLiULLiIiIiIiIi", "")
+
+// PTO MSGB (#426). Address is an immediate; value/control are runtime words.
+BUILTIN(__builtin_linx_msgb_read, "ULiULi", "")
+BUILTIN(__builtin_linx_msgb_write, "vULiULi", "")
+BUILTIN(__builtin_linx_msgb_send, "vULi", "")
+
 // Returns the current PE ID (0..3) from the read-only PEID SSR (0x0802).
 BUILTIN(__builtin_linx_get_thread_id, "Ui", "nc")
 // Compatibility spelling retained for existing sources.
 BUILTIN(__builtin_linx_get_thread_idx, "Ui", "nc")
+
+// Rendezvous PE0..PE3 in the current Core.  This may block indefinitely when
+// any participant fails to reach the same dynamic SYNC.CORE instance.
+BUILTIN(__builtin_linx_sync_core, "v", "")
 
 BUILTIN(blkv_max,  "v.", "nt")
 BUILTIN(blkv_min, "v.", "nt")
@@ -42,21 +56,3 @@ BUILTIN(blk_matmulmxb_ac, "v.", "nt")
 BUILTIN(blk_tload, "v.", "nt")
 BUILTIN(blk_tstore, "v.", "nt")
 BUILTIN(blk_acccvt, "v.", "nt")
-
-// Experimental element-wise semantic operation.  The destination Tile is an
-// explicit output argument, matching the existing blk_* C++ source ABI.
-BUILTIN(ew_tadd_masked, "v.", "nt")
-BUILTIN(ew_tsub_masked, "v.", "nt")
-BUILTIN(ew_tlea, "v.", "nt")
-BUILTIN(ew_mgather_masked, "v.", "nt")
-BUILTIN(ew_mscatter_masked, "v.", "nt")
-BUILTIN(ew_mgather_add, "v.", "nt")
-BUILTIN(ew_mscatter_add, "v.", "nt")
-BUILTIN(ew_mscatter_add_predicate, "v.", "nt")
-
-// Explicit S64 byte range descriptors (PTO #424).
-BUILTIN(ew_mgather_masked_range, "v.", "nt")
-BUILTIN(ew_mscatter_masked_range, "v.", "nt")
-BUILTIN(ew_mgather_add_range, "v.", "nt")
-BUILTIN(ew_mscatter_add_range, "v.", "nt")
-BUILTIN(ew_mscatter_add_predicate_range, "v.", "nt")

@@ -1,0 +1,85 @@
+# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-tile-definedness %s -o - | FileCheck %s
+# Predicate transport is inserted only for an actual RA spill/reload.
+# Definedness must leave each comparison and its original consumers intact.
+--- |
+  define void @predicate_lifetime() { ret void }
+  define void @partial_pe() { ret void }
+  define void @extra_mask() { ret void }
+  define void @merge_datr() { ret void }
+  define void @view() { ret void }
+...
+---
+name: predicate_lifetime
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:tile_abs = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1, $r0, 2
+    INLINEASM &"BSTART.TEPL TCMPS, U16\0AB.DATR Zero, EQ\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, mask=1111, last, ->$0<${2:Z}>\0A", 1, 786442, def %1:tile_abs, 786441, %0, 13, 1
+    %2:gr = ADDI $r0, 123
+    INLINEASM &"BSTART.TEPL TSEL, U16\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, $2, mask=1111\0AB.IOT $3, mask=1111, last, ->$0<${4:Z}>\0A", 1, 786442, def %3:tile_abs, 786441, %1, 786441, %0, 786441, %0, 13, 1
+    PseudoRET
+# CHECK-LABEL: name: predicate_lifetime
+# CHECK: %0:tile_abs = PseudoTEXPANDS_Row_SizeI
+# CHECK-NEXT: INLINEASM &"BSTART.TEPL TCMPS, U16
+# CHECK-NEXT: %2:gr = ADDI $r0, 123
+# CHECK-NEXT: INLINEASM &"BSTART.TEPL TSEL, U16{{.*}}%1,
+...
+---
+name: partial_pe
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:tile_abs = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1, $r0, 2
+    INLINEASM &"BSTART.TEPL TCMPS, U16\0AB.DATR Zero, EQ\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, mask=0011, last, ->$0<${2:Z}>\0A", 1, 786442, def %1:tile_abs, 786441, %0, 13, 1
+    %2:gr = ADDI $r0, 123
+    INLINEASM &"BSTART.TEPL TSEL, U16\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, $2, mask=0011\0AB.IOT $3, mask=0011, last, ->$0<${4:Z}>\0A", 1, 786442, def %3:tile_abs, 786441, %1, 786441, %0, 786441, %0, 13, 1
+    PseudoRET
+# CHECK-LABEL: name: partial_pe
+# CHECK: INLINEASM &"BSTART.TEPL TCMPS, U16
+# CHECK-NOT: INLINEASM &"BSTART.TEPL TSEL, 26
+# CHECK: %2:gr = ADDI $r0, 123
+...
+---
+name: extra_mask
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:tile_abs = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1, $r0, 2
+    INLINEASM &"BSTART.TEPL TCMPS, U16\0AB.DATR Zero, EQ\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, $1, mask=1111, last, ->$0<${2:Z}>\0A", 1, 786442, def %1:tile_abs, 786441, %0, 13, 1
+    %2:gr = ADDI $r0, 123
+    INLINEASM &"BSTART.TEPL TSEL, U16\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, $2, mask=1111\0AB.IOT $3, mask=1111, last, ->$0<${4:Z}>\0A", 1, 786442, def %3:tile_abs, 786441, %1, 786441, %0, 786441, %0, 13, 1
+    PseudoRET
+# CHECK-LABEL: name: extra_mask
+# CHECK: INLINEASM &"BSTART.TEPL TCMPS, U16
+# CHECK-NOT: INLINEASM &"BSTART.TEPL TSEL, 26
+# CHECK: %2:gr = ADDI $r0, 123
+...
+---
+name: merge_datr
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:tile_abs = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1, $r0, 2
+    INLINEASM &"BSTART.TEPL TCMPS, U16\0AB.DATR Zero, EQ, MERGE\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, mask=1111, last, ->$0<${2:Z}>\0A", 1, 786442, def %1:tile_abs, 786441, %0, 13, 1
+    %2:gr = ADDI $r0, 123
+    INLINEASM &"BSTART.TEPL TSEL, U16\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, $2, mask=1111\0AB.IOT $3, mask=1111, last, ->$0<${4:Z}>\0A", 1, 786442, def %3:tile_abs, 786441, %1, 786441, %0, 786441, %0, 13, 1
+    PseudoRET
+# CHECK-LABEL: name: merge_datr
+# CHECK: INLINEASM &"BSTART.TEPL TCMPS, U16
+# CHECK-NOT: INLINEASM &"BSTART.TEPL TSEL, 26
+# CHECK: %2:gr = ADDI $r0, 123
+...
+---
+name: view
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:tile_abs = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1, $r0, 2
+    INLINEASM &"BSTART.TEPL TCMPS, U16\0AB.DATR Zero, EQ\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.SUBVIEW 0, 0, 16, 1\0AB.IOT $1, mask=1111, last, ->$0<${2:Z}>\0A", 1, 786442, def %1:tile_abs, 786441, %0, 13, 1
+    %2:gr = ADDI $r0, 123
+    INLINEASM &"BSTART.TEPL TSEL, U16\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.SUBVIEW 0, 0, 16, 1\0AB.IOT $1, $2, mask=1111\0AB.IOT $3, mask=1111, last, ->$0<${4:Z}>\0A", 1, 786442, def %3:tile_abs, 786441, %1, 786441, %0, 786441, %0, 13, 1
+    PseudoRET
+# CHECK-LABEL: name: view
+# CHECK: INLINEASM &"BSTART.TEPL TCMPS, U16
+# CHECK-NOT: INLINEASM &"BSTART.TEPL TSEL, 26
+# CHECK: %2:gr = ADDI $r0, 123

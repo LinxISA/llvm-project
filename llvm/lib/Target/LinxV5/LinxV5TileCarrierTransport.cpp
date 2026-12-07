@@ -26,6 +26,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/PostDominators.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -39,6 +40,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 
 using namespace llvm;
 
@@ -46,7 +48,124 @@ using namespace llvm;
 
 namespace {
 
+// Shape fields can keep a Tile wrapper addressable after SROA. Its carrier
+// field is still an SSA register when every access to that byte range is an
+// ordinary same-type load/store and the wrapper does not escape. Promote that
+// field separately before numeric transport can erase Predicate storage kind.
+static bool promoteLocalCarriers(Function &F, DominatorTree &DT) {
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  SmallVector<Instruction *, 16> Candidates;
+  for (Instruction &I : instructions(F))
+    if (I.getMetadata("linx.tile.transport") &&
+        (isa<LoadInst>(I) || isa<StoreInst>(I)))
+      Candidates.push_back(&I);
+  SmallVector<AllocaInst *, 16> Slots;
+  SmallPtrSet<Value *, 16> Seen;
+  for (Instruction *Candidate : Candidates) {
+    Value *Pointer = isa<LoadInst>(Candidate)
+                         ? cast<LoadInst>(Candidate)->getPointerOperand()
+                         : cast<StoreInst>(Candidate)->getPointerOperand();
+    int64_t Offset;
+    auto *Object = dyn_cast<AllocaInst>(
+        GetPointerBaseWithConstantOffset(Pointer, Offset, DL));
+    Type *Ty = isa<LoadInst>(Candidate)
+                   ? Candidate->getType()
+                   : cast<StoreInst>(Candidate)->getValueOperand()->getType();
+    if (!Object || !Object->isStaticAlloca() || !isa<FixedVectorType>(Ty) ||
+        !Seen.insert(Pointer).second)
+      continue;
+    uint64_t Bytes = DL.getTypeStoreSize(Ty).getFixedValue();
+    SmallVector<Value *, 16> Work{Object};
+    SmallPtrSet<Value *, 32> Visited;
+    SmallVector<Instruction *, 16> Accesses;
+    bool Safe = true;
+    while (!Work.empty() && Safe) {
+      Value *P = Work.pop_back_val();
+      if (!Visited.insert(P).second)
+        continue;
+      for (User *U : P->users()) {
+        if (isa<GetElementPtrInst>(U) || isa<BitCastInst>(U)) {
+          Work.push_back(cast<Value>(U));
+          continue;
+        }
+        if (auto *II = dyn_cast<IntrinsicInst>(U)) {
+          if (II->isLifetimeStartOrEnd())
+            continue;
+        }
+        Value *Address = nullptr;
+        Type *AccessTy = nullptr;
+        bool Ordinary = false;
+        uint64_t Extent = 0;
+        if (auto *L = dyn_cast<LoadInst>(U)) {
+          Address = L->getPointerOperand();
+          AccessTy = L->getType();
+          Ordinary = L->isSimple();
+        } else if (auto *S = dyn_cast<StoreInst>(U)) {
+          if (S->getValueOperand() == P) {
+            Safe = false;
+            break;
+          }
+          Address = S->getPointerOperand();
+          AccessTy = S->getValueOperand()->getType();
+          Ordinary = S->isSimple();
+        } else if (auto *II = dyn_cast<IntrinsicInst>(U)) {
+          if (II->getIntrinsicID() == Intrinsic::linx_scalar_load ||
+              II->getIntrinsicID() == Intrinsic::linx_scalar_store) {
+            Address = II->getArgOperand(0);
+            unsigned WidthArg =
+                II->getIntrinsicID() == Intrinsic::linx_scalar_load ? 1 : 2;
+            if (auto *Width = dyn_cast<ConstantInt>(II->getArgOperand(WidthArg)))
+              Extent = Width->getZExtValue();
+          }
+        }
+        int64_t At = 0;
+        if (!Address || Address != P ||
+            GetPointerBaseWithConstantOffset(Address, At, DL) != Object) {
+          Safe = false;
+          break;
+        }
+        if (AccessTy && AccessTy->isSized()) {
+          TypeSize Size = DL.getTypeStoreSize(AccessTy);
+          if (Size.isScalable()) {
+            Safe = false;
+            break;
+          }
+          Extent = Size.getFixedValue();
+        }
+        if (!Extent || At < 0 || Offset < 0) {
+          Safe = false;
+          break;
+        }
+        if ((At >= Offset && uint64_t(At - Offset) >= Bytes) ||
+            (Offset >= At && uint64_t(Offset - At) >= Extent))
+          continue;
+        if (!Ordinary || At != Offset || AccessTy != Ty) {
+          Safe = false;
+          break;
+        }
+        Accesses.push_back(cast<Instruction>(U));
+      }
+    }
+    if (!Safe || Accesses.empty())
+      continue;
+    auto *Slot = new AllocaInst(Ty, DL.getAllocaAddrSpace(), nullptr,
+                               Object->getAlign(), "linx.tile.local",
+                               &*F.getEntryBlock().getFirstInsertionPt());
+    for (Instruction *Access : Accesses)
+      if (auto *L = dyn_cast<LoadInst>(Access))
+        L->setOperand(0, Slot);
+      else
+        cast<StoreInst>(Access)->setOperand(1, Slot);
+    Slots.push_back(Slot);
+  }
+  if (Slots.empty())
+    return false;
+  PromoteMemToReg(Slots, DT);
+  return true;
+}
+
 // pto BLayout template values (common/layout.hpp).
+constexpr unsigned BLayout_RowMajor = 0;
 constexpr unsigned BLayout_CubeM16 = 2;
 constexpr unsigned BLayout_CubeM32 = 3;
 constexpr unsigned BLayout_CubeN8 = 4;
@@ -114,8 +233,8 @@ struct CarrierContract {
   int ValidRow = 0;      // -1 = dynamic (read the object field)
   int ValidCol = 0;      // -1 = dynamic
   bool isValid() const {
-    return (Layout == BLayout_CubeM16 || Layout == BLayout_CubeM32 ||
-            Layout == BLayout_CubeN8) &&
+    return (Layout == BLayout_RowMajor || Layout == BLayout_CubeM16 ||
+            Layout == BLayout_CubeM32 || Layout == BLayout_CubeN8) &&
            Rows > 0 && Cols > 0 && dataTypeElementBytes(DataType) > 0;
   }
 };
@@ -151,7 +270,7 @@ static bool parseCarrierContract(StringRef S, CarrierContract &C) {
 }
 
 // Recover the Tile object base pointer from a carrier pointer. Supported
-// shapes: the constant carrier-field GEP (..., 0, 3) of the object, or a
+// shapes: a constant carrier-field GEP of the object, or a
 // not-yet-inlined pto::Tile<...>::data() call result (the callee takes the
 // object pointer as its only parameter).
 static Value *getTileObject(Value *P) {
@@ -160,11 +279,15 @@ static Value *getTileObject(Value *P) {
     if (!GEP->hasAllConstantIndices())
       return nullptr;
     SmallVector<Value *, 4> Ops(GEP->idx_begin(), GEP->idx_end());
-    if (Ops.size() != 2)
+    if (Ops.size() < 2 || !GEP->getSourceElementType()->isStructTy() ||
+        !cast<ConstantInt>(Ops[0])->isZero())
       return nullptr;
-    auto *FieldIdx = dyn_cast<ConstantInt>(Ops[1]);
-    if (!FieldIdx || FieldIdx->getZExtValue() != 3)
-      return nullptr; // not the carrier member
+    // The frontend contract identifies the carrier. Padding and register
+    // wrappers can change its field index; nested zero indices merely unwrap
+    // that member and do not change the Tile object base.
+    for (Value *Index : drop_begin(Ops, 2))
+      if (!cast<ConstantInt>(Index)->isZero())
+        return nullptr;
     return GEP->getPointerOperand();
   }
   if (auto *CI = dyn_cast<CallInst>(P)) {
@@ -178,6 +301,7 @@ static Value *getTileObject(Value *P) {
 
 class TileCarrierTransport {
   Function &F;
+  bool Early;
 
   // RowMaskInternal / ColMaskInternal are the first two int fields of the
   // Tile object (byte offsets 0 and 4); they hold the runtime valid shape
@@ -196,6 +320,62 @@ class TileCarrierTransport {
       CarrierPtr = LI->getPointerOperand();
     else
       CarrierPtr = cast<StoreInst>(Access)->getPointerOperand();
+    // ND2N8 can import U64 auxiliary cells, but there is no inverse b64
+    // N82ND store. Never turn a C++ carrier store into an illegal transport.
+    if (isa<StoreInst>(Access) && C.Layout == BLayout_CubeN8 &&
+        dataTypeElementBytes(C.DataType) == 8) {
+      Access->getContext().emitError(
+          Access, "64-bit CUBE_N8 tile carrier cannot be stored to memory; "
+                  "keep the tile in registers or inline its consumer");
+      return false;
+    }
+    if (C.Layout == BLayout_RowMajor) {
+      // This metadata describes a numeric Tile, whose valid rectangle is
+      // independent of its allocated carrier. Use that rectangle and the
+      // physical pitch, rather than publishing the i32 storage vector as a
+      // flat S32 Tile. Inactive Tile elements are not payload: ordinary
+      // TLOAD defines its padding as Zero and TSTORE writes only valid data.
+      // Do not apply this contract to volatile/atomic or packed accesses.
+      Type *Ty;
+      if (auto *LI = dyn_cast<LoadInst>(Access)) {
+        if (!LI->isSimple())
+          return false;
+        Ty = LI->getType();
+      } else {
+        auto *SI = cast<StoreInst>(Access);
+        if (!SI->isSimple())
+          return false;
+        Ty = SI->getValueOperand()->getType();
+      }
+      auto *VT = dyn_cast<FixedVectorType>(Ty);
+      if (!VT)
+        return false;
+      if (C.ValidRow != C.Rows || C.ValidCol != C.Cols) {
+        auto IsTileAsm = [](const Value *U) {
+          const auto *Call = dyn_cast<CallBase>(U);
+          const auto *Asm = Call ? dyn_cast<InlineAsm>(
+                                      Call->getCalledOperand()) : nullptr;
+          return Asm && Asm->getConstraintString().find("Tr") !=
+                            std::string::npos;
+        };
+        // A plain C++ vector copy (or scalar inspection) observes inactive
+        // bytes too. Narrow only the Tile-asm boundary, where the logical
+        // valid rectangle owns the operation. Leave ordinary copies intact.
+        if (auto *LI = dyn_cast<LoadInst>(Access)) {
+          if (LI->use_empty() || !all_of(LI->users(), IsTileAsm))
+            return false;
+        } else if (!IsTileAsm(cast<StoreInst>(Access)->getValueOperand())) {
+          return false;
+        }
+      }
+      uint64_t CarrierBits = VT->getPrimitiveSizeInBits().getFixedValue();
+      // TLOAD/TSTORE need an encodable active tile size (128B through 256KB).
+      if (CarrierBits < 128 * 8 || CarrierBits > 262144 * 8 ||
+          (CarrierBits & (CarrierBits - 1)) ||
+          CarrierBits !=
+              uint64_t(C.Rows) * C.Cols * dataTypeElementBytes(C.DataType) * 8)
+        return false;
+    }
     Value *Obj = getTileObject(CarrierPtr);
     IRBuilder<> B(Access);
 
@@ -217,7 +397,8 @@ class TileCarrierTransport {
     }
     Value *Col = C.Layout == BLayout_CubeM16 || C.Layout == BLayout_CubeM32
                      ? B.getInt64(1)
-                     : ValidCol;
+                     : C.Layout == BLayout_RowMajor ? B.getInt64(C.Cols)
+                                                    : ValidCol;
     Value *Stride =
         B.getInt64((uint64_t)C.Cols * dataTypeElementBytes(C.DataType));
 
@@ -248,7 +429,7 @@ class TileCarrierTransport {
   }
 
 public:
-  TileCarrierTransport(Function &F) : F(F) {}
+  TileCarrierTransport(Function &F, bool Early) : F(F), Early(Early) {}
 
   bool run() {
     bool Changed = false;
@@ -273,6 +454,10 @@ public:
                           << *Access << "\n");
         continue;
       }
+      // N8 auxiliary U64 carriers must remain promotable until their fixp
+      // consumers inline: the ISA has no corresponding N82ND b64 store.
+      if (Early && C.Layout == BLayout_CubeN8)
+        continue;
       LLVM_DEBUG(dbgs() << "carrier transport " << *Access << " -> layout="
                         << C.Layout << "\n");
       if (rewriteAccess(C, Access))
@@ -501,20 +686,9 @@ class TileCallCrossing {
 
     if (!ElemBytes)
       return;
-    switch (ElemBytes) {
-    case 1:
-      P.DataType = 27; // U8
-      break;
-    case 2:
-      P.DataType = 26; // U16
-      break;
-    case 4:
-      P.DataType = 17; // S32
-      break;
-    case 8:
-      P.DataType = 16; // S64
-      break;
-    }
+    // CUBE transport requires the persistent carrier's exact dtype. An
+    // equal-width integer view is legal for some TEPL operations, but cannot
+    // replace BF16/FP16/FP32 in a descriptor-preserving TSTORE/TLOAD pair.
 
     BasicBlock &Entry = F.getEntryBlock();
     AllocaInst *Slot = new AllocaInst(
@@ -650,9 +824,12 @@ namespace llvm {
 
 PreservedAnalyses LinxV5TileCarrierTransportPass::run(Function &F,
                                                       FunctionAnalysisManager &AM) {
-  bool Changed = TileCarrierTransport(F).run();
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
-  Changed |= TileCallCrossing(F, DT).run();
+  bool Changed = promoteLocalCarriers(F, DT);
+  Changed |= TileCarrierTransport(F, Early).run();
+  if (!Early) {
+    Changed |= TileCallCrossing(F, DT).run();
+  }
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 

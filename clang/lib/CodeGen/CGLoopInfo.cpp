@@ -432,25 +432,7 @@ MDNode *LoopInfo::createMetadata(
     LoopProperties.push_back(
         MDNode::get(Ctx, MDString::get(Ctx, "llvm.loop.mustprogress")));
 
-  if (Attrs.LinxElementRegion) {
-    // A required target region must survive generic idiom replacement (for
-    // example memcpy recognition) until its own lowering consumes the loop.
-    LoopProperties.push_back(
-        MDNode::get(Ctx, MDString::get(Ctx, "llvm.loop.disable_nonforced")));
-    LoopProperties.push_back(MDNode::get(
-        Ctx, {MDString::get(Ctx, "llvm.loop.linx.pto.element.region"),
-              Attrs.LinxElementRegion}));
-    LoopProperties.push_back(MDNode::get(
-        Ctx,
-        {MDString::get(
-             Ctx, "llvm.loop.linx.pto.element.inter_element_order"),
-         MDString::get(Ctx, "unordered")}));
-    LoopProperties.push_back(MDNode::get(
-        Ctx,
-        {MDString::get(
-             Ctx, "llvm.loop.linx.pto.element.intra_element_order"),
-         MDString::get(Ctx, "source")}));
-  }
+
 
   assert(!!AccGroup == Attrs.IsParallel &&
          "There must be an access group iff the loop is parallel");
@@ -489,7 +471,6 @@ void LoopAttributes::clear() {
   PipelineDisabled = false;
   PipelineInitiationInterval = 0;
   MustProgress = false;
-  LinxElementRegion = nullptr;
 }
 
 LoopInfo::LoopInfo(BasicBlock *Header, const LoopAttributes &Attrs,
@@ -514,7 +495,7 @@ LoopInfo::LoopInfo(BasicBlock *Header, const LoopAttributes &Attrs,
       Attrs.UnrollEnable == LoopAttributes::Unspecified &&
       Attrs.UnrollAndJamEnable == LoopAttributes::Unspecified &&
       Attrs.DistributeEnable == LoopAttributes::Unspecified && !StartLoc &&
-      !EndLoc && !Attrs.MustProgress && !Attrs.LinxElementRegion)
+      !EndLoc && !Attrs.MustProgress)
     return;
 
   TempLoopID = MDNode::getTemporary(Header->getContext(), None);

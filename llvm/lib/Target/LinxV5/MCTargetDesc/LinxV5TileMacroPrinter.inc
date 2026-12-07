@@ -1,7 +1,7 @@
 bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
                                              const MCSubtargetInfo &STI,
                                              raw_ostream &O) {
-  if (MI->getNumOperands() < 3 ||
+  if (MI->getNumOperands() < 4 ||
       llvm::any_of(*MI, [](const MCOperand &Op) { return !Op.isImm(); }))
     return false;
   unsigned FormIndex = MI->getOperand(0).getImm();
@@ -10,7 +10,10 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
   const TileMacroFormDesc &Form = TileMacroForms[FormIndex];
   unsigned HeaderType = MI->getOperand(1).getImm();
   unsigned NumCommands = MI->getOperand(2).getImm();
-  unsigned OperandIndex = 3;
+  unsigned Compaction = MI->getOperand(3).getImm();
+  if (Compaction > 1)
+    return false;
+  unsigned OperandIndex = 4;
   SmallVector<MCInst, 24> Commands;
   for (unsigned I = 0; I != NumCommands; ++I) {
     if (OperandIndex + 2 > MI->getNumOperands())
@@ -91,9 +94,17 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
     switch (Opcode) {
     case LinxV5::B_IOT_NoSrc_Dst:
     case LinxV5::B_IOT_OneSrc_Dst:
+    case LinxV5::B_IOT_OneSrc_Dst_Reuse:
     case LinxV5::B_IOT_TwoSrc_Dst:
+    case LinxV5::B_IOT_TwoSrc_Dst_Reuse0:
+    case LinxV5::B_IOT_TwoSrc_Dst_Reuse1:
+    case LinxV5::B_IOT_TwoSrc_Dst_ReuseBoth:
     case LinxV5::B_IOT_OneSrc_NoDst:
+    case LinxV5::B_IOT_OneSrc_NoDst_Reuse:
     case LinxV5::B_IOT_TwoSrc_NoDst:
+    case LinxV5::B_IOT_TwoSrc_NoDst_Reuse0:
+    case LinxV5::B_IOT_TwoSrc_NoDst_Reuse1:
+    case LinxV5::B_IOT_TwoSrc_NoDst_ReuseBoth:
       return true;
     default:
       return false;
@@ -123,6 +134,7 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
     bool Present = false;
     MCRegister Reg = LinxV5::R0;
     unsigned SharedID = 0;
+    bool SharedReuse = false;
     unsigned SizeCode = 0;
     RangeValue Subview;
     RangeValue Assemble;
@@ -196,12 +208,16 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
           DestinationSize = Inst.getOperand(2).getImm();
           return true;
         case LinxV5::B_IOT_OneSrc_Dst:
+        case LinxV5::B_IOT_OneSrc_Dst_Reuse:
           Destination = Inst.getOperand(0).getReg();
           recordMask(Inst.getOperand(1).getImm());
           DestinationSize = Inst.getOperand(2).getImm();
           Sources.push_back(Inst.getOperand(4).getReg());
           return true;
         case LinxV5::B_IOT_TwoSrc_Dst:
+        case LinxV5::B_IOT_TwoSrc_Dst_Reuse0:
+        case LinxV5::B_IOT_TwoSrc_Dst_Reuse1:
+        case LinxV5::B_IOT_TwoSrc_Dst_ReuseBoth:
           Destination = Inst.getOperand(0).getReg();
           recordMask(Inst.getOperand(1).getImm());
           DestinationSize = Inst.getOperand(2).getImm();
@@ -209,10 +225,14 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
           Sources.push_back(Inst.getOperand(5).getReg());
           return true;
         case LinxV5::B_IOT_OneSrc_NoDst:
+        case LinxV5::B_IOT_OneSrc_NoDst_Reuse:
           recordMask(Inst.getOperand(0).getImm());
           Sources.push_back(Inst.getOperand(2).getReg());
           return true;
         case LinxV5::B_IOT_TwoSrc_NoDst:
+        case LinxV5::B_IOT_TwoSrc_NoDst_Reuse0:
+        case LinxV5::B_IOT_TwoSrc_NoDst_Reuse1:
+        case LinxV5::B_IOT_TwoSrc_NoDst_ReuseBoth:
           recordMask(Inst.getOperand(0).getImm());
           Sources.push_back(Inst.getOperand(2).getReg());
           Sources.push_back(Inst.getOperand(3).getReg());
@@ -315,6 +335,26 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
       continue;
     }
     if (Expected.Kind == TileMacroCommandKind::IOT) {
+      // A compact B.IOT may carry several adjacent schema roles, such as the
+      // MGATHER.MASK offset, predicate and destination. Merge those expected
+      // roles; the decoder below accepts either one compact record or several
+      // ordinary records.
+      for (unsigned Next = C + 1;
+           Compaction && Next != Form.NumCommands; ++Next) {
+        const auto &Adjacent =
+            TileMacroCommands[Form.FirstCommand + Next];
+        if (StringRef(Form.FormID).contains("-range") ||
+            Adjacent.Kind != TileMacroCommandKind::IOT)
+          break;
+        for (unsigned M = 0; M != Adjacent.NumMembers; ++M) {
+          unsigned Member =
+              TileMacroCommandMembers[Adjacent.FirstMember + M].BindingMember;
+          const auto &Desc = TileMacroBindingMembers[Member];
+          if (!Desc.Condition || conditionEnabled(Desc.Condition))
+            Active.push_back(Member);
+        }
+        C = Next;
+      }
       SmallVector<MCRegister, 2> Sources;
       MCRegister Destination = LinxV5::NoRegister;
       unsigned DestinationSize = 0;
@@ -376,7 +416,9 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
         if (Pos >= BodyEnd || Commands[Pos].getOpcode() != LinxV5::B_IOS)
           break;
         Members[Member].Present = true;
-        Members[Member].SharedID = Commands[Pos].getOperand(0).getImm();
+        unsigned EncodedSharedID = Commands[Pos].getOperand(0).getImm();
+        Members[Member].SharedID = EncodedSharedID & 0x3f;
+        Members[Member].SharedReuse = (EncodedSharedID & 0x40) == 0;
         Members[Member].SizeCode = Commands[Pos].getOperand(2).getImm();
         bool Destination =
             bindingForMember(Member) &&
@@ -569,8 +611,12 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
   bool LayoutDependentRow =
       RowExpression.startswith("Layout=RowMajor?");
   bool RowMajorCapacityImpossible = false;
-  if (RowExpression == "ValidRow" ||
-      (LayoutDependentRow && DirectCubeLayout)) {
+  if (DirectCubeLayout) {
+    // Direct Local CUBE geometry is explicit: LB1 is ValidRow and LB2 is the
+    // physical column count. Capacity-derived Row is only a RowMajor rule.
+    Row = Dim[1];
+    Col = Dim[2].Present ? Dim[2] : Dim[0];
+  } else if (RowExpression == "ValidRow") {
     for (unsigned I = 0; I != Form.NumConfigs; ++I) {
       const auto &Config = TileMacroConfigs[Form.FirstConfig + I];
       if (StringRef(Config.Field) == "ValidRow") {
@@ -618,7 +664,9 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
     const auto &Config = TileMacroConfigs[Form.FirstConfig + I];
     StringRef Field = Config.Field;
     if (Config.IsDimension) {
-      DimValue Value = Field == "Row" ? Row : dimForConfig(Config);
+      DimValue Value = Field == "Row" ? Row
+                       : Field == "Col" ? Col
+                                        : dimForConfig(Config);
       bool Print = !Config.Optional;
       if (Field == "Row")
         Print = Row.Present;
@@ -755,7 +803,12 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
         printPadValue(DATR, 3, STI, O);
       break;
     case TileMacroTargetSlot::CMode:
-      printCmpMode(DATR, 4, STI, O);
+      if (StringRef(Form.Spelling).startswith("TSTORE.ATOMIC_")) {
+        static const char *Names[] = {"ADD", "MIN", "MAX", "AND",
+                                      "OR", "XOR", "INC", "DEC"};
+        O << "CMode=" << Names[DATR->getOperand(4).getImm() & 7];
+      } else
+        printCmpMode(DATR, 4, STI, O);
       break;
     case TileMacroTargetSlot::RMode:
       printRMode(DATR, 5, STI, O);
@@ -843,6 +896,8 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
         break;
       case TileMacroBindingKind::SharedSource:
         O << "S" << Value.SharedID;
+        if (Value.SharedReuse)
+          O << ".reuse";
         break;
       case TileMacroBindingKind::SharedDestination:
         O << "->S" << Value.SharedID;
