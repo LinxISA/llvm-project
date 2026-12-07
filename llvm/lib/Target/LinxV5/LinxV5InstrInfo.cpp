@@ -625,6 +625,24 @@ bool LinxV5::isIsolateInstr(MachineInstr &MI) {
          (MI.isInlineAsm() && !STI.isSIMT());
 }
 
+bool LinxV5::isHeaderIsolationInstr(MachineInstr &MI) {
+  uint64_t TSFlags = MI.getDesc().TSFlags;
+  switch (MI.getOpcode()) {
+  case LinxV5::SSR_GET:
+  case LinxV5::HL_SSR_GET:
+  case LinxV5::SSR_SET:
+  case LinxV5::HL_SSR_SET:
+  case LinxV5::SYNC_CORE:
+  case LinxV5::PseudoV5SharedL2S:
+  case LinxV5::PseudoV5SharedS2L:
+    return true;
+  default:
+    break;
+  }
+  return isIsolateInstr(MI) ||
+         LinxV5II::getPEMask(TSFlags) == LinxV5II::PET_SYS;
+}
+
 bool LinxV5::isRAInstrOfInlineASMBlock(MachineInstr &MI) {
   switch (MI.getOpcode()) {
   case TargetOpcode::COPY:

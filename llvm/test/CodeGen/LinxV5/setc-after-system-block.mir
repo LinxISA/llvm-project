@@ -1,0 +1,263 @@
+# RUN: llc -mtriple=linx64v5 \
+# RUN:   -run-pass=linxv5-expand-pseudo,linxv5-emit-header %s -o - | FileCheck %s
+
+# SETC must remain in the consuming branch block after SYS isolation.
+# CHECK-LABEL: name: setc_after_ssr_get
+# CHECK: BSTART_AUX_WITHOUT_TARGET_32_FALL
+# CHECK-NEXT: $r2 = SSR_GET 38
+# CHECK: BSTART_STD_WITH_TARGET_64_COND %bb.
+# CHECK-NEXT: SETC_EQ $r0, $r0, implicit-def $carg
+# CHECK-LABEL: name: setc_after_ssr_get_cond
+# CHECK: BSTART_AUX_WITHOUT_TARGET_32_FALL
+# CHECK-NEXT: $r2 = SSR_GET 38
+# CHECK: BSTART_STD_WITH_TARGET_64_COND %bb.
+# CHECK-NEXT: SETC_NE $r3, $r0, implicit-def $carg
+# CHECK-LABEL: name: setc_after_hl_ssr_get
+# CHECK: BSTART_AUX_WITHOUT_TARGET_32_FALL
+# CHECK-NEXT: $r2 = HL_SSR_GET 7938
+# CHECK: BSTART_STD_WITH_TARGET_64_COND %bb.
+# CHECK-NEXT: SETC_EQ $r0, $r0, implicit-def $carg
+# CHECK-LABEL: name: setc_after_ssr_set
+# CHECK: BSTART_AUX_WITHOUT_TARGET_32_FALL
+# CHECK-NEXT: SSR_SET $r3, 38
+# CHECK: BSTART_STD_WITH_TARGET_64_COND %bb.
+# CHECK-NEXT: SETC_EQ $r0, $r0, implicit-def $carg
+# CHECK-LABEL: name: setc_after_hl_ssr_set
+# CHECK: BSTART_AUX_WITHOUT_TARGET_32_FALL
+# CHECK-NEXT: HL_SSR_SET $r3, 7938
+# CHECK: BSTART_STD_WITH_TARGET_64_COND %bb.
+# CHECK-NEXT: SETC_EQ $r0, $r0, implicit-def $carg
+# CHECK-LABEL: name: setc_after_sync_core
+# CHECK: BSTART_AUX_WITHOUT_TARGET_32_FALL_SYNC
+# CHECK-NEXT: SYNC_CORE
+# CHECK: BSTART_STD_WITH_TARGET_64_COND %bb.
+# CHECK-NEXT: SETC_NE $r3, $r0, implicit-def $carg
+
+# CHECK-LABEL: name: target_after_ssr_get
+# CHECK: BSTART_AUX_WITHOUT_TARGET_32_FALL
+# CHECK-NEXT: $r2 = SSR_GET 38
+# CHECK: BSTART_STD_WITHOUT_TARGET_32_IND
+# CHECK-NEXT: SETC_TGT $r3
+# CHECK-LABEL: name: fold_after_ssr_get
+# CHECK: $t1 = ANDI $r3, 7
+# CHECK: BSTART_AUX_WITHOUT_TARGET_32_FALL
+# CHECK-NEXT: $r2 = SSR_GET 38
+# CHECK: BSTART_STD_WITH_TARGET_64_COND %bb.
+# CHECK-NEXT: SETC_NE $t1, $r0, implicit-def $carg
+
+--- |
+  define void @setc_after_ssr_get() {
+  entry:
+    br i1 true, label %taken, label %other
+  other:
+    ret void
+  taken:
+    ret void
+  }
+  define void @setc_after_ssr_get_cond() {
+  entry:
+    br i1 true, label %taken, label %other
+  other:
+    ret void
+  taken:
+    ret void
+  }
+  define void @setc_after_hl_ssr_get() {
+  entry:
+    br i1 true, label %taken, label %other
+  other:
+    ret void
+  taken:
+    ret void
+  }
+  define void @setc_after_ssr_set() {
+  entry:
+    br i1 true, label %taken, label %other
+  other:
+    ret void
+  taken:
+    ret void
+  }
+  define void @setc_after_hl_ssr_set() {
+  entry:
+    br i1 true, label %taken, label %other
+  other:
+    ret void
+  taken:
+    ret void
+  }
+  define void @setc_after_sync_core() {
+  entry:
+    br i1 true, label %taken, label %other
+  other:
+    ret void
+  taken:
+    ret void
+  }
+  define void @target_after_ssr_get() { ret void }
+  define void @fold_after_ssr_get() {
+  entry:
+    br i1 true, label %taken, label %other
+  other:
+    ret void
+  taken:
+    ret void
+  }
+...
+---
+name: setc_after_ssr_get
+tracksRegLiveness: true
+body: |
+  bb.0.entry:
+    successors: %bb.1, %bb.2
+    liveins: $r3, $r10
+    $r2 = SSR_GET 38
+    SETC_EQ_BR $r0, $r0, %bb.2
+    PseudoBR %bb.1
+
+  bb.1.other:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+
+  bb.2.taken:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+...
+---
+name: setc_after_ssr_get_cond
+tracksRegLiveness: true
+body: |
+  bb.0.entry:
+    successors: %bb.1, %bb.2
+    liveins: $r3, $r10
+    $r2 = SSR_GET 38
+    SETC_NE_BR $r3, $r0, %bb.2
+    PseudoBR %bb.1
+
+  bb.1.other:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+
+  bb.2.taken:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+...
+---
+name: setc_after_hl_ssr_get
+tracksRegLiveness: true
+body: |
+  bb.0.entry:
+    successors: %bb.1, %bb.2
+    liveins: $r3, $r10
+    $r2 = HL_SSR_GET 7938
+    SETC_EQ_BR $r0, $r0, %bb.2
+    PseudoBR %bb.1
+
+  bb.1.other:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+
+  bb.2.taken:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+...
+---
+name: setc_after_ssr_set
+tracksRegLiveness: true
+body: |
+  bb.0.entry:
+    successors: %bb.1, %bb.2
+    liveins: $r3, $r10
+    SSR_SET $r3, 38
+    SETC_EQ_BR $r0, $r0, %bb.2
+    PseudoBR %bb.1
+
+  bb.1.other:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+
+  bb.2.taken:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+...
+---
+name: setc_after_hl_ssr_set
+tracksRegLiveness: true
+body: |
+  bb.0.entry:
+    successors: %bb.1, %bb.2
+    liveins: $r3, $r10
+    HL_SSR_SET $r3, 7938
+    SETC_EQ_BR $r0, $r0, %bb.2
+    PseudoBR %bb.1
+
+  bb.1.other:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+
+  bb.2.taken:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+...
+---
+name: setc_after_sync_core
+tracksRegLiveness: true
+body: |
+  bb.0.entry:
+    successors: %bb.1, %bb.2
+    liveins: $r3, $r10
+    SYNC_CORE
+    SETC_NE_BR $r3, $r0, %bb.2
+    PseudoBR %bb.1
+
+  bb.1.other:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+
+  bb.2.taken:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+...
+---
+name: target_after_ssr_get
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r3
+    $r2 = SSR_GET 38
+    PseudoBRIND $r3
+...
+---
+name: fold_after_ssr_get
+tracksRegLiveness: true
+body: |
+  bb.0.entry:
+    successors: %bb.1, %bb.2
+    liveins: $r3, $r10
+    $t1 = ANDI $r3, 7
+    $r2 = SSR_GET 38
+    SETC_NE_BR $t1, $r0, %bb.2
+    PseudoBR %bb.1
+
+  bb.1.other:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+
+  bb.2.taken:
+    liveins: $r10
+    C_SETC_TGT $r10, implicit-def $carg
+    PseudoRETCARG implicit $carg
+...
