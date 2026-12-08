@@ -10,7 +10,7 @@
 ;; Issue #60: loop-carried Local tile slots begin as LLVM undef. Publish
 ;; their inferred numeric zero values before PHI elimination so every path
 ;; carries a real tile identity into live-out synchronization.
-; PUBLISHED: TCI
+; PUBLISHED: TEXPANDS
 ; PUBLISHED: TSTORE
 
 ; ModuleID = 'i60.cpp'

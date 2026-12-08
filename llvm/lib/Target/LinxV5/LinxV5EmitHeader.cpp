@@ -144,20 +144,11 @@ void LinxV5EmitHeader::instIsolate(MachineFunction &MF) {
       MachineInstr &MI = *I;
       if (MI.isDebugInstr() || MI.isCFIInstruction())
         continue;
-      uint64_t TSFlags = MI.getDesc().TSFlags;
       // Shared transfers are expanded by the MC emitter into complete TLSU
       // bundles, but their codegen-only pseudos do not carry TileOp flags.
       // Isolate them just like ordinary Tile operations so a Local TCOPY/TMOV
       // inserted by TRegToOffset cannot become part of the same final block.
-      if (LinxV5II::isTileOp(TSFlags) || LinxV5II::isHeaderOnly(TSFlags) ||
-          MI.getOpcode() == LinxV5::SSR_GET ||
-          MI.getOpcode() == LinxV5::HL_SSR_GET ||
-          MI.getOpcode() == LinxV5::SSR_SET ||
-          MI.getOpcode() == LinxV5::HL_SSR_SET ||
-          MI.getOpcode() == LinxV5::SYNC_CORE ||
-          MI.getOpcode() == LinxV5::PseudoV5SharedL2S ||
-          MI.getOpcode() == LinxV5::PseudoV5SharedS2L ||
-          LinxV5II::getPEMask(TSFlags) == LinxV5II::PET_SYS) {
+      if (LinxV5::isHeaderIsolationInstr(MI)) {
         if (MI.getIterator() == MBB->getLastNonDebugInstr()) {
           if (MI.getIterator() == MBB->getFirstNonDebugInstr())
             break;
@@ -190,6 +181,59 @@ static void verifyTLSUBlockComposition(MachineFunction &MF) {
   }
 }
 
+// CARG is block-local architectural state, not a value carried by CFG edges.
+// Check before insertBlockHeader erases the consuming branch pseudos.
+static void verifyBlockLocalCARG(MachineFunction &MF) {
+  for (MachineBasicBlock &MBB : MF) {
+    bool HasCondition = false;
+    bool HasTarget = false;
+    for (MachineInstr &MI : MBB) {
+      switch (MI.getOpcode()) {
+      case LinxV5::SETC_TGT:
+      case LinxV5::C_SETC_TGT:
+        HasTarget = true;
+        break;
+      case LinxV5::C_SETC_EQ:
+      case LinxV5::C_SETC_NE:
+      case LinxV5::HL_SETC_EQI:
+      case LinxV5::HL_SETC_NEI:
+      case LinxV5::HL_SETC_ANDI:
+      case LinxV5::HL_SETC_ORI:
+      case LinxV5::HL_SETC_LTI:
+      case LinxV5::HL_SETC_GEI:
+      case LinxV5::HL_SETC_LTUI:
+      case LinxV5::HL_SETC_GEUI:
+        HasCondition = true;
+        break;
+      default:
+        HasCondition |= MI.definesRegister(LinxV5::CARG);
+        break;
+      }
+
+      bool MissingSetup = false;
+      switch (MI.getOpcode()) {
+      case LinxV5::PseudoBRCondCARG:
+        MissingSetup = !HasCondition;
+        break;
+      case LinxV5::PseudoBRIndCARG:
+      case LinxV5::PseudoCALLIndCARG:
+      case LinxV5::PseudoTAILIndCARG:
+      case LinxV5::PseudoRETCARG:
+        MissingSetup = !HasTarget;
+        break;
+      default:
+        break;
+      }
+      if (MissingSetup) {
+        errs() << "Missing block-local CARG setup in " << MF.getName() << ":\n"
+               << MBB;
+        report_fatal_error(
+            "LinxV5 CARG setup crosses a dynamic block boundary");
+      }
+    }
+  }
+}
+
 void LinxV5EmitHeader::addKillInst(MachineBasicBlock &MBB) {
   if (KILLInsertScene == KillScene::NONE)
     return;
@@ -210,6 +254,8 @@ void LinxV5EmitHeader::addKillInst(MachineBasicBlock &MBB) {
   unsigned ActiveRegBitsMap = 0x0;
   for (const auto &LI : MBB.liveins()) {
     unsigned Reg = LI.PhysReg;
+    if (!LinxV5::GRRegClass.contains(Reg))
+      continue;
     ActiveRegBitsMap |= (0b1 << (Reg - LinxV5::R0));
   }
   ActiveRegBitsMap |= (0b1 << (LinxV5::R0 - LinxV5::R0));  // zero
@@ -869,6 +915,8 @@ bool LinxV5EmitHeader::runOnMachineFunction(MachineFunction &MF) {
   for (auto &MBB : make_early_inc_range(MF)) {
     splitMultiBranchBlock(MBB);
   }
+
+  verifyBlockLocalCARG(MF);
 
   for (auto &MBB : MF) {
     addKillInst(MBB);

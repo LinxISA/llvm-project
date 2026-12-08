@@ -124,6 +124,10 @@ bool LinxV5TileFixup::AnnotateTileSpillDescriptors(MachineFunction &MF) {
   bool Changed = false;
 
   auto CapacityBytes = [](const LinxV5::TileDescriptor &D) -> uint64_t {
+    if (D.getStorageKind() == LinxV5::TileStorageKind::PredicateCell) {
+      auto Carrier = LinxV5::getPredicateSpillCarrier(D);
+      return uint64_t{1} << (Carrier.SizeCode + 6);
+    }
     if (D.PackedPredicate)
       report_fatal_error(
           "packed Predicate Tile spilling has no storage-kind-preserving reload");
@@ -155,13 +159,7 @@ bool LinxV5TileFixup::AnnotateTileSpillDescriptors(MachineFunction &MF) {
           "raw Tile spill MMO identity or direction disagrees with its FI");
   };
   auto DescriptorFromPseudo = [](const MachineInstr &MI) {
-    return LinxV5::TileDescriptor{
-        static_cast<unsigned>(MI.getOperand(5).getImm()),
-        static_cast<unsigned>(MI.getOperand(6).getImm()),
-        static_cast<unsigned>(MI.getOperand(3).getImm()),
-        static_cast<unsigned>(MI.getOperand(2).getImm()),
-        static_cast<unsigned>(MI.getOperand(4).getImm()),
-        static_cast<unsigned>(MI.getOperand(7).getImm())};
+    return LinxV5::getTileSpillDescriptor(MI);
   };
 
   enum class AssemblyKind {
@@ -567,14 +565,8 @@ bool LinxV5TileFixup::AnnotateTileSpillDescriptors(MachineFunction &MF) {
               const LinxV5::TileDescriptor &D = *S.Descriptor;
               MachineInstrBuilder New = BuildMI(
                   MBB, MI, MI.getDebugLoc(), TII->get(LinxV5::PseudoTReloadDesc));
-              New.add(MI.getOperand(0))
-                  .addFrameIndex(FI)
-                  .addImm(D.ValidCol)
-                  .addImm(D.ValidRow)
-                  .addImm(D.PhysicalCol)
-                  .addImm(D.DataType)
-                  .addImm(D.Layout)
-                  .addImm(D.SizeCode);
+              New.add(MI.getOperand(0)).addFrameIndex(FI);
+              LinxV5::addTileSpillDescriptor(New, D);
               RewriteMemRef(*New, FI, CapacityBytes(D), false);
               MI.eraseFromParent();
               Progress = Changed = true;
@@ -604,24 +596,18 @@ bool LinxV5TileFixup::AnnotateTileSpillDescriptors(MachineFunction &MF) {
         if (!MaybeD)
           continue;
         const LinxV5::TileDescriptor &D = *MaybeD;
+        uint64_t Bytes = CapacityBytes(D);
         if (D.PEMask != 0b1111)
           LinxV5::reportTileDescriptorError(
               MBB, "cannot spill a partially published cooperative tile");
         int FI = MI.getOperand(1).getIndex();
-        uint64_t Bytes = CapacityBytes(D);
         MachineFrameInfo &MFI = MF.getFrameInfo();
         MFI.setObjectSize(FI, std::max<uint64_t>(MFI.getObjectSize(FI), Bytes));
         MFI.setObjectAlignment(FI, Align(256));
         MachineInstrBuilder New = BuildMI(MBB, MI, MI.getDebugLoc(),
                                           TII->get(LinxV5::PseudoTSpillDesc));
-        New.add(MI.getOperand(0))
-            .addFrameIndex(FI)
-            .addImm(D.ValidCol)
-            .addImm(D.ValidRow)
-            .addImm(D.PhysicalCol)
-            .addImm(D.DataType)
-            .addImm(D.Layout)
-            .addImm(D.SizeCode);
+        New.add(MI.getOperand(0)).addFrameIndex(FI);
+        LinxV5::addTileSpillDescriptor(New, D);
         RewriteMemRef(*New, FI, Bytes, /*IsStore=*/true);
         if (IsLinear)
           SetExact(LinearSpills[FI], *New);
@@ -657,14 +643,8 @@ bool LinxV5TileFixup::AnnotateTileSpillDescriptors(MachineFunction &MF) {
             uint64_t Bytes = CapacityBytes(D);
             MachineInstrBuilder New = BuildMI(
                 MBB, MI, MI.getDebugLoc(), TII->get(LinxV5::PseudoTReloadDesc));
-            New.add(MI.getOperand(0))
-                .addFrameIndex(FI)
-                .addImm(D.ValidCol)
-                .addImm(D.ValidRow)
-                .addImm(D.PhysicalCol)
-                .addImm(D.DataType)
-                .addImm(D.Layout)
-                .addImm(D.SizeCode);
+            New.add(MI.getOperand(0)).addFrameIndex(FI);
+            LinxV5::addTileSpillDescriptor(New, D);
             RewriteMemRef(*New, FI, Bytes, /*IsStore=*/false);
             MI.eraseFromParent();
             Progress = Changed = true;

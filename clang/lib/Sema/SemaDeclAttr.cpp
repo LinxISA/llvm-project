@@ -4158,6 +4158,11 @@ static void handleAnnotateAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   if (!S.checkStringLiteralArgumentAttr(AL, 0, Str))
     return;
 
+  if (Str.startswith("pto.element.view:")) {
+    S.Diag(AL.getLoc(), diag::err_linx_element_view_removed);
+    return;
+  }
+
   llvm::SmallVector<Expr *, 4> Args;
   Args.reserve(AL.getNumArgs() - 1);
   for (unsigned Idx = 1; Idx < AL.getNumArgs(); Idx++) {

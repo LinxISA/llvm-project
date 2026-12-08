@@ -1,0 +1,189 @@
+# RUN: llc -mtriple=linx64v5 -run-pass=greedy,virtregrewriter -verify-machineinstrs %s -o %t.mir
+# RUN: FileCheck %s < %t.mir
+# RUN: llc -mtriple=linx64v5 -start-before=linxv5-tile-fixup %t.mir -filetype=obj -o %t.o
+# RUN: llc -mtriple=linx64v5 -run-pass=regallocfast -verify-machineinstrs %s -o %t.fast.mir
+# RUN: FileCheck %s < %t.fast.mir
+# RUN: llc -mtriple=linx64v5 -start-before=linxv5-tile-fixup %t.fast.mir -filetype=obj -o %t.fast.o
+# This file is also linked with Inputs/predicate-spill-runtime.cpp for hosted
+# execution. Each pressure case forces a real RA spill of a target TCMP result.
+# All four integer bases, both CUBE layouts, partial rows and capacity padding
+# are covered. The no_spill case must retain an adjacent direct TCMP/TSEL.
+--- |
+  define void @no_spill() { ret void }
+  define void @u16_m32(ptr %in, ptr %out) { ret void }
+  define void @s16_m16(ptr %in, ptr %out) { ret void }
+  define void @u32_m16(ptr %in, ptr %out) { ret void }
+  define void @s32_m32(ptr %in, ptr %out) { ret void }
+...
+---
+name: no_spill
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:tile_nr = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 1, 26, 29, 1, $r0, 2
+    %1:tile_nr = PseudoTCMP_Row_SizeI $r0, 32, $r0, 1, 26, 29, 1, %0, %0, 0, 2
+    %2:tile_nr = PseudoTSEL_Row_SizeI $r0, 32, $r0, 1, 26, 29, 1, %1, %0, %0, 2
+    INLINEASM &"", 1, 786441, %2
+    PseudoRET
+# CHECK-LABEL: name: no_spill
+# CHECK-NOT: PseudoTSpill
+# CHECK-NOT: PseudoTReload
+# CHECK: PseudoTCMP_Row_SizeI
+# CHECK-NEXT: {{.*}}PseudoTSEL_Row_SizeI
+...
+---
+name: u16_m32
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r2, $r3
+    $r4 = ADDI $r0, 6
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    %0:tile_nr = PseudoTLOAD_noDsrc_noDdst $r0, 3, $r0, 32, $r0, 1, 26, 4, 21, 0, $r2, $r4
+    %1:tile_nr = PseudoTCMP_Row_SizeI $r0, 32, $r0, 3, 26, 29, 2, %0, $tile_u1, 0, 16
+    $tile_n1 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n2 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n3 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n4 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n5 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n6 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n7 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n8 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n9 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n10 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n11 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n12 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n13 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n14 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $tile_n15 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r0, 16
+    $r5 = ADDI $r0, 73
+    $tile_u2 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r5, 16
+    $r6 = ADDI $r0, 19
+    $tile_u3 = PseudoTEXPANDS_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, $r6, 16
+    %2:tile_nr = PseudoTSEL_Row_SizeI $r0, 32, $r0, 3, 26, 29, 4, %1, $tile_u2, $tile_u3, 16
+    PseudoTSTORE_noDsrc_noDdst %2, $r0, 3, $r0, 32, $r0, 1, 26, 24, $r3, $r4
+    PseudoRET
+# CHECK-LABEL: name: u16_m32
+# CHECK: PseudoTCMP_Row_SizeI
+# CHECK: PseudoTSpill
+# CHECK: PseudoTEXPANDS_Row_SizeI
+# CHECK: PseudoTReload
+# CHECK: PseudoTSEL_Row_SizeI
+...
+---
+name: s16_m16
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r2, $r3
+    $r4 = ADDI $r0, 10
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    %0:tile_nr = PseudoTLOAD_noDsrc_noDdst $r0, 5, $r0, 11, $r0, 1, 18, 4, 22, 0, $r2, $r4
+    %1:tile_nr = PseudoTCMP_Row_SizeI $r0, 11, $r0, 5, 18, 31, 2, %0, $tile_u1, 0, 32
+    $tile_n1 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n2 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n3 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n4 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n5 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n6 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n7 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n8 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n9 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n10 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n11 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n12 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n13 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n14 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $tile_n15 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r0, 32
+    $r5 = ADDI $r0, 73
+    $tile_u2 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r5, 32
+    $r6 = ADDI $r0, 19
+    $tile_u3 = PseudoTEXPANDS_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, $r6, 32
+    %2:tile_nr = PseudoTSEL_Row_SizeI $r0, 11, $r0, 5, 18, 31, 4, %1, $tile_u2, $tile_u3, 32
+    PseudoTSTORE_noDsrc_noDdst %2, $r0, 5, $r0, 11, $r0, 1, 18, 25, $r3, $r4
+    PseudoRET
+# CHECK-LABEL: name: s16_m16
+# CHECK: PseudoTCMP_Row_SizeI
+# CHECK: PseudoTSpill
+# CHECK: PseudoTEXPANDS_Row_SizeI
+# CHECK: PseudoTReload
+# CHECK: PseudoTSEL_Row_SizeI
+...
+---
+name: u32_m16
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r2, $r3
+    $r4 = ADDI $r0, 12
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    %0:tile_nr = PseudoTLOAD_noDsrc_noDdst $r0, 3, $r0, 16, $r0, 1, 25, 4, 22, 0, $r2, $r4
+    %1:tile_nr = PseudoTCMP_Row_SizeI $r0, 16, $r0, 3, 25, 31, 1, %0, $tile_u1, 0, 16
+    $tile_n1 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n2 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n3 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n4 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n5 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n6 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n7 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n8 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n9 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n10 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n11 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n12 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n13 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n14 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $tile_n15 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r0, 16
+    $r5 = ADDI $r0, 73
+    $tile_u2 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r5, 16
+    $r6 = ADDI $r0, 19
+    $tile_u3 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, $r6, 16
+    %2:tile_nr = PseudoTSEL_Row_SizeI $r0, 16, $r0, 3, 25, 31, 4, %1, $tile_u2, $tile_u3, 16
+    PseudoTSTORE_noDsrc_noDdst %2, $r0, 3, $r0, 16, $r0, 1, 25, 25, $r3, $r4
+    PseudoRET
+# CHECK-LABEL: name: u32_m16
+# CHECK: PseudoTCMP_Row_SizeI
+# CHECK: PseudoTSpill
+# CHECK: PseudoTEXPANDS_Row_SizeI
+# CHECK: PseudoTReload
+# CHECK: PseudoTSEL_Row_SizeI
+...
+---
+name: s32_m32
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r2, $r3
+    $r4 = ADDI $r0, 20
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    %0:tile_nr = PseudoTLOAD_noDsrc_noDdst $r0, 5, $r0, 7, $r0, 1, 17, 4, 21, 0, $r2, $r4
+    %1:tile_nr = PseudoTCMP_Row_SizeI $r0, 7, $r0, 5, 17, 29, 2, %0, $tile_u1, 0, 8
+    $tile_n1 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n2 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n3 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n4 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n5 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n6 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n7 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n8 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n9 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n10 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n11 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n12 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n13 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n14 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $tile_n15 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r0, 8
+    $r5 = ADDI $r0, 73
+    $tile_u2 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r5, 8
+    $r6 = ADDI $r0, 19
+    $tile_u3 = PseudoTEXPANDS_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, $r6, 8
+    %2:tile_nr = PseudoTSEL_Row_SizeI $r0, 7, $r0, 5, 17, 29, 4, %1, $tile_u2, $tile_u3, 8
+    PseudoTSTORE_noDsrc_noDdst %2, $r0, 5, $r0, 7, $r0, 1, 17, 24, $r3, $r4
+    PseudoRET
+# CHECK-LABEL: name: s32_m32
+# CHECK: PseudoTCMP_Row_SizeI
+# CHECK: PseudoTSpill
+# CHECK: PseudoTEXPANDS_Row_SizeI
+# CHECK: PseudoTReload
+# CHECK: PseudoTSEL_Row_SizeI
+...

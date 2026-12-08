@@ -686,20 +686,9 @@ class TileCallCrossing {
 
     if (!ElemBytes)
       return;
-    switch (ElemBytes) {
-    case 1:
-      P.DataType = 27; // U8
-      break;
-    case 2:
-      P.DataType = 26; // U16
-      break;
-    case 4:
-      P.DataType = 17; // S32
-      break;
-    case 8:
-      P.DataType = 16; // S64
-      break;
-    }
+    // CUBE transport requires the persistent carrier's exact dtype. An
+    // equal-width integer view is legal for some TEPL operations, but cannot
+    // replace BF16/FP16/FP32 in a descriptor-preserving TSTORE/TLOAD pair.
 
     BasicBlock &Entry = F.getEntryBlock();
     AllocaInst *Slot = new AllocaInst(

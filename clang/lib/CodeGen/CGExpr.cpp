@@ -4317,6 +4317,20 @@ static bool getLinxTileCarrierContract(ASTContext &Ctx, QualType BaseTy,
     return false;
 
   const TemplateArgumentList &Args = Spec->getTemplateArgs();
+  // A source range forwards the parent's complete carrier. Its data()
+  // result retains the parent storage contract; B.SUBVIEW applies the range
+  // only after the source has been bound.
+  std::string QualifiedName = Spec->getQualifiedNameAsString();
+  bool IsRegionView = QualifiedName == "pto::region::SubTileView" ||
+                      QualifiedName == "pto::region::ReductionPrefixView";
+  if (IsRegionView || Spec->getName() == "Subview" ||
+      Spec->getName() == "Assemble") {
+    if (Args.size() == 0 || Args[0].getKind() != TemplateArgument::Type ||
+        (IsRegionView &&
+         (Args.size() != 2 || Args[1].getKind() != TemplateArgument::Type)))
+      return false;
+    return getLinxTileCarrierContract(Ctx, Args[0].getAsType(), Contract);
+  }
   // A reference returned by ReinterpretedTileView::data() is loaded in its
   // caller. Mark that returned pointer too: annotating only the forwarding
   // Tile::data() call inside the accessor cannot describe the caller's load.
@@ -4422,6 +4436,9 @@ bool CodeGenFunction::tryEmitLinxTileAggregateCopy(LValue Dest, LValue Src,
       Src.isVolatileQualified())
     return false;
   const auto *RD = cast<CXXRecordDecl>(Ty->getAs<RecordType>()->getDecl());
+  const auto *Owner = dyn_cast<ClassTemplateSpecializationDecl>(RD);
+  if (!Owner || Owner->getQualifiedNameAsString() != "pto::Tile")
+    return false;
   // Tile owns its masks and carrier directly. A user record with bases or
   // special copying semantics must keep the ordinary C++ copy path.
   if (RD->getNumBases() || !RD->isTriviallyCopyable())
@@ -5468,31 +5485,6 @@ LValue CodeGenFunction::EmitCallExprLValue(const CallExpr *E) {
 
   llvm::Value *Pointer = RV.getScalarVal();
   if (const FunctionDecl *Callee = E->getDirectCallee()) {
-    for (const auto *Annotation : Callee->specific_attrs<AnnotateAttr>()) {
-      StringRef Contract = Annotation->getAnnotation();
-      if (!Contract.startswith("pto.element.view:v1;") &&
-          !Contract.startswith("pto.element.view:v2;"))
-        continue;
-
-      llvm::Type *OriginalType = Pointer->getType();
-      auto *OriginalPointerType = cast<llvm::PointerType>(OriginalType);
-      unsigned AddressSpace = OriginalPointerType->getAddressSpace();
-      llvm::PointerType *IntrinsicPointerType =
-          llvm::PointerType::getWithSamePointeeType(Int8PtrTy, AddressSpace);
-      llvm::Function *Intrinsic = CGM.getIntrinsic(
-          llvm::Intrinsic::ptr_annotation, IntrinsicPointerType);
-      llvm::Value *AnnotatedPointer = Pointer;
-      if (AnnotatedPointer->getType() != IntrinsicPointerType)
-        AnnotatedPointer =
-            Builder.CreateBitCast(AnnotatedPointer, IntrinsicPointerType);
-      AnnotatedPointer = EmitAnnotationCall(
-          Intrinsic, AnnotatedPointer, Contract, E->getExprLoc(), Annotation);
-      if (AnnotatedPointer->getType() != OriginalType)
-        AnnotatedPointer = Builder.CreateBitCast(AnnotatedPointer, OriginalType);
-      Pointer = AnnotatedPointer;
-      break;
-    }
-
     // pto::Tile<...>::data() returns a reference to the carrier member;
     // record the contract so boundary accesses keep the dtype and layout (see getLinxTileCarrierContract).
     if (const auto *Method = dyn_cast<CXXMethodDecl>(Callee)) {

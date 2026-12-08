@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "LinxV5.h"
+#include "LinxV5LiveIntervalPressure.h"
 #include "LinxV5RegisterInfo.h"
 #include "LinxV5Subtarget.h"
 #include "llvm/ADT/MapVector.h"
@@ -172,6 +173,8 @@ private:
 
   MapVector<Register, RegUnit> RUs;
   DenseMap<const TargetRegisterClass *, DenseSet<LiveInterval *>> RCLIs;
+  DenseMap<const TargetRegisterClass *, LinxV5::LiveIntervalPressureIndex>
+      PressureIndexes;
   unsigned OneHandRegNum;
 
   void seedRegUnits();
@@ -184,7 +187,7 @@ private:
                   DenseMap<MachineOperand *, unsigned> &DefIndex);
 
   void finalFastAssign();
-  bool spillCheck(LiveInterval &TargetLI, DenseSet<LiveInterval *> &LIs);
+  bool spillCheck(const LiveInterval &TargetLI, const TargetRegisterClass *RC);
   void ReportAssignResult(StringRef Prefix);
 };
 
@@ -1251,9 +1254,8 @@ bool ColoringInChain::assign(RegUnit *RU, const TargetRegisterClass *RC,
                              bool Force) {
   Register OriReg = RU->Reg;
   LiveInterval &OriLI = LIS->getInterval(OriReg);
-  DenseSet<LiveInterval *> LIs = RCLIs.lookup(RC);
   // normal assign should not make spill happen.
-  if (!Force && spillCheck(OriLI, LIs)) {
+  if (!Force && spillCheck(OriLI, RC)) {
     RU->State = RegUnitState::RU_Spill;
     return false;
   }
@@ -1268,6 +1270,7 @@ bool ColoringInChain::assign(RegUnit *RU, const TargetRegisterClass *RC,
   else
     RU->State = RegUnitState::RU_Done;
   RCLIs[RC].insert(&NewLI);
+  PressureIndexes.find(RC)->second.add(NewLI);
   return true;
 }
 
@@ -1321,6 +1324,14 @@ void ColoringInChain::seedRegUnits() {
 
 void ColoringInChain::assign() {
   seedRegUnits();
+  SmallVector<SlotIndex, 64> Endpoints;
+  for (const auto &Entry : RUs)
+    for (const auto &S : LIS->getInterval(Entry.second.Reg)) {
+      Endpoints.push_back(S.start);
+      Endpoints.push_back(S.end);
+    }
+  for (const auto *RC : CurRCs)
+    PressureIndexes.try_emplace(RC, Endpoints);
   for (unsigned i = 2; i <= CurRCs.size(); ++i) {
     bool Changed;
     unsigned Round = 1;
@@ -1337,18 +1348,12 @@ void ColoringInChain::assign() {
   ReportAssignResult("ClockHand Coloring Final Assign Report");
 }
 
-bool ColoringInChain::spillCheck(LiveInterval &TargetLI,
-                                 DenseSet<LiveInterval *> &LIs) {
+bool ColoringInChain::spillCheck(const LiveInterval &TargetLI,
+                                const TargetRegisterClass *RC) {
   if (!EnableSpillCheck)
     return false;
-  unsigned MaxPressure = 0;
-  for (SlotIndex Iter = TargetLI.beginIndex(); Iter != TargetLI.endIndex();) {
-    unsigned CurPressure =
-        llvm::count_if(LIs, [&](LiveInterval *LI) { return LI->liveAt(Iter); });
-    MaxPressure = std::max(MaxPressure, CurPressure);
-    Iter = Iter.getNextSlot();
-  }
-  return MaxPressure >= OneHandRegNum - 1;
+  return PressureIndexes.find(RC)->second.hasPressure(TargetLI,
+                                                    OneHandRegNum - 1);
 }
 
 static void pushMBBToChain(MachineBasicBlock &MBB,
@@ -1600,6 +1605,22 @@ findLoopInvariantN8Tiles(MachineFunction &MF, MachineLoopInfo &MLI) {
         !MRI.hasOneDef(Reg))
       continue;
     MachineInstr *Def = MRI.getOneDef(Reg)->getParent();
+    bool LoopInvariant = llvm::any_of(
+        MRI.use_instructions(Reg), [&](const MachineInstr &Use) {
+          MachineLoop *Loop = MLI.getLoopFor(Use.getParent());
+          return Loop && !Loop->contains(Def->getParent());
+        });
+    if (!LoopInvariant)
+      continue;
+    // Only inspect identifiable N8 producers. Opaque inline assembly has no
+    // descriptor contract and must not acquire one from its register size.
+    if (Def->isInlineAsm()) {
+      StringRef Text = Def->getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+      if (!Text.contains("ND2N8") && !Text.contains("CUBE_N8"))
+        continue;
+    } else {
+      continue;
+    }
     Optional<LinxV5::TileDescriptor> Descriptor =
         LinxV5::tryGetTileRegDescriptor(
             *Def->getParent(), std::next(Def->getIterator()), Reg);
@@ -1607,11 +1628,6 @@ findLoopInvariantN8Tiles(MachineFunction &MF, MachineLoopInfo &MLI) {
         LinxV5Op::tileDataLayoutCubeLayout(Descriptor->Layout) !=
             LinxV5Op::CubeLayoutClass::N8)
       continue;
-    bool LoopInvariant = llvm::any_of(
-        MRI.use_instructions(Reg), [&](const MachineInstr &Use) {
-          MachineLoop *Loop = MLI.getLoopFor(Use.getParent());
-          return Loop && !Loop->contains(Def->getParent());
-        });
     if (LoopInvariant)
       Tiles.push_back(Reg);
   }
@@ -1620,9 +1636,7 @@ findLoopInvariantN8Tiles(MachineFunction &MF, MachineLoopInfo &MLI) {
 
 void LinxV5ClockhandsColoring::assignTileReg(MachineFunction &MF) {
   SmallVector<Register> OpenParents = findOpenAssembleParents(MF);
-  SmallVector<Register> LoopInvariantN8;
-  if (EnableGenericElement)
-    LoopInvariantN8 = findLoopInvariantN8Tiles(MF, *MLI);
+  SmallVector<Register> LoopInvariantN8 = findLoopInvariantN8Tiles(MF, *MLI);
   if (!EnableTileClockHand && OpenParents.empty() &&
       LoopInvariantN8.empty()) {
     assignMultiOutput(MF);

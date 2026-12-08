@@ -15,6 +15,7 @@
 
 #include "LinxV5RegisterInfo.h"
 #include "MCTargetDesc/LinxV5MatInt.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include <array>
 
@@ -135,6 +136,8 @@ struct SingleAsm {
 [[noreturn]] void reportTileDescriptorError(MachineBasicBlock &MBB,
                                             const Twine &Message);
 
+enum class TileStorageKind { Numeric, PackedPredicate, PredicateCell };
+
 struct TileDescriptor {
   unsigned DataType = 0;
   unsigned Layout = 0;
@@ -151,12 +154,25 @@ struct TileDescriptor {
   const MachineInstr *ValidRowDef = nullptr;
   const MachineInstr *ValidColDef = nullptr;
   const MachineInstr *PhysicalColDef = nullptr;
+  // Dynamic scalar PHIs retain an entry identity through spill/reload.
+  // Keep these separate from real defining instructions.
+  const MachineBasicBlock *ValidRowMerge = nullptr;
+  const MachineBasicBlock *ValidColMerge = nullptr;
+  const MachineBasicBlock *PhysicalColMerge = nullptr;
 
   std::array<Register, 3> DimensionRegs = {Register(), Register(), Register()};
   std::array<int64_t, 3> DimensionImms = {1, 1, 1};
   bool HasRuntimeDimensions = false;
   MachineInstr *RuntimeDimensionProducer = nullptr;
   unsigned PEMask = 0b1111;
+
+  // Existing producer encodings are canonical: retain the predicate basis
+  // rather than duplicating a mutable storage-kind flag that can go stale.
+  TileStorageKind getStorageKind() const {
+    return PackedPredicate ? TileStorageKind::PackedPredicate
+           : PredicateBasisType != 31 ? TileStorageKind::PredicateCell
+                                      : TileStorageKind::Numeric;
+  }
 
   bool operator==(const TileDescriptor &Other) const {
     return DataType == Other.DataType && Layout == Other.Layout &&
@@ -168,6 +184,9 @@ struct TileDescriptor {
            PhysicalColReg == Other.PhysicalColReg &&
            ValidRowDef == Other.ValidRowDef && ValidColDef == Other.ValidColDef &&
            PhysicalColDef == Other.PhysicalColDef &&
+           ValidRowMerge == Other.ValidRowMerge &&
+           ValidColMerge == Other.ValidColMerge &&
+           PhysicalColMerge == Other.PhysicalColMerge &&
            DimensionRegs == Other.DimensionRegs &&
            DimensionImms == Other.DimensionImms &&
            HasRuntimeDimensions == Other.HasRuntimeDimensions &&
@@ -176,8 +195,15 @@ struct TileDescriptor {
   }
 };
 
-void addTileCopyDimensions(MachineInstrBuilder &Copy,
-                          const TileDescriptor &Descriptor);
+// The optional spill operands retain PredicateCell basis and publication mask.
+TileDescriptor getTileSpillDescriptor(const MachineInstr &MI);
+void addTileSpillDescriptor(MachineInstrBuilder &MI, const TileDescriptor &D);
+TileDescriptor getPredicateSpillCarrier(const TileDescriptor &D);
+
+void addTileCopyDimensions(
+    MachineInstrBuilder &Copy, const TileDescriptor &Descriptor,
+    const MachineInstr *LocalQueuePublication = nullptr,
+    function_ref<bool(const MachineInstr &)> IsQueueCopy = nullptr);
 unsigned getTileCopyPEMask(const MachineInstr &MI);
 
 struct LocalTileABIInfo {
@@ -193,12 +219,18 @@ unsigned getTileDataTypeBits(unsigned DataType);
 Optional<LocalTileABIInfo> getLocalTileABIInfo(const Function &F);
 
 SingleAsm parseSingleAsm(MachineInstr *MI);
+SingleAsm parseSingleAsm(MachineInstr *MI, StringRef Text);
+MachineOperand *parseAsmOperand(MachineInstr *MI, StringRef &Text,
+                                char *Modifier = nullptr);
 
 int getPseudoMap(uint16_t Opcode);
 
 bool isRAInstrOfInlineASMBlock(MachineInstr &MI);
 
 bool isTileOp(const MachineInstr &MI);
+/// Return whether MI starts an independent dynamic block when block headers
+/// are emitted. Keep condition setup placement consistent with this boundary.
+bool isHeaderIsolationInstr(MachineInstr &MI);
 /// Return a destination-free B.ASSEMBLE continuation's Local ParentRef, or
 /// NoRegister when the inline-asm bundle has no such source-form binder.
 Register getAssembleParentRef(const MachineInstr &MI);

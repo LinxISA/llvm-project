@@ -19,12 +19,11 @@
 # CHECK-LABEL: name: assemble_parent_unreachable_continuation
 # CHECK-COUNT-4: B.ASSEMBLE
 # CHECK-LABEL: name: assemble_parent_loop_rotation
-# CHECK: dead $tile_u = PseudoTCOPYDesc 1, $tile_uos1
-# CHECK: $tile_u = PseudoTCOPYDesc 1, $tile_uos2
+# CHECK: $tile_u = PseudoTCOPYDesc 1, $tile_uos1
 # CHECK: B.ASSEMBLE
-# CHECK-NOT: PseudoTCOPYDesc
-# CHECK: B.ASSEMBLE {{.*}}$tile_uos2{{.*}}$tile_uos1
-# CHECK: TSTORE{{.*}}$tile_uos2
+# CHECK: $tile_u = PseudoTCOPYDesc 1, $tile_uos2
+# CHECK: B.ASSEMBLE {{.*}}$tile_uos3{{.*}}$tile_uos1
+# CHECK: TSTORE{{.*}}$tile_uos3
 --- |
   define dso_local void @assemble_parent_hierarchy_lifetime() {
     ret void
@@ -172,7 +171,8 @@ body:             |
   bb.0:
     successors: %bb.1(0x80000000)
     $r4 = ORI $r0, 0
-    $tile_u1 = PseudoTCI_EW_SizeI $r0, 32, $r0, 2, 4, 29, 1, $r0, $r0
+    $tile_u1 = PseudoTEXPANDS_SizeI $r0, 32, $r0, 2, 4, 29, 1, $r0
+    $tile_u2 = IMPLICIT_DEF
     PseudoBR %bb.1
   bb.1:
     successors: %bb.3(0x40000000), %bb.2(0x40000000)

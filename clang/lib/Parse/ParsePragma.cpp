@@ -1279,7 +1279,7 @@ bool Parser::HandlePragmaLinx(LinxHint &Hint) {
   Hint.OptionLoc = IdentifierLoc::create(
       Actions.Context, Info->Option.getLocation(), OptionInfo);
 
-  if (!OptionInfo->isStr("block") && !OptionInfo->isStr("elementwise"))
+  if (!OptionInfo->isStr("block"))
     llvm::report_fatal_error("Error: Undefined option parameters for linx");
 
   ConsumeAnyToken(); // Consume the constant expression eof terminator.
@@ -1303,11 +1303,16 @@ void PragmaLinxHandler::HandlePragma(Preprocessor &PP,
          && "Incoming token after pargma must be linx");
   PP.Lex(Tok);
 
+  if (Tok.getIdentifierInfo() && Tok.getIdentifierInfo()->isStr("elementwise")) {
+    PP.Diag(Tok.getLocation(), diag::err_pragma_pto_element_removed);
+    PP.DiscardUntilEndOfDirective();
+    return;
+  }
   Token Option = Tok;
   IdentifierInfo *OptionInfo = Tok.getIdentifierInfo();
   bool OptionValid = OptionInfo &&
                      llvm::StringSwitch<bool>(OptionInfo->getName())
-                         .Cases("block", "elementwise", true)
+                         .Case("block", true)
                          .Default(false);
   if (!OptionValid) {
     PP.Diag(Tok.getLocation(), diag::err_pragma_linx_expected_option);
@@ -1337,63 +1342,12 @@ void PragmaLinxHandler::HandlePragma(Preprocessor &PP,
                       /*DisableMacroExpansion=*/false, /*IsReinject=*/false);
 }
 
-/// Handle the canonical element-wise PTO loop spelling:
-///
-///   #pragma pto element for
-///
-/// It intentionally lowers through the existing Linx statement attribute so
-/// both spellings reach the same semantic checks and code-generation path.
+// Keep a diagnostic-only handler so retired programs cannot silently become
+// ordinary scalar loops, even with unknown-pragma warnings disabled.
 void PragmaPtoHandler::HandlePragma(Preprocessor &PP,
-                                    PragmaIntroducer Introducer, Token &Tok) {
-  Token PragmaName = Tok;
-  assert(PragmaName.getIdentifierInfo()->getName() == "pto" &&
-         "incoming token after pragma must be pto");
-
-  PP.Lex(Tok);
-  Token Element = Tok;
-  if (!Element.getIdentifierInfo() ||
-      !Element.getIdentifierInfo()->isStr("element")) {
-    PP.Diag(Tok.getLocation(), diag::err_pragma_pto_expected_element);
-    if (Tok.isNot(tok::eod))
-      PP.DiscardUntilEndOfDirective();
-    return;
-  }
-
-  PP.Lex(Tok);
-  Token For = Tok;
-  if (For.isNot(tok::kw_for) &&
-      (!For.getIdentifierInfo() || !For.getIdentifierInfo()->isStr("for"))) {
-    PP.Diag(Tok.getLocation(), diag::err_pragma_pto_expected_for);
-    if (Tok.isNot(tok::eod))
-      PP.DiscardUntilEndOfDirective();
-    return;
-  }
-
-  PP.Lex(Tok);
-  if (Tok.isNot(tok::eod)) {
-    PP.Diag(Tok.getLocation(), diag::err_pragma_pto_extra_tokens);
-    PP.DiscardUntilEndOfDirective();
-    return;
-  }
-
-  // Normalize the public spelling to the existing internal attribute.  The
-  // source locations still cover the complete user-written PTO directive.
-  PragmaName.setIdentifierInfo(PP.getIdentifierInfo("linx"));
-  Element.setIdentifierInfo(PP.getIdentifierInfo("elementwise"));
-
-  auto *Info = new (PP.getPreprocessorAllocator()) PragmaLinxInfo;
-  Info->PragmaName = PragmaName;
-  Info->Option = Element;
-  Info->EndLoc = For.getLocation();
-
-  auto TokenArray = std::make_unique<Token[]>(1);
-  TokenArray[0].startToken();
-  TokenArray[0].setKind(tok::annot_pragma_linx);
-  TokenArray[0].setLocation(Introducer.Loc);
-  TokenArray[0].setAnnotationEndLoc(For.getLocation());
-  TokenArray[0].setAnnotationValue(static_cast<void *>(Info));
-  PP.EnterTokenStream(std::move(TokenArray), 1,
-                      /*DisableMacroExpansion=*/false, /*IsReinject=*/false);
+                                   PragmaIntroducer Introducer, Token &Tok) {
+  PP.Diag(Tok.getLocation(), diag::err_pragma_pto_element_removed);
+  PP.DiscardUntilEndOfDirective();
 }
 
 namespace {

@@ -72,7 +72,12 @@ def extend_model(model):
     add_indexed_tlsu_range_forms(model)
     align_normative_catalog(model)
     for op in model["operations"]:
-        if op["name"] in {"TGEMV", "TGEMV_MX"}:
+        if op["name"] in {
+            "TGEMV",
+            "TGEMV_MX",
+            "TGEMV_MX_ACC",
+            "TGEMV_MX_BIAS",
+        }:
             for base in list(op["forms"]):
                 f = deepcopy(base)
                 next(c for c in f["configs"] if c[0] == "M")[3] = "NonUnitM"

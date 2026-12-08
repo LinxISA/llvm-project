@@ -514,8 +514,6 @@ Address CodeGenFunction::EmitLinxCompoundStmt(const CompoundStmt &S, ArrayRef<co
   switch (getLinxOptionType(Attrs)) {
   case LinxAttr::Block:
     return EmitLinxHyperRegionStmt(S);
-  case LinxAttr::Elementwise:
-    return EmitCompoundStmt(S);
   default:
     llvm_unreachable("Unsupport option for Pragma Linx.");
   }
@@ -1079,19 +1077,6 @@ void CodeGenFunction::EmitForStmt(const ForStmt &S,
   // Evaluate the first part before the loop.
   if (S.getInit())
     EmitStmt(S.getInit());
-
-  for (const Attr *Attr : ForAttrs) {
-    const auto *Linx = dyn_cast<LinxAttr>(Attr);
-    if (!Linx || Linx->getOption() != LinxAttr::Elementwise)
-      continue;
-    llvm::MDNode *Token = llvm::MDNode::getDistinct(getLLVMContext(), {});
-    llvm::Function *Sentinel = CGM.getIntrinsic(
-        llvm::Intrinsic::linx_experimental_element_region);
-    Builder.CreateCall(
-        Sentinel, llvm::MetadataAsValue::get(getLLVMContext(), Token));
-    LoopStack.setLinxElementRegion(Token);
-    break;
-  }
 
   // Start the loop with a block that tests the condition.
   // If there's an increment, the continue scope will be overwritten

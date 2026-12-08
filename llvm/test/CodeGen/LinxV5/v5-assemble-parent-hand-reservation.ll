@@ -215,7 +215,7 @@ merge:
 ; through a relative N offset while the three T/M/U parents stay OPEN.
 ; OFFSET-LABEL: name: completed_writer_is_not_parent
 ; OFFSET: B.ASSEMBLE ${3:c}, ${4:c}, zero, 0, 1{{.*}}def $tile_n{{.*}}$tile_nos1{{.*}}1{{.*}}1
-; OFFSET: B.IOT $1, $0{{.*}}killed $tile_tos1{{.*}}$tile_nos1
+; OFFSET: B.IOT $1, $0{{.*}}$tile_tos1_ru{{.*}}$tile_nos1
 ;
 ; POS4-LABEL: name: four_nonoverlap_parents
 ; POS4-COUNT-4: class: tile_tr

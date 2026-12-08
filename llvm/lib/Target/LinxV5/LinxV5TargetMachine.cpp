@@ -36,12 +36,6 @@ using namespace llvm;
 
 cl::opt<bool> EnableClockHandSched("linxv5-enable-clock-hand-sched",
                                    cl::init(false));
-namespace llvm {
-cl::opt<bool> EnableGenericElement(
-    "linxv5-enable-generic-element", cl::init(false),
-    cl::desc(
-        "Use generic CFG/VP predication and explicit PTO Tile legalization"));
-} // namespace llvm
 
 extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeLinxV5Target() {
   RegisterTargetMachine<LinxV5TargetMachine> V4(getTheLinx64V5Target());
@@ -61,17 +55,13 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeLinxV5Target() {
   initializeLinxV5SharedHandleLegalizePass(*PR);
   initializeLinxV5SharedCopyElimPass(*PR);
   initializeLinxV5TRegToOffsetOptPass(*PR);
-  initializeLinxV5InlineAsmTileLifetimePass(*PR);
+  initializeLinxV5SharedReuseFinalizePass(*PR);
   initializeLinxV5TileFixupPass(*PR);
   initializeLinxV5TileDefinednessPass(*PR);
+  initializeLinxV5TileContractVerifierLegacyPass(*PR);
   initializeLinxV5EmitHeaderPass(*PR);
   initializeLinxV5ExpandPseudoPass(*PR);
   initializeLinxV5AnnotateControlFlowPass(*PR);
-  initializeLinxV5ElementwiseMaskPass(*PR);
-  initializeLinxV5ElementRegionPrepareLegacyPassPass(*PR);
-  initializeLinxV5ElementRegionLegacyPassPass(*PR);
-  initializeLinxV5ElementRegionVerifierLegacyPassPass(*PR);
-  initializeLinxV5PEDomainRawVerifierLegacyPassPass(*PR);
   initializeLinxV5RebindGetTilePTRPass(*PR);
   initializeLinxV5ConstantRegOptPass(*PR);
   initializeLinxV5SIMTSpillFixupPass(*PR);
@@ -168,66 +158,23 @@ bool LinxV5TargetMachine::isNoopAddrSpaceCast(unsigned SrcAS,
 
 void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
   PB.registerPipelineParsingCallback(
-      [](StringRef Name, ModulePassManager &MPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name == "linx-v5-pe-domain-prepare") {
-          MPM.addPass(LinxV5PEDomainPreparePass());
-          return true;
-        }
-        if (Name == "linx-v5-pe-domain-specialize") {
-          MPM.addPass(LinxV5PEDomainSpecializePass());
-          return true;
-        }
-        if (Name == "linx-v5-pe-domain-unsupported") {
-          MPM.addPass(LinxV5PEDomainUnsupportedPass());
-          return true;
-        }
-        if (Name == "linx-v5-element-call-context") {
-          MPM.addPass(LinxV5ElementCallContextPass());
-          return true;
-        }
-        return false;
-      });
-  PB.registerPipelineParsingCallback(
       [this](StringRef Name, FunctionPassManager &FPM,
              ArrayRef<PassBuilder::PipelineElement>) {
+        if (Name == "linx-v5-tile-contract-verify") {
+          FPM.addPass(LinxV5TileContractVerifierPass());
+          return true;
+        }
         if (Name == "linx-v5-scalar-shareability") {
           FPM.addPass(LinxV5ScalarShareabilityEarlyPass(this));
           return true;
         }
-        if (Name == "linx-v5-element-region-prepare") {
-          FPM.addPass(LinxV5ElementRegionPreparePass());
-          return true;
-        }
-        if (Name == "linx-v5-element-predication") {
-          FPM.addPass(LinxV5ElementPredicationPass());
-          return true;
-        }
-        if (Name == "linx-v5-element-tile-legalize") {
-          FPM.addPass(LinxV5ElementTileLegalizationPass());
-          return true;
-        }
-        if (Name == "linx-v5-element-generic-prepare") {
-          FPM.addPass(LinxV5GenericElementPreparePass());
-          return true;
-        }
-        if (Name == "linx-v5-element-region") {
-          FPM.addPass(LinxV5ElementRegionPass());
-          return true;
-        }
-        if (Name == "linx-v5-element-region-promote") {
-          FPM.addPass(LinxV5ElementRegionPromotePass());
-          return true;
-        }
-        if (Name == "linx-v5-element-region-verify") {
-          FPM.addPass(LinxV5ElementRegionVerifierPass());
-          return true;
-        }
+
         return false;
       });
   PB.registerPipelineStartEPCallback(
       [this](ModulePassManager &MPM, OptimizationLevel) {
-        MPM.addPass(LinxV5PEDomainPreparePass());
+        MPM.addPass(createModuleToFunctionPassAdaptor(
+            LinxV5TileContractVerifierPass(/*Early=*/true)));
         MPM.addPass(AlwaysInlinerPass());
         FunctionPassManager FPM;
         // Promote local induction/control and Tile carrier temporaries before
@@ -236,30 +183,15 @@ void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         // Protect surviving RowMajor and M-layout carrier accesses before
         // GVN/PRE can clone a load without its frontend type metadata. Local
         // carriers are promoted first; N8 transport waits for fixp inlining.
-        if (!EnableGenericElement)
-          FPM.addPass(LinxV5TileCarrierTransportPass(/*Early=*/true));
+        FPM.addPass(LinxV5TileCarrierTransportPass(/*Early=*/true));
         FPM.addPass(LinxV5ScalarShareabilityEarlyPass(this));
         MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
       });
   PB.registerOptimizerLastEPCallback(
       [](ModulePassManager &MPM, OptimizationLevel) {
         FunctionPassManager FPM;
-        if (EnableGenericElement) {
-          MPM.addPass(LinxV5ElementCallContextPass());
-          MPM.addPass(LinxV5LocalTileABIPromotionPass());
-          MPM.addPass(LinxV5PEDomainSpecializePass());
-          FPM.addPass(LinxV5GenericElementPreparePass());
-          FPM.addPass(LinxV5ElementPredicationPass());
-          FPM.addPass(LinxV5ElementTileLegalizationPass());
-          FPM.addPass(LinxV5ElementRegionVerifierPass());
-          MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
-          return;
-        }
-        FPM.addPass(LinxV5ElementRegionPreparePass());
-        FPM.addPass(LinxV5ElementRegionPromotePass());
-        FPM.addPass(LinxV5ElementRegionPass());
-        FPM.addPass(LinxV5ElementRegionVerifierPass());
         FPM.addPass(LinxV5TileCarrierTransportPass());
+        FPM.addPass(LinxV5TileContractVerifierPass());
         MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
       });
   // Issue #120: at -O0 the OptimizerLast hook never fires and nothing is
@@ -270,9 +202,9 @@ void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
       [](ModulePassManager &MPM, OptimizationLevel Level) {
         if (Level.getSpeedupLevel() > 0 || Level.getSizeLevel() > 0)
           return;
-        MPM.addPass(LinxV5PEDomainUnsupportedPass());
         FunctionPassManager FPM;
         FPM.addPass(LinxV5TileCarrierTransportPass());
+        FPM.addPass(LinxV5TileContractVerifierPass());
         MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
       });
 }
@@ -320,9 +252,7 @@ TargetPassConfig *LinxV5TargetMachine::createPassConfig(PassManagerBase &PM) {
 }
 
 void LinxV5PassConfig::addIRPasses() {
-  addPass(createLinxV5PEDomainRawVerifierPass());
-  addPass(createLinxV5ElementRegionPreparePass());
-  addPass(createLinxV5ElementRegionPass());
+  addPass(createLinxV5TileContractVerifierPass());
   addPass(createLinxV5ScalarShareabilityPass(&getLinxV5TargetMachine()));
   addPass(createAtomicExpandPass());
   // Call SeparateConstOffsetFromGEP pass to extract constants within indices
@@ -356,8 +286,8 @@ void LinxV5PassConfig::addPreEmitPass() { addPass(&BranchRelaxationPassID); }
 void LinxV5PassConfig::addPreEmitPass2() {
   addPass(createLinxV5PreEmitBlockOptPass());
   addPass(createLinxV5ExpandPseudoPass());
-  addPass(createLinxV5InlineAsmTileLifetimePass());
   addPass(createLinxV5TRegToOffsetOptPass());
+  addPass(createLinxV5SharedReuseFinalizePass());
   addPass(createLinxV5EmitHeaderPass());
 }
 
@@ -389,8 +319,6 @@ bool LinxV5PassConfig::addRegAssignAndRewriteOptimized() {
 
 bool LinxV5PassConfig::addPreISel() {
   addPass(createLinxV5ScalarShareabilityPass(&getLinxV5TargetMachine()));
-  addPass(createLinxV5ElementRegionVerifierPass());
-  addPass(createLinxV5ElementwiseMaskPass());
   addPass(createStructurizeCFGPass(true)); // true -> SkipUniformRegions
   addPass(createLinxV5AnnotateControlFlowPass());
   return true;

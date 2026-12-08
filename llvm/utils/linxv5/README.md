@@ -20,7 +20,16 @@ TSTORE aliases are appended with explicit Encoding IDs, preserving existing
 emitter spellings and IDs. This is a compatibility model, not an exact copy of
 all normative grammar: historical TEPL Layout configurations and MX emitter
 alternatives remain. The verifier checks headers and the migrated atomic
-binders, not complete compiler conformance:
+binders, not complete compiler conformance.
+
+The compatibility model also retains emitted TGEMV/TGEMV_MX register-M forms
+and mirrors them for TGEMV_MX_ACC/TGEMV_MX_BIAS. These forms preserve the
+physical LB0 register expression in macro output; they are compatibility-only
+and differ from the current PTO specification's canonical TGEMV-family `M=1`
+requirement. Their presence does not establish that a runtime register value
+other than one is architecturally legal.
+
+Import the pinned normative projection with:
 
 ```sh
 python3 llvm/utils/linxv5/import_pto_catalog.py \

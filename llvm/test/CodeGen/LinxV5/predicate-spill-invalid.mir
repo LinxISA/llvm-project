@@ -1,0 +1,54 @@
+# RUN: split-file %s %t
+# RUN: not --crash llc -mtriple=linx64v5 -run-pass=linxv5-tile-fixup %t/mask.mir -o /dev/null 2>&1 | FileCheck %s
+# RUN: not --crash llc -mtriple=linx64v5 -run-pass=linxv5-tile-fixup %t/type.mir -o /dev/null 2>&1 | FileCheck %s
+# RUN: not --crash llc -mtriple=linx64v5 -run-pass=linxv5-tile-fixup %t/dynamic.mir -o /dev/null 2>&1 | FileCheck %s
+# CHECK: PredicateCell spill requires a static S16/U16/S32/U32 CUBE_M16/M32 descriptor with full PE mask
+#--- mask.mir
+--- |
+  define void @mask() { ret void }
+...
+---
+name: mask
+tracksRegLiveness: false
+stack:
+  - { id: 0, type: spill-slot, size: 128, alignment: 256 }
+body: |
+  bb.0:
+    $tile_t1 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1, $r0, 2
+    INLINEASM &"BSTART.TEPL TCMPS, U16\0AB.DATR Zero, EQ\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, mask=0011, last, ->$0<${2:Z}>\0A", 1, 786442, def $tile_n1, 786441, $tile_t1, 13, 1
+    PseudoTSpill killed $tile_n1, %stack.0 :: (store (s1024) into %stack.0, align 256)
+    PseudoRET
+...
+#--- type.mir
+--- |
+  define void @type() { ret void }
+...
+---
+name: type
+tracksRegLiveness: false
+stack:
+  - { id: 0, type: spill-slot, size: 128, alignment: 256 }
+body: |
+  bb.0:
+    $tile_t1 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1, $r0, 2
+    INLINEASM &"BSTART.TEPL TCMPS, FP32\0AB.DATR Zero, EQ\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, mask=1111, last, ->$0<${2:Z}>\0A", 1, 786442, def $tile_n1, 786441, $tile_t1, 13, 1
+    PseudoTSpill killed $tile_n1, %stack.0 :: (store (s1024) into %stack.0, align 256)
+    PseudoRET
+...
+#--- dynamic.mir
+--- |
+  define void @dynamic() { ret void }
+...
+---
+name: dynamic
+tracksRegLiveness: false
+stack:
+  - { id: 0, type: spill-slot, size: 128, alignment: 256 }
+body: |
+  bb.0:
+    liveins: $r5
+    $tile_t1 = PseudoTEXPANDS_Row_SizeI $r0, 16, $r0, 1, 26, 29, 1, $r0, 2
+    INLINEASM &"BSTART.TEPL TCMPS, U16\0AB.DATR Zero, EQ\0AB.DIM zero, 1, ->lb0\0AB.DIM $2, 0, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT $1, mask=1111, last, ->$0<${3:Z}>\0A", 1, 786442, def $tile_n1, 786441, $tile_t1, 2293769, $r5, 13, 1
+    PseudoTSpill killed $tile_n1, %stack.0 :: (store (s1024) into %stack.0, align 256)
+    PseudoRET
+...

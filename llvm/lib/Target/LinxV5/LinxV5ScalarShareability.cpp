@@ -6,12 +6,10 @@
 
 #include "LinxV5.h"
 #include "LinxV5TargetMachine.h"
-#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/CodeGen/AtomicExpandUtils.h"
 #include "llvm/IR/DiagnosticInfo.h"
-#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -82,29 +80,10 @@ static bool lowerScalarShareability(Function &F, const TargetTransformInfo &TTI,
         F, Twine("Scalar shareability: ") + Why, DebugLoc(), DS_Error));
     report_fatal_error("Scalar shareability lowering failed", false);
   };
-  // IndexedGenerated loops keep their fixed-IntraCore Tile legalization.
-  SmallPtrSet<const BasicBlock *, 32> TileBlocks;
-  DominatorTree DT(F);
-  LoopInfo LI(DT);
-  for (Loop *L : LI.getLoopsInPreorder()) {
-    MDNode *ID = L->getLoopID();
-    if (!ID)
-      continue;
-    for (const MDOperand &Operand : drop_begin(ID->operands())) {
-      auto *Property = dyn_cast_or_null<MDNode>(Operand.get());
-      if (!Property || Property->getNumOperands() == 0)
-        continue;
-      auto *Key = dyn_cast_or_null<MDString>(Property->getOperand(0));
-      if (Key && Key->getString() == "llvm.loop.linx.pto.element.region")
-        TileBlocks.insert(L->block_begin(), L->block_end());
-    }
-  }
   SmallVector<MemIntrinsic *, 8> Mem;
   SmallVector<CallBase *, 8> Library;
   SmallVector<CallBase *, 4> VaCopies;
   for (Instruction &I : instructions(F)) {
-    if (TileBlocks.contains(I.getParent()))
-      continue;
     if (auto *M = dyn_cast<MemIntrinsic>(&I)) {
       Mem.push_back(M);
     } else if (auto *C = dyn_cast<CallBase>(&I)) {
@@ -222,13 +201,12 @@ static bool lowerScalarShareability(Function &F, const TargetTransformInfo &TTI,
   }
   SmallVector<AtomicRMWInst *, 8> Expand;
   for (Instruction &I : instructions(F))
-    if (!TileBlocks.contains(I.getParent()))
-      if (auto *R = dyn_cast<AtomicRMWInst>(&I))
-        if (R->getOperation() == AtomicRMWInst::Nand ||
-            R->isFloatingPointOperation() ||
-            (DL.getTypeStoreSize(R->getType()) < 4 &&
-             R->getOperation() != AtomicRMWInst::Xchg))
-          Expand.push_back(R);
+    if (auto *R = dyn_cast<AtomicRMWInst>(&I))
+      if (R->getOperation() == AtomicRMWInst::Nand ||
+          R->isFloatingPointOperation() ||
+          (DL.getTypeStoreSize(R->getType()) < 4 &&
+           R->getOperation() != AtomicRMWInst::Xchg))
+        Expand.push_back(R);
   for (AtomicRMWInst *R : Expand)
     expandAtomicRMWToCmpXchg(R, [](IRBuilder<> &B, Value *P, Value *Old,
                                    Value *New, Align A, AtomicOrdering O,
@@ -252,8 +230,6 @@ static bool lowerScalarShareability(Function &F, const TargetTransformInfo &TTI,
   // Struct padding is not a value and must not be turned into scalar data.
   SmallVector<Instruction *, 8> Aggregates;
   for (Instruction &I : instructions(F)) {
-    if (TileBlocks.contains(I.getParent()))
-      continue;
     if (auto *L = dyn_cast<LoadInst>(&I)) {
       if (L->getType()->isAggregateType())
         Aggregates.push_back(L);
@@ -307,8 +283,6 @@ static bool lowerScalarShareability(Function &F, const TargetTransformInfo &TTI,
   }
   SmallVector<Instruction *, 32> Work;
   for (Instruction &I : instructions(F)) {
-    if (TileBlocks.contains(I.getParent()))
-      continue;
     Value *P = nullptr;
     if (auto *L = dyn_cast<LoadInst>(&I))
       P = L->getPointerOperand();

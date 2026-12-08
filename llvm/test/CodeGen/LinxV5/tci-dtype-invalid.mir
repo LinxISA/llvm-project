@@ -1,0 +1,12 @@
+# RUN: not --crash llc -mtriple=linx64v5 -run-pass=none -verify-machineinstrs %s -o /dev/null 2>&1 | FileCheck %s
+# CHECK: TCI requires S16/S32/S64/U16/U32/U64
+--- |
+  define void @illegal_float_tci() { ret void }
+...
+---
+name: illegal_float_tci
+tracksRegLiveness: false
+body: |
+  bb.0:
+    %0:tile_abs = PseudoTCI_EW_Row_SizeI $r0, 32, $r0, 1, 1, 29, 1, $r0, $r0, 1
+    PseudoRET

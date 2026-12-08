@@ -17,14 +17,12 @@
 #include "LinxV5TargetMachine.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
+#include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
-#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
-#include "llvm/CodeGen/LivePhysRegs.h"
-#include "llvm/CodeGen/MachineDominators.h"
-#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/Support/MathExtras.h"
@@ -58,6 +56,9 @@ struct LinxRegOp {
   unsigned Reg;
   unsigned Size;
   Optional<LinxV5::TileDescriptor> Descriptor;
+  // Set for a slot originating in this block. An inherited slot instead
+  // denotes the physical Tile live-in, even if that register is reused here.
+  const MachineInstr *LocalPublication = nullptr;
 
   LinxRegOp()
       : Reg(MCRegister::NoRegister),
@@ -71,8 +72,7 @@ struct LinxRegOp {
   }
 };
 
-using TRegIndexState =
-    SmallVector<std::pair<LinxRegOp, unsigned int>, 16>;
+using TRegIndexState = SmallVector<std::pair<LinxRegOp, unsigned int>, 16>;
 
 struct TRLiveRange {
   MachineInstr *MI;
@@ -80,27 +80,22 @@ struct TRLiveRange {
   MachineOperand *DefMO;
   unsigned DefIdx;
   bool IsLiveout;
-  bool IsAssembleParent;
   TRLiveRange(MachineInstr *I)
-      : MI(I), LastUse(nullptr), DefMO(nullptr), DefIdx(-1u), IsLiveout(false),
-        IsAssembleParent(false) {
+      : MI(I), LastUse(nullptr), DefMO(nullptr), DefIdx(-1u), IsLiveout(false) {
   }
 };
 
 struct TRCopyRange {
   LinxRegOp RegOp;
   MachineInstr *LastUse;
-  MachineInstr *AssembleParentDef;
   bool IsLiveout;
-  bool IsAssembleParent;
   bool IsLocalTileABIImport;
   size_t Idx;
   TRCopyRange()
-      : LastUse(nullptr), AssembleParentDef(nullptr), IsLiveout(false),
-        IsAssembleParent(false), IsLocalTileABIImport(false), Idx(0) {}
+      : LastUse(nullptr), IsLiveout(false), IsLocalTileABIImport(false),
+        Idx(0) {}
   TRCopyRange(LinxRegOp &RO, bool liveout)
-      : RegOp(RO), LastUse(nullptr), AssembleParentDef(nullptr),
-        IsLiveout(liveout), IsAssembleParent(false),
+      : RegOp(RO), LastUse(nullptr), IsLiveout(liveout),
         IsLocalTileABIImport(false), Idx(0) {}
 };
 
@@ -146,6 +141,9 @@ public:
   StringRef getPassName() const override { return LINX_TREG_TO_OFFSET_NAME; }
 
 private:
+  // Fully static descriptors admit exact queue identities. Runtime dimension
+  // bindings retain the native-distance proof path used by explicit Tile asm.
+  bool UseDescriptorQueueIdentities = true;
   SmallVector<MachineBasicBlock *> TBDoneMBBs;
   SmallVector<MachineBasicBlock *> DoneMBBs;
   SmallVector<TRCopyRange> LiveSlots;
@@ -155,23 +153,20 @@ private:
   DenseMap<MachineBasicBlock *,
            DenseMap<const TargetRegisterClass *, SlotStatus>>
       GlobalSlotsInfo;
-  DenseMap<MachineBasicBlock *,
-           DenseMap<const TargetRegisterClass *,
+  DenseMap<MachineBasicBlock *, DenseMap<const TargetRegisterClass *,
                     std::pair<TRegIndexState, int>>>
       RewriteTRDefInfo;
   DenseMap<const MachineOperand *, LinxRegOp> RewriteTRIdentities;
   DenseMap<const MachineOperand *, unsigned> QueueCopyUseDistances;
   DenseMap<const MachineOperand *, unsigned> SyncConflictUseDistances;
   DenseSet<const MachineOperand *> QueueDeadPublicationDefs;
-  DenseMap<MachineBasicBlock *,
-           DenseMap<const TargetRegisterClass *,
+  DenseMap<MachineBasicBlock *, DenseMap<const TargetRegisterClass *,
                     SmallVector<QueueContractEntry, 8>>>
       CanonicalEntryContracts;
   DenseMap<MachineBasicBlock *,
            DenseMap<const TargetRegisterClass *, DenseSet<Register>>>
       CanonicalEntryLiveIns;
-  DenseMap<MachineBasicBlock *,
-           DenseMap<const TargetRegisterClass *,
+  DenseMap<MachineBasicBlock *, DenseMap<const TargetRegisterClass *,
                     std::pair<TRegIndexState, unsigned>>>
       CanonicalRewriteEntryStates;
   // Issue #60: register classes whose done-successor liveout queues cannot be
@@ -182,16 +177,14 @@ private:
   // rewrite; only legacy non-Tile classes may retain absolute registers.
   DenseSet<const TargetRegisterClass *> SyncConflictRCs;
   DenseSet<const TargetRegisterClass *> PureAssembleRCs;
-  DenseSet<Register> OpenAssembleParentRegisters;
-  // Exact post-RA INIT definitions for OPEN B.ASSEMBLE parents.  Phase 1 may
-  // insert copies, so this map is populated only after copy insertion and
-  // after validating that the reserved hand contains no other allocation.
+  DenseSet<Register> AssembleInitRegisters;
+  DenseMap<const MachineInstr *, MachineOperand *> AssembleParentRefs;
+  // Native ages for generation references and values in reserved hands.
+  // Recomputed after COPY insertion, independent of consumer readiness.
   DenseMap<const MachineInstr *, DenseMap<Register, unsigned>>
       AssembleParentUseDistances;
   DenseMap<const MachineInstr *, DenseMap<Register, unsigned>>
       AssembleOrdinaryUseDistances;
-  DenseMap<const MachineBasicBlock *, DenseSet<const MachineInstr *>>
-      ClosedAssembleParentsAtTail;
 
   bool canSkipMI(MachineInstr &MI);
   bool isDistanceReg(Register Reg);
@@ -213,10 +206,10 @@ private:
     CanonicalRewriteEntryStates.clear();
     SyncConflictRCs.clear();
     PureAssembleRCs.clear();
-    OpenAssembleParentRegisters.clear();
+    AssembleInitRegisters.clear();
+    AssembleParentRefs.clear();
     AssembleParentUseDistances.clear();
     AssembleOrdinaryUseDistances.clear();
-    ClosedAssembleParentsAtTail.clear();
   }
 
   // Phase-1
@@ -230,10 +223,10 @@ private:
                      ArrayRef<LinxRegOp> LiveOuts);
   void normalizeEntryContracts(MachineFunction &MF);
   void rebuildCanonicalEntryStates(MachineFunction &MF);
-  void appendQueueFillers(MachineBasicBlock &MBB,
-                          const TargetRegisterClass *RC, unsigned Count);
-  void appendDenseQueueContract(
-      MachineBasicBlock &MBB, const TargetRegisterClass *RC,
+  void appendQueueFillers(MachineBasicBlock &MBB, const TargetRegisterClass *RC,
+                          unsigned Count);
+  void appendDenseQueueContract(MachineBasicBlock &MBB,
+                                const TargetRegisterClass *RC,
       ArrayRef<QueueContractEntry> Contract);
   void certifyEntryContracts(MachineFunction &MF);
   void simulateAndValidateQueues(MachineFunction &MF);
@@ -245,34 +238,35 @@ private:
 
   void legalityCheck(MachineFunction &MF);
   void markTileLastUses(MachineFunction &MF);
-  void solveAssembleParentDataflow(MachineFunction &MF,
-                                   bool CollectClosedTailProofs = false);
+  void solveAssembleParentDistances(MachineFunction &MF, bool Final = true);
 
   // Phase-2
-  Optional<unsigned> proveNativeDistance(
-      MachineBasicBlock *MBB, MachineBasicBlock::iterator Before,
-      Register Reg, const TargetRegisterClass *RC, unsigned Publications,
+  Optional<unsigned>
+  proveNativeDistance(MachineBasicBlock *MBB,
+                      MachineBasicBlock::iterator Before, Register Reg,
+                      const TargetRegisterClass *RC, unsigned Publications,
       SmallPtrSetImpl<MachineBasicBlock *> &Active);
   void proveSyncConflictUseDistances(MachineFunction &MF);
   void rewriteMBB(MachineBasicBlock &MBB);
-  void rewriteMBB(MachineBasicBlock &MBB,
-                  TRegIndexState &TRegIdx, unsigned &CurIdx,
-                  const TargetRegisterClass *RC, Register Out,
+  void rewriteMBB(MachineBasicBlock &MBB, TRegIndexState &TRegIdx,
+                  unsigned &CurIdx, const TargetRegisterClass *RC, Register Out,
                   Register OffsetBase);
 };
 } // namespace llvm
 
-static Optional<LinxRegOp>
-getTileQueueIdentity(MachineBasicBlock &MBB, MachineInstr &MI,
-                     const MachineOperand &MO, bool IsDef);
+static Optional<LinxRegOp> getTileQueueIdentity(MachineBasicBlock &MBB,
+                                                MachineInstr &MI,
+                                                const MachineOperand &MO,
+                                                bool IsDef);
 static TRegIndexState::iterator findExactIdentity(TRegIndexState &State,
                                                    const LinxRegOp &Identity);
 static TRegIndexState::iterator findLatestRegister(TRegIndexState &State,
                                                    Register Reg);
 static void eraseRegisterIdentities(TRegIndexState &State, Register Reg);
-static void resetStateAtLocalTileABISeed(
-    MachineInstr &MI, const TargetRegisterClass *RC,
-    TRegIndexState &State, unsigned &CurIdx,
+static void resetStateAtLocalTileABISeed(MachineInstr &MI,
+                                         const TargetRegisterClass *RC,
+                                         TRegIndexState &State,
+                                         unsigned &CurIdx,
     const MachineRegisterInfo *MRI);
 static Optional<int64_t>
 resolveRuntimeDimensionConstant(const LinxV5::TileDescriptor &Descriptor,
@@ -293,7 +287,8 @@ getLocalTileABISeedDescriptor(const MachineInstr &MI) {
       static_cast<unsigned>(MI.getOperand(3).getImm()),
       static_cast<unsigned>(MI.getOperand(2).getImm()),
       static_cast<unsigned>(MI.getOperand(4).getImm()),
-      static_cast<unsigned>(MI.getOperand(1).getImm()), false};
+      static_cast<unsigned>(MI.getOperand(1).getImm()),
+      false};
 }
 
 static Function *getLocalTileABICallee(MachineFunction &MF,
@@ -392,16 +387,15 @@ static void prepareLocalTileABIBoundaries(MachineFunction &MF,
     for (auto I = MBB.begin(); I != MBB.end();) {
       MachineInstr &MI = *I++;
       if (Function *Callee = getLocalTileABICallee(MF, MI)) {
-        LinxV5::LocalTileABIInfo ABI =
-            *LinxV5::getLocalTileABIInfo(*Callee);
+        LinxV5::LocalTileABIInfo ABI = *LinxV5::getLocalTileABIInfo(*Callee);
         addLocalTileABIExport(MBB, MI.getIterator(), TII, ABI.Descriptor);
         if (!MI.readsRegister(LinxV5::Tile_T1, &TRI))
-          MI.addOperand(MF, MachineOperand::CreateReg(
-                                LinxV5::Tile_T1, /*isDef=*/false,
+          MI.addOperand(MF, MachineOperand::CreateReg(LinxV5::Tile_T1,
+                                                      /*isDef=*/false,
                                 /*isImp=*/true));
         if (!MI.definesRegister(LinxV5::Tile_T1, &TRI))
-          MI.addOperand(MF, MachineOperand::CreateReg(
-                                LinxV5::Tile_T1, /*isDef=*/true,
+          MI.addOperand(MF, MachineOperand::CreateReg(LinxV5::Tile_T1,
+                                                      /*isDef=*/true,
                                 /*isImp=*/true));
         addLocalTileABISeed(MBB, I, TII, ABI.Descriptor);
       }
@@ -458,10 +452,8 @@ static bool isTileReg(const TargetRegisterClass *RC) {
 }
 
 static bool isLocalTileQueueReg(const TargetRegisterClass *RC) {
-  return RC == &LinxV5::Tile_TRRegClass ||
-         RC == &LinxV5::Tile_URRegClass ||
-         RC == &LinxV5::Tile_MRRegClass ||
-         RC == &LinxV5::Tile_NRRegClass;
+  return RC == &LinxV5::Tile_TRRegClass || RC == &LinxV5::Tile_URRegClass ||
+         RC == &LinxV5::Tile_MRRegClass || RC == &LinxV5::Tile_NRRegClass;
 }
 
 static bool isScalarReg(const TargetRegisterClass *RC) {
@@ -477,17 +469,15 @@ static bool isScalarReg(const TargetRegisterClass *RC) {
 }
 
 #define LINXV5_TILE_BANK(Prefix)                                               \
-  LinxV5::Prefix##1, LinxV5::Prefix##2, LinxV5::Prefix##3,                   \
-      LinxV5::Prefix##4, LinxV5::Prefix##5, LinxV5::Prefix##6,               \
-      LinxV5::Prefix##7, LinxV5::Prefix##8, LinxV5::Prefix##9,               \
-      LinxV5::Prefix##10, LinxV5::Prefix##11, LinxV5::Prefix##12,            \
-      LinxV5::Prefix##13, LinxV5::Prefix##14, LinxV5::Prefix##15,            \
-      LinxV5::Prefix##16
+  LinxV5::Prefix##1, LinxV5::Prefix##2, LinxV5::Prefix##3, LinxV5::Prefix##4,  \
+      LinxV5::Prefix##5, LinxV5::Prefix##6, LinxV5::Prefix##7,                 \
+      LinxV5::Prefix##8, LinxV5::Prefix##9, LinxV5::Prefix##10,                \
+      LinxV5::Prefix##11, LinxV5::Prefix##12, LinxV5::Prefix##13,              \
+      LinxV5::Prefix##14, LinxV5::Prefix##15, LinxV5::Prefix##16
 #define LINXV5_TILE_REUSE_BANK(Prefix)                                         \
   LinxV5::Prefix##1##_RU, LinxV5::Prefix##2##_RU, LinxV5::Prefix##3##_RU,    \
-      LinxV5::Prefix##4##_RU, LinxV5::Prefix##5##_RU,                        \
-      LinxV5::Prefix##6##_RU, LinxV5::Prefix##7##_RU,                        \
-      LinxV5::Prefix##8##_RU, LinxV5::Prefix##9##_RU,                        \
+      LinxV5::Prefix##4##_RU, LinxV5::Prefix##5##_RU, LinxV5::Prefix##6##_RU,  \
+      LinxV5::Prefix##7##_RU, LinxV5::Prefix##8##_RU, LinxV5::Prefix##9##_RU,  \
       LinxV5::Prefix##10##_RU, LinxV5::Prefix##11##_RU,                      \
       LinxV5::Prefix##12##_RU, LinxV5::Prefix##13##_RU,                      \
       LinxV5::Prefix##14##_RU, LinxV5::Prefix##15##_RU,                      \
@@ -500,14 +490,10 @@ static Register getTileReuseReg(Register Reg) {
       {LINXV5_TILE_BANK(Tile_TOS)}, {LINXV5_TILE_BANK(Tile_UOS)},
       {LINXV5_TILE_BANK(Tile_MOS)}, {LINXV5_TILE_BANK(Tile_NOS)}};
   static const MCPhysReg ReuseBanks[][16] = {
-      {LINXV5_TILE_REUSE_BANK(Tile_T)},
-      {LINXV5_TILE_REUSE_BANK(Tile_U)},
-      {LINXV5_TILE_REUSE_BANK(Tile_M)},
-      {LINXV5_TILE_REUSE_BANK(Tile_N)},
-      {LINXV5_TILE_REUSE_BANK(Tile_TOS)},
-      {LINXV5_TILE_REUSE_BANK(Tile_UOS)},
-      {LINXV5_TILE_REUSE_BANK(Tile_MOS)},
-      {LINXV5_TILE_REUSE_BANK(Tile_NOS)}};
+      {LINXV5_TILE_REUSE_BANK(Tile_T)},   {LINXV5_TILE_REUSE_BANK(Tile_U)},
+      {LINXV5_TILE_REUSE_BANK(Tile_M)},   {LINXV5_TILE_REUSE_BANK(Tile_N)},
+      {LINXV5_TILE_REUSE_BANK(Tile_TOS)}, {LINXV5_TILE_REUSE_BANK(Tile_UOS)},
+      {LINXV5_TILE_REUSE_BANK(Tile_MOS)}, {LINXV5_TILE_REUSE_BANK(Tile_NOS)}};
   for (unsigned Bank = 0; Bank != 8; ++Bank)
     for (unsigned Index = 0; Index != 16; ++Index)
       if (Reg == BaseBanks[Bank][Index])
@@ -516,14 +502,11 @@ static Register getTileReuseReg(Register Reg) {
 }
 
 // Descriptor copies are queue-preserving TMOVs, so their source publication
-// must survive independently of the source program's explicit lifetime.  A
-// generic-element function extends that conservative rule to every Local Tile
-// source because masked execution may skip the apparent last-use consumer.
-static void preserveRequiredTileSources(MachineFunction &MF,
-                                        bool PreserveAllSources) {
+// must survive independently of the source program's explicit lifetime.
+static void preserveRequiredTileSources(MachineFunction &MF) {
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : MBB) {
-      if (!PreserveAllSources && MI.getOpcode() != LinxV5::PseudoTCOPYDesc)
+      if (MI.getOpcode() != LinxV5::PseudoTCOPYDesc)
         continue;
       for (MachineOperand &MO : MI.operands()) {
         if (!MO.isReg() || !MO.isUse() || MO.isDef() ||
@@ -566,8 +549,7 @@ static bool hasReachingExplicitUndef(MachineBasicBlock &MBB, Register Reg,
   return false;
 }
 
-static bool hasAnyReachingExplicitUndef(MachineBasicBlock &MBB,
-                                        Register Reg) {
+static bool hasAnyReachingExplicitUndef(MachineBasicBlock &MBB, Register Reg) {
   DenseSet<MachineBasicBlock *> Visited;
   return hasReachingExplicitUndef(MBB, Reg, Visited);
 }
@@ -590,35 +572,8 @@ collectSuccessorLiveInsForRC(MachineBasicBlock &MBB,
 static void initSlot(TRCopyRange *Slot) {
   Slot->RegOp = LinxRegOp();
   Slot->IsLiveout = false;
-  Slot->IsAssembleParent = false;
   Slot->IsLocalTileABIImport = false;
-  Slot->AssembleParentDef = nullptr;
   Slot->LastUse = nullptr;
-}
-
-static bool isAssembleParentDef(const TRLiveRange &LR) {
-  if (!LR.MI || !LR.MI->isInlineAsm() || !LR.DefMO)
-    return false;
-  if (!StringRef(LR.MI->getOperand(InlineAsm::MIOp_AsmString)
-                     .getSymbolName())
-           .contains("B.ASSEMBLE"))
-    return false;
-  // Only an OPEN generation pins the parent identity. When the defining
-  // bundle already carries Last=1 (a single-fragment TileArray slot), the
-  // generation opens and closes in this instruction and the tile is
-  // ordinary data immediately after. Templates whose control operands
-  // cannot be resolved positionally keep the conservative open marking.
-  Optional<bool> Last = LinxV5::getAssembleControlBit(*LR.MI, /*LastIdx=*/1);
-  return !Last || !*Last;
-}
-
-static bool isSelfTileCopyOf(const MachineInstr &MI, Register Reg) {
-  return (MI.getOpcode() == LinxV5::PseudoTCOPY ||
-          (MI.getOpcode() == LinxV5::PseudoTCOPYDesc ||
-           MI.getOpcode() == LinxV5::PseudoPCOPYDesc)) &&
-         MI.getNumOperands() > 2 && MI.getOperand(0).isReg() &&
-         MI.getOperand(2).isReg() && MI.getOperand(0).getReg() == Reg &&
-         MI.getOperand(2).getReg() == Reg;
 }
 
 static MachineOperand *getAssembleParentRefOperand(MachineInstr &MI) {
@@ -626,8 +581,7 @@ static MachineOperand *getAssembleParentRefOperand(MachineInstr &MI) {
   if (ParentRef == LinxV5::NoRegister)
     return nullptr;
 
-  StringRef Asm =
-      MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  StringRef Asm = MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
   size_t AssemblePos = Asm.find("B.ASSEMBLE");
   StringRef BeforeAssemble = Asm.take_front(AssemblePos);
   size_t IOTPos = BeforeAssemble.rfind("B.IOT");
@@ -679,22 +633,6 @@ static MachineOperand *getAssembleParentRefOperand(MachineInstr &MI) {
   return Exact;
 }
 
-static bool isAssembleParentDefinition(const MachineInstr &MI,
-                                       const MachineOperand &MO) {
-  if (!MO.isDef() || !MI.isInlineAsm() ||
-      !StringRef(MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName())
-           .contains("B.ASSEMBLE"))
-    return false;
-  // INIT_LAST publishes an ordinary completed Tile in the same instruction;
-  // it never becomes the persistent parent of a later continuation.  Keep it
-  // in the normal queue identity/age model so it can legally serve as a
-  // writer while other assembly generations remain OPEN.  An unresolved Last
-  // operand stays conservative and is treated as an OPEN parent.
-  Optional<bool> Last =
-      LinxV5::getAssembleControlBit(MI, /*LastIdx=*/1);
-  return !Last || !*Last;
-}
-
 static unsigned getTSlotOccupation(MachineInstr &MI,
                                    const TargetRegisterClass *RC) {
   // PseudoEmptyTile expands to a zero-mask NoPE bundle.  Its dead destination
@@ -736,18 +674,15 @@ public:
   SmallVector<TRCopyRange> LiveSlots;
   uint64_t NrCopy;
   unsigned TRNumber;
-  const DenseSet<const MachineInstr *> *ClosedParentEpochs;
   DenseMap<const MachineOperand *, unsigned> *QueueCopyUseDistances;
   DenseSet<const MachineOperand *> *QueueDeadPublicationDefs;
-  bool HadUnsynchronizedOpenParent = false;
   SlotCalc(MachineBasicBlock *mbb, const TargetInstrInfo *tii,
            const TargetRegisterClass *rc, bool iScalarRC, bool isTileRC,
-           const DenseSet<const MachineInstr *> *closedParentEpochs,
            DenseMap<const MachineOperand *, unsigned> *queueCopyUseDistances,
            DenseSet<const MachineOperand *> *queueDeadPublicationDefs)
       : MBB(mbb), TII(tii), RC(rc), IsScalarRC(iScalarRC), IsTileRC(isTileRC),
         HeadIdx(0), TailIdx(0), PreIdx(0), EntryHeadIdx(0), NrCopy(0),
-        TRNumber(RC->getNumRegs()), ClosedParentEpochs(closedParentEpochs),
+        TRNumber(RC->getNumRegs()),
         QueueCopyUseDistances(queueCopyUseDistances),
         QueueDeadPublicationDefs(queueDeadPublicationDefs) {
     TRI = MBB->getParent()->getSubtarget().getRegisterInfo();
@@ -809,19 +744,6 @@ public:
       return MBB.getFirstTerminator();
     }
   }
-  bool isInCycle() const {
-    SmallVector<MachineBasicBlock *, 8> Worklist(MBB->successors());
-    DenseSet<MachineBasicBlock *> Visited;
-    while (!Worklist.empty()) {
-      MachineBasicBlock *Cur = Worklist.pop_back_val();
-      if (Cur == MBB)
-        return true;
-      if (!Visited.insert(Cur).second)
-        continue;
-      Worklist.append(Cur->succ_begin(), Cur->succ_end());
-    }
-    return false;
-  }
 };
 } // namespace
 
@@ -852,8 +774,8 @@ void SlotCalc::resetAtLocalTileABIBoundary(const TRLiveRange &Seed) {
   PreIdx = HeadIdx;
   EntryHeadIdx = HeadIdx;
 
-  if (!Seed.DefMO || !isRC(Seed.DefMO->getReg(), RC,
-                           &MBB->getParent()->getRegInfo()))
+  if (!Seed.DefMO ||
+      !isRC(Seed.DefMO->getReg(), RC, &MBB->getParent()->getRegInfo()))
     return;
   Optional<LinxV5::TileDescriptor> Descriptor =
       getLocalTileABISeedDescriptor(*Seed.MI);
@@ -890,7 +812,9 @@ static void buildTileDescriptorCopy(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator Before,
     const TargetInstrInfo &TII, const TargetRegisterInfo &TRI, Register Dst,
     unsigned DstFlags, Register Src, unsigned SrcFlags,
-    const LinxV5::TileDescriptor &Descriptor) {
+    const LinxV5::TileDescriptor &Descriptor,
+    const MachineInstr *LocalPublication,
+    const DenseMap<const MachineOperand *, unsigned> &QueueCopyUses) {
   if (Descriptor.HasRuntimeDimensions) {
     if (Descriptor.PackedPredicate)
       report_fatal_error("runtime-dimension predicate copy is unsupported");
@@ -914,13 +838,28 @@ static void buildTileDescriptorCopy(
         .addImm(LinxV5Op::DataType::EMPTY_DataType);
     return;
   }
-  auto Copy = BuildMI(MBB, Before, DebugLoc(),
+  auto Copy =
+      BuildMI(MBB, Before, DebugLoc(),
           TII.get(Descriptor.PackedPredicate ? LinxV5::PseudoPCOPYDesc
                                              : LinxV5::PseudoTCOPYDesc))
       .addReg(Dst, DstFlags)
       .addImm(Descriptor.SizeCode)
       .addReg(Src, SrcFlags);
-  LinxV5::addTileCopyDimensions(Copy, Descriptor);
+  // Compiler-inserted queue copies transport the original logical Tile or
+  // fill a dead slot. They do not define the physical Tile live-in that the
+  // dimension proof follows on predecessor edges.
+  LinxV5::addTileCopyDimensions(
+      Copy, Descriptor, LocalPublication, [&](const MachineInstr &MI) {
+        switch (MI.getOpcode()) {
+        case LinxV5::PseudoTCOPYDesc:
+        case LinxV5::PseudoPCOPYDesc:
+          return QueueCopyUses.count(&MI.getOperand(2)) != 0;
+        case LinxV5::PseudoTMOV_SizeI:
+          return QueueCopyUses.count(&MI.getOperand(9)) != 0;
+        default:
+          return false;
+        }
+      });
   Copy.addImm(Descriptor.DataType).addImm(Descriptor.Layout);
   if (Descriptor.PEMask != 0b1111)
     Copy.addImm(Descriptor.PEMask);
@@ -941,7 +880,7 @@ bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
     if (IsTileRC) {
       // A queue-alignment hole must consume a real architectural Tile entry.
       // PseudoEmptyTile is a zero-mask NoPE and cannot serve this purpose.
-      // Duplicate any closed live value into the reserved dead register; the
+      // Duplicate any live value into the reserved dead register; the
       // full descriptor keeps the filler a legal identity transport while
       // its payload remains semantically unused.
       const TRCopyRange *Donor = nullptr;
@@ -950,13 +889,9 @@ bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
       for (unsigned I = TailIdx; I < HeadIdx; ++I) {
         const TRCopyRange &Candidate = LiveSlots[I % TRNumber];
         SawLiveValue |= Candidate.RegOp.Reg != LinxV5::NoRegister;
-        bool IsProvenClosedParent =
-            Candidate.AssembleParentDef && ClosedParentEpochs &&
-            ClosedParentEpochs->count(Candidate.AssembleParentDef);
         if (Candidate.RegOp.Reg != LinxV5::NoRegister &&
             Candidate.RegOp.Descriptor &&
-            (Candidate.IsLiveout || Candidate.LastUse) &&
-            (!Candidate.AssembleParentDef || IsProvenClosedParent)) {
+            (Candidate.IsLiveout || Candidate.LastUse)) {
           // Candidate is one exact queue slot.  A physical register may have
           // been redefined with another descriptor since that slot was
           // published, so resolving the register at the insertion point can
@@ -974,16 +909,17 @@ bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
         if (SawLiveValue)
           report_fatal_error(
               "cannot materialize a Tile queue-alignment entry without a "
-              "closed descriptor-bearing source");
+              "descriptor-bearing source");
         // An actually empty queue needs no physical alignment command. The
         // caller must leave the software queue unchanged as well.
         return false;
       }
       const LinxV5::TileDescriptor &Descriptor = *DonorDescriptor;
       SourceIdx = Donor->Idx;
-      buildTileDescriptorCopy(*MBB, Before, *TII, *TRI, ReserveReg,
-                              RegState::Define | RegState::Dead,
-                              Donor->RegOp.Reg, 0, Descriptor);
+      buildTileDescriptorCopy(
+          *MBB, Before, *TII, *TRI, ReserveReg,
+          RegState::Define | RegState::Dead, Donor->RegOp.Reg, 0, Descriptor,
+          Donor->RegOp.LocalPublication, *QueueCopyUseDistances);
     } else {
       if (LinxV5::SIMTCGSRegClass.contains(ReserveReg)) {
         BuildMI(*MBB, Before, DebugLoc(), TII->get(LinxV5::SIMT_ORI_SCAR))
@@ -1021,9 +957,9 @@ bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
         if (Descriptor.SizeCode != RegSizeCode)
           report_fatal_error(
               "Local tile COPY descriptor SizeCode disagrees with allocator");
-        buildTileDescriptorCopy(*MBB, Before, *TII, *TRI, TR,
-                                RegState::Define, TR, 0,
-                                Descriptor);
+        buildTileDescriptorCopy(*MBB, Before, *TII, *TRI, TR, RegState::Define,
+                                TR, 0, Descriptor, RegOp.LocalPublication,
+                                *QueueCopyUseDistances);
       } else {
         BuildMI(*MBB, Before, DebugLoc(), TII->get(LinxV5::SIMT_MOV))
             .addReg(TR, RegState::Define)
@@ -1040,8 +976,8 @@ bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
   }
   MachineInstr &BuiltCopy = *std::prev(Before);
   if (IsTileRC) {
-    if (!SourceIdx || HeadIdx < *SourceIdx ||
-        HeadIdx - *SourceIdx < 1 || HeadIdx - *SourceIdx > TRNumber)
+    if (!SourceIdx || HeadIdx < *SourceIdx || HeadIdx - *SourceIdx < 1 ||
+        HeadIdx - *SourceIdx > TRNumber)
       report_fatal_error(
           "compiler-inserted Local tile copy lacks one exact source slot");
     unsigned SourceOperand =
@@ -1070,13 +1006,6 @@ void SlotCalc::PreAlloc(TRCopyRange Slot) {
 }
 
 bool SlotCalc::SlotCopy(MachineBasicBlock::iterator Before, TRCopyRange &Slot) {
-  if (Slot.AssembleParentDef &&
-      (!ClosedParentEpochs ||
-       !ClosedParentEpochs->count(Slot.AssembleParentDef)))
-    report_fatal_error(
-        "cannot copy a live B.ASSEMBLE parent: the INIT parent must retain "
-        "its tile identity through the complete generation");
-
   LLVM_DEBUG(dbgs() << "slot copy for " << Slot.Idx << " head " << HeadIdx
                     << "(" << headsi() << ")"
                     << " limit " << TRNumber << "\n");
@@ -1101,11 +1030,8 @@ bool SlotCalc::SlotCopy(MachineBasicBlock::iterator Before, TRCopyRange &Slot) {
     return false;
   head() = Slot;
   head().Idx = HeadIdx;
-  // A proved-CLOSED parent is ordinary payload after a real copy.  The new
-  // queue entry must not inherit stale protection for the old INIT epoch.
-  head().IsAssembleParent = false;
+  // Ordinary queue copies publish a new value identity.
   head().IsLocalTileABIImport = false;
-  head().AssembleParentDef = nullptr;
   if (&Slot != &head())
     initSlot(&Slot);
   if (&tail() != &head()) {
@@ -1292,17 +1218,8 @@ void SlotCalc::BuildLiveoutAndEraseFrom(TRCopyRange &Slot, LinxRegOp RegOp,
     // The synchronization target may use the same physical register with a
     // different descriptor; it must never relabel this payload.
     tmp.RegOp = Source->RegOp;
+    RegOp.LocalPublication = Source->RegOp.LocalPublication;
     tmp.Idx = Source->Idx;
-  }
-  // Rolling a live-out changes only its queue position.  Preserve the OPEN
-  // B.ASSEMBLE-parent identity from the source slot so SlotCopy cannot bypass
-  // the live-parent copy guard, and so later rolls still know that the
-  // generation is open.
-  if (RegOp.Reg != LinxV5::NoRegister) {
-    if (Source->AssembleParentDef) {
-      tmp.IsAssembleParent = true;
-      tmp.AssembleParentDef = Source->AssembleParentDef;
-    }
   }
   if (!SlotCopy(EndI, tmp))
     return;
@@ -1369,82 +1286,41 @@ void SlotCalc::rollingLiveouts(SmallVector<LinxRegOp> needSyncTo) {
   if (ExistingLiveouts == needSyncTo)
     return;
 
-  // An OPEN assembly parent itself cannot be copied, but ordinary live-outs
-  // may be rotated past it.  This is required when an INIT is conditional:
-  // the first loop entry has no parent while a backedge has one, so the
-  // ordinary loop-carried value otherwise reaches the same instruction at
-  // two different relative offsets.  Only accept an exact cyclic rotation
-  // whose moved prefix contains no OPEN parent.  The inserted ordinary copies
-  // advance the queue without changing parent identity; the later assembly
-  // dataflow proof recomputes every ParentRef distance after copy insertion.
-  const bool HasOpenParent = llvm::any_of(LiveSlots, [&](const TRCopyRange &Slot) {
-    return Slot.AssembleParentDef &&
-           (!ClosedParentEpochs ||
-            !ClosedParentEpochs->count(Slot.AssembleParentDef));
-  });
-  if (HasOpenParent) {
-    SmallVector<LinxRegOp> CurLiveouts(getLiveouts());
-    while (!needSyncTo.empty() &&
-           needSyncTo.front().Reg == LinxV5::NoRegister)
-      needSyncTo.erase(needSyncTo.begin());
-    // Only an older prefix before the first constrained live-out is outside
-    // the successor contract.  Trailing/interior holes represent real newer
-    // publications and therefore contribute to every live value's relative
-    // age.  Dropping them makes a loop backedge appear synchronized while its
-    // hardware queue is one entry younger than the preheader queue.
-    LLVM_DEBUG(dbgs() << "OPEN-parent sync current/required:";
-               for (const LinxRegOp &RO : CurLiveouts)
-                 dbgs() << " " << printReg(RO.Reg, TRI);
-               dbgs() << " /";
-               for (const LinxRegOp &RO : needSyncTo)
-                 dbgs() << " " << printReg(RO.Reg, TRI);
-               dbgs() << "\n");
-    if (CurLiveouts.size() != needSyncTo.size())
-      report_fatal_error(
-          "cannot synchronize Local tile queue without copying an OPEN "
-          "B.ASSEMBLE parent");
+  // Preserve a matching live prefix when only dead publications are missing.
+  // Copying the live prefix again would create unnecessary queue entries and
+  // move any existing allocation a different distance on the other edge.
+  if (IsTileRC && ExistingLiveouts.size() < needSyncTo.size() &&
+      std::equal(ExistingLiveouts.begin(), ExistingLiveouts.end(),
+                 needSyncTo.begin()) &&
+      llvm::all_of(
+          drop_begin(needSyncTo, ExistingLiveouts.size()),
+          [](const LinxRegOp &V) { return V.Reg == LinxV5::NoRegister; })) {
+    for (unsigned I = ExistingLiveouts.size(); I < needSyncTo.size(); ++I) {
+      if (!BuildCopy(findTailCopyInsertPosition(*MBB), LinxRegOp()))
+        report_fatal_error("cannot fill a Local tile queue alignment hole");
+      initSlot(&head());
+      head().Idx = HeadIdx;
+      advance();
+      expire();
+    }
+    return;
+  }
 
-    Optional<unsigned> SafeRotation;
-    for (unsigned Shift = 0; Shift < CurLiveouts.size(); ++Shift) {
+  // Rotate an exact sequence directly. This applies to every Tile source,
+  // without asking whether a source is an assemble generation or passed LAST.
+  if (IsTileRC && ExistingLiveouts.size() == needSyncTo.size()) {
+    for (unsigned Shift = 0; Shift < ExistingLiveouts.size(); ++Shift) {
       bool Matches = true;
-      for (unsigned I = 0; I < CurLiveouts.size(); ++I)
-        Matches &= CurLiveouts[(I + Shift) % CurLiveouts.size()] ==
+      for (unsigned I = 0; I < ExistingLiveouts.size(); ++I)
+        Matches &= ExistingLiveouts[(I + Shift) % ExistingLiveouts.size()] ==
                    needSyncTo[I];
       if (!Matches)
         continue;
-
-      bool MovesParent = false;
+      SmallVector<LinxRegOp> Current = ExistingLiveouts;
       for (unsigned I = 0; I < Shift; ++I)
-        MovesParent |= llvm::any_of(LiveSlots, [&](const TRCopyRange &Slot) {
-          return Slot.AssembleParentDef &&
-                 (!ClosedParentEpochs ||
-                  !ClosedParentEpochs->count(Slot.AssembleParentDef)) &&
-                 Slot.RegOp == CurLiveouts[I];
-        });
-      if (!MovesParent) {
-        SafeRotation = Shift;
-        break;
-      }
-    }
-    if (!SafeRotation)
-      report_fatal_error(
-          "cannot synchronize Local tile queue without copying an OPEN "
-          "B.ASSEMBLE parent");
-
-    // A copy in a cyclic block executes once per dynamic iteration and can
-    // push an otherwise stationary OPEN parent beyond the 16-entry window.
-    // Keep this class absolute for ordinary values instead; the post-Phase1
-    // proof still requires every ParentRef to have one exact distance.
-    if (*SafeRotation != 0 && isInCycle()) {
-      HadUnsynchronizedOpenParent = true;
+        BuildLiveoutAndEraseFrom(tail(), Current.front(), Current);
       return;
     }
-
-    for (unsigned I = 0; I < *SafeRotation; ++I) {
-      TRCopyRange &TmpSlot = tail();
-      BuildLiveoutAndEraseFrom(TmpSlot, CurLiveouts.front(), CurLiveouts);
-    }
-    return;
   }
 
   LLVM_DEBUG(dbgs() << "Starting regQ rolling!\n");
@@ -1572,44 +1448,19 @@ void SlotCalc::insertCopys(const SmallVector<TRLiveRange> &OriginalInstrs,
       for (int i = 0; i < Occ; ++i) {
         NewSlots[i]->LastUse = LRs[i]->LastUse;
         NewSlots[i]->RegOp.Size = getRegSize(*LRs[i]);
-        NewSlots[i]->IsAssembleParent = isAssembleParentDef(*LRs[i]);
-        NewSlots[i]->AssembleParentDef =
-            NewSlots[i]->IsAssembleParent ? LRs[i]->MI : nullptr;
         if (LRs[i]->LastUse != nullptr || LRs[i]->IsLiveout) {
           NewSlots[i]->RegOp.Reg = LRs[i]->DefMO->getReg();
-          if (IsTileRC && !NewSlots[i]->IsAssembleParent)
-            NewSlots[i]->RegOp.Descriptor =
-                LinxV5::tryGetTileRegDescriptor(
-                    *MBB, std::next(LRs[i]->MI->getIterator()),
-                    LRs[i]->DefMO->getReg());
+          if (IsTileRC) {
+            NewSlots[i]->RegOp.Descriptor = LinxV5::tryGetTileRegDescriptor(
+                *MBB, std::next(LRs[i]->MI->getIterator()),
+                LRs[i]->DefMO->getReg());
+            NewSlots[i]->RegOp.LocalPublication = LRs[i]->MI;
+          }
         }
       }
       LLVM_DEBUG(dbgs() << "emit " << *OI.MI);
     } else {
       ++OII;
-    }
-
-    // A B.ASSEMBLE writer carrying Last=1 closes its generation: the parent
-    // tile becomes ordinary published data and later window copies of it
-    // are legal (issue #112). Clear the open-generation protection on the
-    // live slot holding the referenced parent register; slots of other
-    // registers and already-closed parents are unaffected.
-    Optional<bool> ClosedLast = LinxV5::getAssembleControlBit(*MI, /*LastIdx=*/1);
-    if (ClosedLast && *ClosedLast) {
-      for (size_t j = 0; j < TRNumber; ++j) {
-        if (!LiveSlots[j].IsAssembleParent)
-          continue;
-        Register R = LiveSlots[j].RegOp.Reg;
-        if (R == LinxV5::NoRegister)
-          continue;
-        for (const MachineOperand &MO : MI->operands()) {
-          if (MO.isReg() && !MO.isDef() && MO.getReg() == R) {
-            LiveSlots[j].IsAssembleParent = false;
-            LiveSlots[j].AssembleParentDef = nullptr;
-            break;
-          }
-        }
-      }
     }
 
     // try release live slots
@@ -1908,8 +1759,7 @@ SlotStatus *LinxV5TRegToOffsetOpt::getInitStatus(
   if (isTileReg(RC) && DoneMBBsSlotStatus.size() > 1) {
     for (const TRCopyRange &Reference :
          DoneMBBsSlotStatus.front()->TRCopyRanges) {
-      if (!Reference.IsLiveout ||
-          !MBB.isLiveIn(Reference.RegOp.Reg))
+      if (!Reference.IsLiveout || !MBB.isLiveIn(Reference.RegOp.Reg))
         continue;
       if (!Reference.RegOp.Descriptor)
         LinxV5::reportTileDescriptorError(
@@ -1949,6 +1799,7 @@ SlotStatus *LinxV5TRegToOffsetOpt::getInitStatus(
     // should evict t1
     for (size_t i = 0; i < RC->getNumRegs(); ++i) {
       auto &Slot = SS->TRCopyRanges[i];
+      Slot.RegOp.LocalPublication = nullptr;
       if (Slot.IsLiveout && !MBB.isLiveIn(Slot.RegOp.Reg))
         Slot.IsLiveout = false;
     }
@@ -2068,8 +1919,9 @@ LinxV5TRegToOffsetOpt::getLiveoutLimits(MachineBasicBlock &MBB,
   return Res;
 }
 
-static bool incomingTileValueHasReachableUse(
-    MachineBasicBlock &MBB, Register Reg, const TargetRegisterInfo *TRI) {
+static bool incomingTileValueHasReachableUse(MachineBasicBlock &MBB,
+                                             Register Reg,
+                                             const TargetRegisterInfo *TRI) {
   SmallPtrSet<MachineBasicBlock *, 8> Visited;
   std::function<bool(MachineBasicBlock *)> Visit =
       [&](MachineBasicBlock *Block) {
@@ -2096,12 +1948,14 @@ static bool incomingTileValueHasReachableUse(
 }
 
 SmallVector<QueueContractEntry, 8>
-LinxV5TRegToOffsetOpt::buildEntryContract(
-    MachineBasicBlock &MBB, const TargetRegisterClass *RC,
+LinxV5TRegToOffsetOpt::buildEntryContract(MachineBasicBlock &MBB,
+                                          const TargetRegisterClass *RC,
     ArrayRef<LinxRegOp> LiveOuts) {
   SmallVector<QueueContractEntry, 8> Contract;
+  if (PureAssembleRCs.count(RC))
+    return Contract;
   SmallVector<Register, 8> Required;
-  if (EnableGenericElement) {
+  if (UseDescriptorQueueIdentities) {
     auto RequiredMBB = CanonicalEntryLiveIns.find(&MBB);
     if (RequiredMBB == CanonicalEntryLiveIns.end() ||
         !RequiredMBB->second.count(RC))
@@ -2115,9 +1969,11 @@ LinxV5TRegToOffsetOpt::buildEntryContract(
         Required.push_back(LiveIn.PhysReg);
   }
   for (Register Reg : Required) {
-    if (OpenAssembleParentRegisters.count(Reg))
+    if (AssembleInitRegisters.count(Reg) &&
+        !llvm::any_of(LiveOuts,
+                      [&](const LinxRegOp &V) { return V.Reg == Reg; }))
       continue;
-    if (EnableGenericElement) {
+    if (UseDescriptorQueueIdentities) {
       bool HasLocalUse = llvm::any_of(MBB, [&](const MachineInstr &MI) {
         return llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
           return MO.isReg() && MO.isUse() && !MO.isImplicit() &&
@@ -2137,26 +1993,26 @@ LinxV5TRegToOffsetOpt::buildEntryContract(
       }
     }
     if (!Match) {
-      LLVM_DEBUG(dbgs() << "missing entry contract for "
-                        << printReg(Reg, TRI) << " on "
-                        << printMBBReference(MBB) << " in "
+      LLVM_DEBUG(dbgs() << "missing entry contract for " << printReg(Reg, TRI)
+                        << " on " << printMBBReference(MBB) << " in "
                         << TRI->getRegClassName(RC) << "\n");
       report_fatal_error(
           "reachable CFG edge is missing a Local tile live-in value");
     }
     const LinxRegOp &Value = LiveOuts[*Match];
-    Contract.push_back({Value,
-                        static_cast<unsigned>(LiveOuts.size() - *Match)});
+    Contract.push_back(
+        {Value, static_cast<unsigned>(LiveOuts.size() - *Match)});
   }
-  llvm::sort(Contract, [](const QueueContractEntry &LHS,
-                          const QueueContractEntry &RHS) {
+  llvm::sort(Contract,
+             [](const QueueContractEntry &LHS, const QueueContractEntry &RHS) {
     return LHS.Value.Reg < RHS.Value.Reg;
   });
   return Contract;
 }
 
-void LinxV5TRegToOffsetOpt::appendQueueFillers(
-    MachineBasicBlock &MBB, const TargetRegisterClass *RC, unsigned Count) {
+void LinxV5TRegToOffsetOpt::appendQueueFillers(MachineBasicBlock &MBB,
+                                               const TargetRegisterClass *RC,
+                                               unsigned Count) {
   SlotStatus &Status = GlobalSlotsInfo[&MBB][RC];
   const unsigned Capacity = RC->getNumRegs();
   Register ReserveReg = RCsInfo[RC][2];
@@ -2177,11 +2033,10 @@ void LinxV5TRegToOffsetOpt::appendQueueFillers(
     for (unsigned I = Status.TailIdx; I < Status.HeadIdx; ++I) {
       const TRCopyRange &Candidate = Status.TRCopyRanges[I % Capacity];
       if (Candidate.RegOp.Reg == LinxV5::NoRegister ||
-          !Candidate.RegOp.Descriptor || Candidate.AssembleParentDef)
+          !Candidate.RegOp.Descriptor)
         continue;
       bool IsLive = llvm::any_of(Status.LiveOuts, [&](const LinxRegOp &Value) {
-        return Value.Reg != LinxV5::NoRegister &&
-               Value == Candidate.RegOp;
+        return Value.Reg != LinxV5::NoRegister && Value == Candidate.RegOp;
       });
       if (IsLive) {
         Donor = &Candidate;
@@ -2189,16 +2044,17 @@ void LinxV5TRegToOffsetOpt::appendQueueFillers(
       }
     }
     if (!Donor)
-      report_fatal_error(
-          "Local tile edge normalization lacks a closed live filler donor");
+      report_fatal_error("Local tile edge normalization lacks a live "
+                         "descriptor-bearing filler donor");
     unsigned Distance = Status.HeadIdx - Donor->Idx;
     if (Distance < 1 || Distance > Capacity)
       report_fatal_error(
           "Local tile edge normalization donor exceeds the queue window");
     const LinxV5::TileDescriptor &Descriptor = *Donor->RegOp.Descriptor;
     buildTileDescriptorCopy(MBB, InsertAt, *TII, *TRI, ReserveReg,
-                            RegState::Define | RegState::Dead,
-                            Donor->RegOp.Reg, 0, Descriptor);
+                            RegState::Define | RegState::Dead, Donor->RegOp.Reg,
+                            0, Descriptor, Donor->RegOp.LocalPublication,
+                            QueueCopyUseDistances);
     MachineInstr *CopyMI = &*std::prev(InsertAt);
     unsigned SourceOperand =
         CopyMI->getOpcode() == LinxV5::PseudoTMOV_SizeI ? 9 : 2;
@@ -2209,8 +2065,7 @@ void LinxV5TRegToOffsetOpt::appendQueueFillers(
     QueueCopyUseDistances[&CopyMI->getOperand(SourceOperand)] = Distance;
     QueueDeadPublicationDefs.insert(&CopyMI->getOperand(0));
 
-    TRCopyRange &Published =
-        Status.TRCopyRanges[Status.HeadIdx % Capacity];
+    TRCopyRange &Published = Status.TRCopyRanges[Status.HeadIdx % Capacity];
     initSlot(&Published);
     Published.Idx = Status.HeadIdx;
     ++Status.HeadIdx;
@@ -2236,19 +2091,16 @@ void LinxV5TRegToOffsetOpt::appendDenseQueueContract(
   for (const QueueContractEntry &Entry : Contract) {
     const TRCopyRange *Donor = nullptr;
     for (unsigned I = Status.HeadIdx; I > Status.TailIdx; --I) {
-      const TRCopyRange &Candidate =
-          Status.TRCopyRanges[(I - 1) % Capacity];
-      if (Candidate.RegOp == Entry.Value && Candidate.RegOp.Descriptor &&
-          !Candidate.AssembleParentDef) {
+      const TRCopyRange &Candidate = Status.TRCopyRanges[(I - 1) % Capacity];
+      if (Candidate.RegOp == Entry.Value && Candidate.RegOp.Descriptor) {
         Donor = &Candidate;
         break;
       }
     }
     if (!Donor)
-      report_fatal_error(
-          "dense Local tile edge contract lacks an exact closed source");
-    unsigned Distance =
-        Status.HeadIdx - Donor->Idx + PlannedPublications;
+      report_fatal_error("dense Local tile edge contract lacks an exact "
+                         "descriptor-bearing source");
+    unsigned Distance = Status.HeadIdx - Donor->Idx + PlannedPublications;
     if (Distance < 1 || Distance > Capacity)
       report_fatal_error(
           "dense Local tile edge contract source exceeds the queue window");
@@ -2260,8 +2112,7 @@ void LinxV5TRegToOffsetOpt::appendDenseQueueContract(
     LinxRegOp PublishedValue = Item.first;
     LinxV5::TileDescriptor Descriptor = *PublishedValue.Descriptor;
     if (Descriptor.HasRuntimeDimensions &&
-        !LinxV5::runtimeDimensionsReachCopy(Descriptor, MBB, InsertAt,
-                                            *TRI)) {
+        !LinxV5::runtimeDimensionsReachCopy(Descriptor, MBB, InsertAt, *TRI)) {
       std::array<int64_t, 3> Constants;
       for (unsigned I = 0; I != 3; ++I) {
         Optional<int64_t> Value =
@@ -2281,15 +2132,18 @@ void LinxV5TRegToOffsetOpt::appendDenseQueueContract(
       PublishedValue.Descriptor = Descriptor;
     }
     buildTileDescriptorCopy(MBB, InsertAt, *TII, *TRI, PublishedValue.Reg,
-                            RegState::Define, PublishedValue.Reg, 0,
-                            Descriptor);
+                            RegState::Define, PublishedValue.Reg, 0, Descriptor,
+                            PublishedValue.LocalPublication,
+                            QueueCopyUseDistances);
     MachineInstr *CopyMI = &*std::prev(InsertAt);
+    unsigned SourceOperand =
+        CopyMI->getOpcode() == LinxV5::PseudoTMOV_SizeI ? 9 : 2;
+    QueueCopyUseDistances[&CopyMI->getOperand(SourceOperand)] = Item.second;
 
     for (TRCopyRange &Slot : Status.TRCopyRanges)
       if (Slot.IsLiveout && Slot.RegOp == Item.first)
         Slot.IsLiveout = false;
-    TRCopyRange &Published =
-        Status.TRCopyRanges[Status.HeadIdx % Capacity];
+    TRCopyRange &Published = Status.TRCopyRanges[Status.HeadIdx % Capacity];
     initSlot(&Published);
     Published.RegOp = PublishedValue;
     Published.IsLiveout = true;
@@ -2321,9 +2175,8 @@ void LinxV5TRegToOffsetOpt::rebuildCanonicalEntryStates(MachineFunction &MF) {
         if (Value.Reg != LinxV5::NoRegister)
           RewriteState.emplace_back(Value, I - Status.TailIdx);
       }
-      CanonicalRewriteEntryStates[&MBB][RC] =
-          std::make_pair(std::move(RewriteState),
-                         Status.HeadIdx - Status.TailIdx);
+      CanonicalRewriteEntryStates[&MBB][RC] = std::make_pair(
+          std::move(RewriteState), Status.HeadIdx - Status.TailIdx);
     }
   }
 }
@@ -2350,8 +2203,7 @@ resolveRuntimeDimensionConstant(const LinxV5::TileDescriptor &Descriptor,
   MachineBasicBlock::iterator Before(Producer);
   SmallPtrSet<MachineBasicBlock *, 8> Visited;
   while (Visited.insert(MBB).second) {
-    for (MachineInstr &MI :
-         reverse(make_range(MBB->begin(), Before))) {
+    for (MachineInstr &MI : reverse(make_range(MBB->begin(), Before))) {
       if (llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
             return MO.isRegMask() && MO.clobbersPhysReg(Reg);
           }))
@@ -2359,8 +2211,7 @@ resolveRuntimeDimensionConstant(const LinxV5::TileDescriptor &Descriptor,
       if (!MI.definesRegister(Reg, &TRI))
         continue;
       if (MI.getOpcode() == LinxV5::ADDI && MI.getNumOperands() >= 3 &&
-          MI.getOperand(1).isReg() &&
-          MI.getOperand(1).getReg() == LinxV5::R0 &&
+          MI.getOperand(1).isReg() && MI.getOperand(1).getReg() == LinxV5::R0 &&
           MI.getOperand(2).isImm())
         return MI.getOperand(2).getImm() + Offset;
       return None;
@@ -2393,8 +2244,7 @@ Optional<unsigned> LinxV5TRegToOffsetOpt::proveNativeDistance(
           return None;
         return Publications + 1;
       }
-      if (!Prev.isImplicitDef() &&
-          Prev.getOpcode() != LinxV5::PseudoEmptyTile)
+      if (!Prev.isImplicitDef() && Prev.getOpcode() != LinxV5::PseudoEmptyTile)
         Publications += getTSlotOccupation(Prev, RC);
       if (Publications >= RC->getNumRegs())
         return None;
@@ -2411,13 +2261,12 @@ Optional<unsigned> LinxV5TRegToOffsetOpt::proveNativeDistance(
     if (Prev.definesRegister(Reg, TRI)) {
       unsigned Occupation = getTSlotOccupation(Prev, RC);
       Active.erase(MBB);
-      if (Prev.isImplicitDef() ||
-          Prev.getOpcode() == LinxV5::PseudoEmptyTile || Occupation != 1)
+      if (Prev.isImplicitDef() || Prev.getOpcode() == LinxV5::PseudoEmptyTile ||
+          Occupation != 1)
         return None;
       return Publications + 1;
     }
-    if (!Prev.isImplicitDef() &&
-        Prev.getOpcode() != LinxV5::PseudoEmptyTile)
+    if (!Prev.isImplicitDef() && Prev.getOpcode() != LinxV5::PseudoEmptyTile)
       Publications += getTSlotOccupation(Prev, RC);
     if (Publications >= RC->getNumRegs()) {
       Active.erase(MBB);
@@ -2464,30 +2313,20 @@ void LinxV5TRegToOffsetOpt::normalizeEntryContracts(MachineFunction &MF) {
         SmallVector<MachineBasicBlock *, 4> Preds(Succ.predecessors());
         SmallVector<SmallVector<QueueContractEntry, 8>, 4> Contracts;
         for (MachineBasicBlock *Pred : Preds)
-          Contracts.push_back(buildEntryContract(
-              Succ, RC, GlobalSlotsInfo[Pred][RC].LiveOuts));
+          Contracts.push_back(
+              buildEntryContract(Succ, RC, GlobalSlotsInfo[Pred][RC].LiveOuts));
         if (Contracts.empty() || Contracts.front().empty())
           continue;
-        bool HasRuntimeContract = llvm::any_of(
-            Contracts, [](ArrayRef<QueueContractEntry> Contract) {
-              return llvm::any_of(Contract, [](const QueueContractEntry &Entry) {
+        bool HasRuntimeContract =
+            llvm::any_of(Contracts, [](ArrayRef<QueueContractEntry> Contract) {
+              return llvm::any_of(
+                  Contract, [](const QueueContractEntry &Entry) {
                 return Entry.Value.Descriptor &&
                        Entry.Value.Descriptor->HasRuntimeDimensions;
               });
             });
-        if (!EnableGenericElement && HasRuntimeContract) {
+        if (!UseDescriptorQueueIdentities && HasRuntimeContract) {
           if (!SyncConflictRCs.count(RC))
-            continue;
-          bool HasOpenParent = llvm::any_of(
-              GlobalSlotsInfo, [&](const auto &MBBInfo) {
-                auto Status = MBBInfo.second.find(RC);
-                return Status != MBBInfo.second.end() &&
-                       llvm::any_of(Status->second.TRCopyRanges,
-                                    [](const TRCopyRange &Slot) {
-                                      return Slot.AssembleParentDef != nullptr;
-                                    });
-              });
-          if (HasOpenParent)
             continue;
           bool ProvenAges = true;
           for (unsigned P = 0; P < Preds.size(); ++P) {
@@ -2510,10 +2349,8 @@ void LinxV5TRegToOffsetOpt::normalizeEntryContracts(MachineFunction &MF) {
                                     const LinxV5::TileDescriptor &RHS,
                                     MachineBasicBlock &LHSEdge,
                                     MachineBasicBlock &RHSEdge) {
-            if (LHS.DataType != RHS.DataType ||
-                LHS.Layout != RHS.Layout ||
-                LHS.SizeCode != RHS.SizeCode ||
-                LHS.PEMask != RHS.PEMask ||
+            if (LHS.DataType != RHS.DataType || LHS.Layout != RHS.Layout ||
+                LHS.SizeCode != RHS.SizeCode || LHS.PEMask != RHS.PEMask ||
                 LHS.PackedPredicate != RHS.PackedPredicate)
               return false;
             bool HasSymbolicDimension = false;
@@ -2560,8 +2397,7 @@ void LinxV5TRegToOffsetOpt::normalizeEntryContracts(MachineFunction &MF) {
                       /*RepairLiveness=*/false))
                 return false;
             }
-            if (HasSymbolicDimension &&
-                (!LinxV5::runtimeDimensionsReachCopy(
+            if (HasSymbolicDimension && (!LinxV5::runtimeDimensionsReachCopy(
                      LHS, LHSEdge, LHSEdge.end(), *TRI,
                      /*RepairLiveness=*/false) ||
                  !LinxV5::runtimeDimensionsReachCopy(
@@ -2598,14 +2434,14 @@ void LinxV5TRegToOffsetOpt::normalizeEntryContracts(MachineFunction &MF) {
                 bool NeedsRuntimeReachRepair = false;
                 for (unsigned I = 0; I != 3; ++I)
                   NeedsRuntimeReachRepair |=
-                      !resolveRuntimeDimensionConstant(
-                           *Entry.Value.Descriptor, I, *TRI)
+                      !resolveRuntimeDimensionConstant(*Entry.Value.Descriptor,
+                                                       I, *TRI)
                            .hasValue();
                 if (!NeedsRuntimeReachRepair)
                   continue;
-                if (!LinxV5::runtimeDimensionsReachCopy(
-                        *Entry.Value.Descriptor, *Preds[P], Preds[P]->end(),
-                        *TRI))
+                if (!LinxV5::runtimeDimensionsReachCopy(*Entry.Value.Descriptor,
+                                                        *Preds[P],
+                                                        Preds[P]->end(), *TRI))
                   report_fatal_error(
                       "proved runtime descriptor reach changed during repair");
               }
@@ -2640,8 +2476,8 @@ void LinxV5TRegToOffsetOpt::normalizeEntryContracts(MachineFunction &MF) {
               });
           if (AllAgree)
             continue;
-          bool HasDenseCandidate = llvm::any_of(
-              Contracts, [&](ArrayRef<QueueContractEntry> C) {
+          bool HasDenseCandidate =
+              llvm::any_of(Contracts, [&](ArrayRef<QueueContractEntry> C) {
                 for (unsigned I = 0; I < Count; ++I)
                   if (C[I].Age != Count - I)
                     return false;
@@ -2662,7 +2498,7 @@ void LinxV5TRegToOffsetOpt::normalizeEntryContracts(MachineFunction &MF) {
                   UniformAndEligible = false;
                 Delta = ThisDelta;
               }
-              unsigned D = Delta.getValueOr(0);
+              unsigned D = Delta.value_or(0);
               if (D && Preds[P]->succ_size() != 1 &&
                   !Preds[P]->canSplitCriticalEdge(&Succ))
                 UniformAndEligible = false;
@@ -2721,9 +2557,10 @@ void LinxV5TRegToOffsetOpt::normalizeEntryContracts(MachineFunction &MF) {
           }
           continue;
         }
-        bool HasCompleteDescriptors = llvm::all_of(
-            Contracts, [](ArrayRef<QueueContractEntry> Contract) {
-              return llvm::all_of(Contract, [](const QueueContractEntry &Entry) {
+        bool HasCompleteDescriptors =
+            llvm::all_of(Contracts, [](ArrayRef<QueueContractEntry> Contract) {
+              return llvm::all_of(Contract,
+                                  [](const QueueContractEntry &Entry) {
                 return Entry.Value.Descriptor.hasValue();
               });
             });
@@ -2815,12 +2652,14 @@ void LinxV5TRegToOffsetOpt::certifyEntryContracts(MachineFunction &MF) {
                           << printMBBReference(Succ) << " in "
                           << TRI->getRegClassName(RC) << "\n";
                    dbgs() << "canonical:";
-                   for (const QueueContractEntry &Entry : Canonical)
-                     dbgs() << " " << printReg(Entry.Value.Reg, TRI) << "/"
+                   for (const QueueContractEntry &Entry
+                        : Canonical) dbgs()
+                   << " " << printReg(Entry.Value.Reg, TRI) << "/"
                             << Entry.Value.Size << "@" << Entry.Age;
                    dbgs() << " actual:";
-                   for (const QueueContractEntry &Entry : Actual)
-                     dbgs() << " " << printReg(Entry.Value.Reg, TRI) << "/"
+                   for (const QueueContractEntry &Entry
+                        : Actual) dbgs()
+                   << " " << printReg(Entry.Value.Reg, TRI) << "/"
                             << Entry.Value.Size << "@" << Entry.Age;
                    dbgs() << "\n");
         report_fatal_error(
@@ -2831,8 +2670,7 @@ void LinxV5TRegToOffsetOpt::certifyEntryContracts(MachineFunction &MF) {
 }
 
 void LinxV5TRegToOffsetOpt::simulateAndValidateQueues(MachineFunction &MF) {
-  DenseMap<MachineBasicBlock *,
-           DenseMap<const TargetRegisterClass *,
+  DenseMap<MachineBasicBlock *, DenseMap<const TargetRegisterClass *,
                     std::pair<TRegIndexState, unsigned>>>
       ExitStates;
 
@@ -2877,9 +2715,10 @@ void LinxV5TRegToOffsetOpt::simulateAndValidateQueues(MachineFunction &MF) {
               !isRC(MO.getReg(), RC, MRI))
             continue;
           Register OriginalReg = MO.getReg();
-          MachineOperand *ParentRef = getAssembleParentRefOperand(MI);
+          MachineOperand *ParentRef = AssembleParentRefs.lookup(&MI);
           auto ParentUse = AssembleParentUseDistances.find(&MI);
-          if (&MO == ParentRef && ParentUse != AssembleParentUseDistances.end() &&
+          if (&MO == ParentRef &&
+              ParentUse != AssembleParentUseDistances.end() &&
               ParentUse->second.count(OriginalReg)) {
             unsigned Distance = ParentUse->second.lookup(OriginalReg);
             if (Distance < 1 || Distance > RC->getNumRegs())
@@ -2914,19 +2753,16 @@ void LinxV5TRegToOffsetOpt::simulateAndValidateQueues(MachineFunction &MF) {
               LLVM_DEBUG(dbgs() << "simulated Tile copy source mismatch in "
                                 << printMBBReference(MBB) << " distance "
                                 << Distance << " index " << SourceIdx
-                                << " expected "
-                                << printReg(Expected->Reg, TRI) << "/"
-                                << Expected->Size << " actual ";
-                         if (Source == State.end())
-                           dbgs() << "<hole>";
-                         else
-                           dbgs() << printReg(Source->first.Reg, TRI) << "/"
+                                << " expected " << printReg(Expected->Reg, TRI)
+                                << "/" << Expected->Size << " actual ";
+                         if (Source == State.end()) dbgs() << "<hole>";
+                         else dbgs() << printReg(Source->first.Reg, TRI) << "/"
                                   << Source->first.Size;
                          dbgs() << " state";
-                         for (const auto &Entry : State)
-                           dbgs() << " " << printReg(Entry.first.Reg, TRI)
-                                  << "/" << Entry.first.Size << "@"
-                                  << Entry.second;
+                         for (const auto &Entry
+                              : State) dbgs()
+                         << " " << printReg(Entry.first.Reg, TRI) << "/"
+                         << Entry.first.Size << "@" << Entry.second;
                          dbgs() << ": " << MI);
               report_fatal_error(
                   "compiler-inserted Tile copy source does not match the "
@@ -2955,10 +2791,6 @@ void LinxV5TRegToOffsetOpt::simulateAndValidateQueues(MachineFunction &MF) {
           if (!MO.isReg() || !MO.isDef() || MO.isImplicit() ||
               !isRC(MO.getReg(), RC, MRI))
             continue;
-          if (isAssembleParentDefinition(MI, MO)) {
-            ++CurIdx;
-            continue;
-          }
           if (QueueDeadPublicationDefs.count(&MO)) {
             ++CurIdx;
             continue;
@@ -2998,9 +2830,9 @@ void LinxV5TRegToOffsetOpt::simulateAndValidateQueues(MachineFunction &MF) {
           if (Source == State.end() || Source->second == -1u ||
               CurIdx <= Source->second ||
               CurIdx - Source->second != Expected.Age) {
-            LLVM_DEBUG(dbgs() << "simulated edge mismatch "
-                              << printMBBReference(*Pred) << " -> "
-                              << printMBBReference(Succ) << " for "
+            LLVM_DEBUG(dbgs()
+                       << "simulated edge mismatch " << printMBBReference(*Pred)
+                       << " -> " << printMBBReference(Succ) << " for "
                               << printReg(Expected.Value.Reg, TRI) << "@"
                               << Expected.Age << "\n");
             report_fatal_error(
@@ -3071,8 +2903,8 @@ void LinxV5TRegToOffsetOpt::insertCopy(MachineBasicBlock &MBB) {
       Register Reg = LiveReg.PhysReg;
       if (!isRC(Reg, RC, MRI))
         continue;
-      if (TRDefs.count(Reg) && OriginalInstrs[TRDefs[Reg]].MI->getOpcode()
-          == TargetOpcode::IMPLICIT_DEF)
+      if (TRDefs.count(Reg) && OriginalInstrs[TRDefs[Reg]].MI->getOpcode() ==
+                                   TargetOpcode::IMPLICIT_DEF)
         continue;
       if (TRDefs.count(Reg))
         OriginalInstrs[TRDefs[Reg]].IsLiveout = true;
@@ -3082,12 +2914,8 @@ void LinxV5TRegToOffsetOpt::insertCopy(MachineBasicBlock &MBB) {
     }
 
     // insert copy
-    auto ClosedIt = ClosedAssembleParentsAtTail.find(&MBB);
-    const DenseSet<const MachineInstr *> *ClosedParentEpochs =
-        ClosedIt == ClosedAssembleParentsAtTail.end() ? nullptr
-                                                      : &ClosedIt->second;
-    SlotCalc SC(&MBB, TII, RC, IsScalarRC, IsTileRC, ClosedParentEpochs,
-                &QueueCopyUseDistances, &QueueDeadPublicationDefs);
+    SlotCalc SC(&MBB, TII, RC, IsScalarRC, IsTileRC, &QueueCopyUseDistances,
+                &QueueDeadPublicationDefs);
     SlotStatus ResultSS;
     if (IsTileRC) {
       DenseSet<Register> &Required = CanonicalEntryLiveIns[&MBB][RC];
@@ -3108,9 +2936,8 @@ void LinxV5TRegToOffsetOpt::insertCopy(MachineBasicBlock &MBB) {
         if (Value.Reg != LinxV5::NoRegister)
           RewriteState.emplace_back(Value, I - InitStatus->TailIdx);
       }
-      CanonicalRewriteEntryStates[&MBB][RC] =
-          std::make_pair(std::move(RewriteState),
-                         InitStatus->HeadIdx - InitStatus->TailIdx);
+      CanonicalRewriteEntryStates[&MBB][RC] = std::make_pair(
+          std::move(RewriteState), InitStatus->HeadIdx - InitStatus->TailIdx);
     }
     SmallVector<LinxRegOp> NeedSyncTo;
     bool CanSynchronizeQueue = !SyncConflictRCs.count(RC);
@@ -3125,16 +2952,14 @@ void LinxV5TRegToOffsetOpt::insertCopy(MachineBasicBlock &MBB) {
     if (!CanSynchronizeQueue)
       NeedSyncTo.clear();
     SC.insertCopys(OriginalInstrs, RCsInfo[RC][2], InitStatus,
-                   CanSynchronizeQueue && isInSyncGroup(&MBB),
-                   NeedSyncTo,
+                   CanSynchronizeQueue && isInSyncGroup(&MBB), NeedSyncTo,
                    ResultSS);
-    if (SC.HadUnsynchronizedOpenParent)
-      SyncConflictRCs.insert(RC);
     GlobalSlotsInfo[&MBB][RC] = ResultSS; // commit status
   }
 }
 
-void dumpLiveouts(SmallVector<LinxRegOp> &LiveOuts, const TargetRegisterInfo* TRI) {
+void dumpLiveouts(SmallVector<LinxRegOp> &LiveOuts,
+                  const TargetRegisterInfo *TRI) {
   dbgs() << "[";
   for (auto &Reg : LiveOuts)
     dbgs() << printReg(Reg.Reg, TRI) << " ";
@@ -3149,1495 +2974,360 @@ void LinxV5TRegToOffsetOpt::legalityCheck(MachineFunction &MF) {
     SyncConflictRCs.erase(RC);
 }
 
-void LinxV5TRegToOffsetOpt::solveAssembleParentDataflow(
-    MachineFunction &MF, bool CollectClosedTailProofs) {
+// A conditional allocation can be executed only on the first iteration of a
+// counted loop. When CFG-only distances disagree, keep one explicit counter
+// value at block boundaries to distinguish those edges. This is used only to
+// select encodable queue offsets. Unknown instructions lose their scalar fact.
+static Optional<uint64_t> getQueueCounterValue(const MachineInstr &MI,
+                                               Register Reg,
+                                               Optional<uint64_t> Previous) {
+  if ((MI.getOpcode() != LinxV5::ORI && MI.getOpcode() != LinxV5::ADDI) ||
+      MI.getNumOperands() < 3 || !MI.getOperand(0).isReg() ||
+      MI.getOperand(0).getReg() != Reg || !MI.getOperand(1).isReg() ||
+      !MI.getOperand(2).isImm())
+    return None;
+  Register Source = MI.getOperand(1).getReg();
+  uint64_t Immediate = MI.getOperand(2).getImm();
+  if (Source == LinxV5::R0)
+    return Immediate;
+  if (Source == Reg && Previous && MI.getOpcode() == LinxV5::ADDI)
+    return *Previous + Immediate;
+  return None;
+}
+
+static bool clobbersQueueCounter(const MachineInstr &MI, Register Reg,
+                                 const TargetRegisterInfo &TRI) {
+  return MI.modifiesRegister(Reg, &TRI) ||
+         llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
+           return MO.isRegMask() && MO.clobbersPhysReg(Reg);
+         });
+}
+
+// Solve native operand distances, not consumer readiness. The ISA owns the
+// generation's publication/waiting rules. In particular an ordinary source
+// need not have passed LAST on every CFG path to have an encodable identity.
+void LinxV5TRegToOffsetOpt::solveAssembleParentDistances(MachineFunction &MF,
+                                                         bool Final) {
   AssembleParentUseDistances.clear();
   AssembleOrdinaryUseDistances.clear();
-  if (CollectClosedTailProofs)
-    ClosedAssembleParentsAtTail.clear();
-  SmallVector<std::pair<Register, MachineInstr *>, 4> ParentEpochs;
-  DenseMap<unsigned, unsigned> ParentEpochCounts;
-  DenseSet<const MachineInstr *> ParentEpochDefinitions;
-  DenseSet<const MachineInstr *> ParentRefUses;
-  DenseMap<const MachineInstr *, unsigned> ParentRefProofCounts;
-  DenseMap<const MachineInstr *, unsigned> ParentRefAnalysisCounts;
-  DenseSet<const MachineInstr *> ReachedUnprovedParentRefs;
-  DenseSet<const MachineInstr *> IncompleteParentRefProofs;
-  DenseMap<const MachineInstr *, DenseMap<Register, unsigned>>
-      OrdinaryAnalysisCounts;
-  DenseMap<const MachineInstr *, DenseMap<Register, unsigned>>
-      OrdinaryProofDistances;
-  DenseMap<const MachineInstr *, DenseMap<Register, unsigned>>
-      OrdinaryReachedCounts;
-  DenseMap<const MachineInstr *, DenseMap<Register, unsigned>>
-      OrdinaryOtherReachedCounts;
-  DenseMap<const MachineInstr *, DenseSet<Register>>
-      ReachedUnprovedOrdinaryUses;
-  DenseMap<const MachineInstr *, DenseSet<Register>>
-      IncompleteOrdinaryUses;
-  DenseMap<const MachineInstr *, DenseSet<Register>>
-      ConflictOrdinaryUses;
-  DenseMap<const MachineInstr *, DenseSet<Register>> OpenOrdinaryUses;
-  bool IsLinear = !MF.empty();
-  MachineBasicBlock *Previous = nullptr;
-  for (MachineBasicBlock &MBB : MF) {
-    if ((!Previous && !MBB.pred_empty()) ||
-        (Previous && (MBB.pred_size() != 1 ||
-                      *MBB.pred_begin() != Previous ||
-                      Previous->succ_size() != 1 ||
-                      *Previous->succ_begin() != &MBB)))
-      IsLinear = false;
-    Previous = &MBB;
-  }
-  IsLinear &= Previous && Previous->succ_empty();
+  AssembleParentRefs.clear();
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB)
+      if (MachineOperand *Ref = getAssembleParentRefOperand(MI))
+        AssembleParentRefs[&MI] = Ref;
+  if (MF.empty())
+    return;
 
-  for (MachineBasicBlock &MBB : MF) {
-    for (MachineInstr &MI : MBB) {
-      if (!MI.isInlineAsm() ||
-          !StringRef(MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName())
-               .contains("B.ASSEMBLE"))
-        continue;
-      if (LinxV5::getAssembleParentRef(MI) != LinxV5::NoRegister)
-        ParentRefUses.insert(&MI);
-      Optional<bool> Last = LinxV5::getAssembleControlBit(MI, /*LastIdx=*/1);
-      if (!Last || *Last)
-        continue;
-      for (MachineOperand &MO : MI.operands()) {
-        if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical() &&
-            LinxV5::Tile_ABSRegClass.contains(MO.getReg())) {
-          Register Parent = MO.getReg();
-          ParentEpochs.emplace_back(Parent, &MI);
-          ParentEpochDefinitions.insert(&MI);
-          ++ParentEpochCounts[Parent.id()];
-        }
-      }
+  DenseSet<Register> Registers = AssembleInitRegisters;
+  DenseSet<Register> ParentRegisters;
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB)
+      if (MachineOperand *ParentRef = AssembleParentRefs.lookup(&MI)) {
+        Registers.insert(ParentRef->getReg());
+        ParentRegisters.insert(ParentRef->getReg());
+  }
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB)
+      for (const MachineOperand &MO : MI.operands())
+        if (MO.isReg() && MO.isUse() && !MO.isImplicit())
+          for (const TargetRegisterClass *RC : PureAssembleRCs)
+            if (RC->contains(MO.getReg()))
+              Registers.insert(MO.getReg());
+
+  struct Value {
+    const MachineInstr *Definition;
+    unsigned Age;
+    bool operator<(const Value &Other) const {
+      return std::make_pair(reinterpret_cast<uintptr_t>(Definition), Age) <
+             std::make_pair(reinterpret_cast<uintptr_t>(Other.Definition),
+                            Other.Age);
     }
-  }
-
-  if (IsLinear) {
-    bool SawOpenOrdinaryUse = false;
-    struct LinearParentState {
-      MachineInstr *Epoch = nullptr;
-      bool Open = false;
-      bool OrdinaryDefinition = false;
-      unsigned Distance = 0;
+    bool operator==(const Value &Other) const {
+      return Definition == Other.Definition && Age == Other.Age;
+    }
+  };
+  using Values = std::set<Value>;
+  // ParentRef follows the INIT allocation even when a compiler COPY publishes
+  // an ordinary version of the same physical register. Ordinary sources use
+  // that newer version. Both ages include every intervening publication.
+  for (bool ParentIdentity : {false, true}) {
+    for (Register Reg : Registers) {
+      if (ParentIdentity && !ParentRegisters.count(Reg))
+        continue;
       const TargetRegisterClass *RC = nullptr;
-    };
-    DenseMap<Register, LinearParentState> States;
-    for (const auto &Entry : ParentEpochs) {
-      for (const TargetRegisterClass *RC :
+      for (const TargetRegisterClass *Candidate :
            {&LinxV5::Tile_TRRegClass, &LinxV5::Tile_URRegClass,
             &LinxV5::Tile_MRRegClass, &LinxV5::Tile_NRRegClass})
-        if (RC->contains(Entry.first))
-          States[Entry.first].RC = RC;
-    }
-    for (MachineBasicBlock &MBB : MF) {
-      MachineInstr *Tail = nullptr;
-      if (CollectClosedTailProofs) {
-        for (auto Position = MBB.rbegin(); Position != MBB.rend(); ++Position)
-          if (LinxV5::isTileOp(*Position)) {
-            auto After = std::next(Position->getIterator());
-            if (After != MBB.end())
-              Tail = &*After;
-            break;
-          }
-      }
-      for (MachineInstr &MI : MBB) {
-        if (&MI == Tail)
-          for (const auto &Entry : States)
-            if (Entry.second.Epoch && !Entry.second.Open)
-              ClosedAssembleParentsAtTail[&MBB].insert(Entry.second.Epoch);
-        Register ParentRef = LinxV5::getAssembleParentRef(MI);
-        if (!CollectClosedTailProofs && ParentRef != LinxV5::NoRegister &&
-            !States.count(ParentRef))
-          report_fatal_error(
-              "B.ASSEMBLE continuation requires one exact OPEN parent epoch at "
-              "a uniform relative distance");
-        DenseSet<Register> KilledParents;
-        for (const MachineOperand &MO : MI.operands()) {
-          if (!MO.isReg() || !MO.isUse() || MO.isImplicit())
+        if (Candidate->contains(Reg))
+          RC = Candidate;
+      if (!RC)
             continue;
-          auto Found = States.find(MO.getReg());
-          if (Found == States.end())
-            continue;
-          const LinearParentState &State = Found->second;
-          if (MO.isKill())
-            KilledParents.insert(MO.getReg());
-          if (CollectClosedTailProofs)
-            continue;
-          if (MO.getReg() == ParentRef) {
-            if (!State.Epoch || !State.Open)
-              report_fatal_error(
-                  "B.ASSEMBLE continuation requires one exact OPEN parent epoch at "
-                  "a uniform relative distance");
-            AssembleParentUseDistances[&MI][ParentRef] = State.Distance;
-          } else if (State.Epoch) {
-            if (State.Open) {
-              if (MI.getOpcode() == LinxV5::PseudoTCOPY ||
-                  MI.getOpcode() == LinxV5::PseudoTCOPYDesc ||
-                  MI.getOpcode() == LinxV5::PseudoPCOPYDesc)
-                report_fatal_error(
-                    "cannot copy an OPEN B.ASSEMBLE parent source before LAST");
-              SawOpenOrdinaryUse = true;
-            }
-            AssembleOrdinaryUseDistances[&MI][MO.getReg()] = State.Distance;
-          } else if (!State.OrdinaryDefinition) {
-            SawOpenOrdinaryUse = true;
-          }
-        }
-        auto ParentPosition = States.find(ParentRef);
-        if (ParentPosition != States.end()) {
-          Optional<bool> Last = LinxV5::getAssembleControlBit(MI, 1);
-          if (Last && *Last)
-            ParentPosition->second.Open = false;
-        }
-        if (MI.isImplicitDef()) {
-          for (const MachineOperand &MO : MI.operands())
-            if (MO.isReg() && MO.isDef()) {
-              auto Found = States.find(MO.getReg());
-              if (Found != States.end()) {
-                Found->second.Epoch = nullptr;
-                Found->second.OrdinaryDefinition = false;
-              }
-            }
-          continue;
-        }
-        if (MI.getOpcode() != LinxV5::PseudoEmptyTile)
-          for (const MachineOperand &MO : MI.operands()) {
-            if (!MO.isReg() || !MO.isDef() || MO.isImplicit())
-              continue;
-            for (auto &Entry : States) {
-              LinearParentState &State = Entry.second;
-              if (!State.RC->contains(MO.getReg()))
-                continue;
-              if (Entry.first == MO.getReg()) {
-                if (State.Epoch && State.Open && !CollectClosedTailProofs)
-                  report_fatal_error(
-                      "OPEN B.ASSEMBLE parent register has a second real definition");
-                State.Epoch = ParentEpochDefinitions.count(&MI) ? &MI : nullptr;
-                State.Open = State.Epoch != nullptr;
-                State.OrdinaryDefinition = !State.Epoch;
-                State.Distance = 1;
-              } else if (State.Epoch) {
-                const bool Rotation =
-                    (MI.getOpcode() == LinxV5::PseudoTCOPYDesc ||
-                     MI.getOpcode() == LinxV5::PseudoPCOPYDesc) &&
-                    MI.getNumOperands() > 2 && MI.getOperand(0).isReg() &&
-                    MI.getOperand(2).isReg() &&
-                    MI.getOperand(0).getReg() == MI.getOperand(2).getReg();
-                if (State.Open && !Rotation && !CollectClosedTailProofs)
-                  report_fatal_error(
-                      "OPEN B.ASSEMBLE parent hand contains another real tile "
-                      "definition after CFG copy insertion");
-                if (++State.Distance > State.RC->getNumRegs())
-                  report_fatal_error(
-                      "B.ASSEMBLE parent relative distance exceeds the 16-entry "
-                      "Local tile window");
-              }
-            }
-          }
-        for (Register Parent : KilledParents) {
-          LinearParentState &State = States[Parent];
-          if (State.Epoch && !State.Open && !isSelfTileCopyOf(MI, Parent)) {
-            State.Epoch = nullptr;
-            State.OrdinaryDefinition = false;
-          }
-        }
-      }
-    }
-    if (SawOpenOrdinaryUse)
-      report_fatal_error(
-          "cannot use an OPEN B.ASSEMBLE parent as an ordinary tile source "
-          "before LAST");
-    return;
-  }
-
-  for (const auto &Entry : ParentEpochs) {
-    Register Parent = Entry.first;
-    MachineInstr *InitMI = Entry.second;
-    const TargetRegisterClass *ParentRC = nullptr;
-    for (const TargetRegisterClass *RC :
-         {&LinxV5::Tile_TRRegClass, &LinxV5::Tile_URRegClass,
-          &LinxV5::Tile_MRRegClass, &LinxV5::Tile_NRRegClass}) {
-      if (RC->contains(Parent)) {
-        ParentRC = RC;
-        break;
-      }
-    }
-    if (!ParentRC)
-      continue;
-
-    enum class StateKind {
-      Unknown,
-      Absent,
-      ExplicitUndef,
-      Parent,
-      Other,
-      Conflict
-    };
-    enum class ParentPhase { None, Open, Closed, Maybe };
-    struct ParentState {
-      StateKind Kind = StateKind::Unknown;
-      MachineInstr *Def = nullptr;
-      unsigned Distance = 0;
-      ParentPhase Phase = ParentPhase::None;
-    };
-    auto sameState = [](const ParentState &A, const ParentState &B) {
-      return A.Kind == B.Kind && A.Def == B.Def && A.Distance == B.Distance &&
-             A.Phase == B.Phase;
-    };
-    auto unknownState = []() { return ParentState(); };
-    auto absentState = []() {
-      ParentState S;
-      S.Kind = StateKind::Absent;
-      return S;
-    };
-    auto conflictState = []() {
-      ParentState S;
-      S.Kind = StateKind::Conflict;
-      return S;
-    };
-    DenseMap<MachineBasicBlock *, ParentState> InState;
-    DenseMap<MachineBasicBlock *, ParentState> OutState;
-    bool SawOutOfWindow = false;
-    for (MachineBasicBlock &MBB : MF) {
-      InState[&MBB] = unknownState();
-      OutState[&MBB] = unknownState();
-    }
-
-    // Prove parent continuations and ambiguous ordinary uses with an
-    // edge-sensitive execution of the
-    // small scalar subset that controls canonical counted loops.  The proof
-    // is deliberately fail-closed: unrecognized definitions invalidate their
-    // aliases, regmasks invalidate every clobbered constant, unknown branches
-    // explore every successor.  A continuation requires the exact INIT epoch
-    // to be OPEN at one uniform queue distance on every path.  An ordinary
-    // use requires uniformly Closed or the same overwriting definition.
-    // uint64_t arithmetic models the target GR width and therefore preserves
-    // modular overflow exactly.
-    struct UseProof {
-      bool Proven = false;
-      bool Reached = false;
-      bool Complete = false;
-      unsigned Distance = 0;
-      bool OtherAssemblyEpoch = false;
-    };
-    enum class ProofRequirement {
-      OpenParent,
-      PublishedSource,
-      ExactClosed,
-      ExactClosedAnyDistance
-    };
-    DenseMap<const MachineInstr *, UseProof> UseProofs;
-    DenseMap<const MachineInstr *, UseProof> ClosedPointProofs;
-    DenseMap<const MachineInstr *, UseProof> ClosedAnyDistanceProofs;
-    auto proveUse = [&](MachineInstr *UseMI, ProofRequirement Requirement) {
-      DenseMap<const MachineInstr *, UseProof> *ProofCachePtr = &UseProofs;
-      if (Requirement == ProofRequirement::ExactClosed)
-        ProofCachePtr = &ClosedPointProofs;
-      else if (Requirement == ProofRequirement::ExactClosedAnyDistance)
-        ProofCachePtr = &ClosedAnyDistanceProofs;
-      DenseMap<const MachineInstr *, UseProof> &ProofCache = *ProofCachePtr;
-      auto Cached = ProofCache.find(UseMI);
-      if (Cached != ProofCache.end())
-        return Cached->second;
-
-      struct SpillSlotKey {
-        int FI = 0;
-        int64_t Offset = 0;
-        uint64_t Size = 0;
-
-        bool operator<(const SpillSlotKey &Other) const {
-          return std::tie(FI, Offset, Size) <
-                 std::tie(Other.FI, Other.Offset, Other.Size);
-        }
-      };
-      struct PathState {
-        MachineBasicBlock *MBB = nullptr;
-        StateKind Kind = StateKind::Absent;
-        ParentPhase Phase = ParentPhase::None;
-        MachineInstr *Def = nullptr;
-        unsigned Distance = 0;
-        std::map<unsigned, std::set<uint64_t>> Constants;
-        std::map<SpillSlotKey, std::set<uint64_t>> SpillConstants;
-        // Exact equalities survive set joins; equal sets alone do not imply
-        // that two registers hold the same value on each concrete path.
-        std::set<std::pair<unsigned, unsigned>> EqualRegisters;
-      };
-      SmallVector<PathState, 32> Worklist;
-      PathState Entry;
-      Entry.MBB = &MF.front();
-      Worklist.push_back(std::move(Entry));
-      std::map<std::string, PathState> JoinedStates;
-      bool SawUse = false;
-      Optional<StateKind> ReachingUseKind;
-      MachineInstr *ReachingOtherDef = nullptr;
-      Optional<unsigned> ReachingParentDistance;
-      constexpr unsigned MaxPathStates = 65536;
-      constexpr unsigned MaxTrackedConstants = 16;
-      unsigned ProcessedStates = 0;
-
-      auto getConstantSet = [](const PathState &State, Register Reg)
-          -> Optional<std::set<uint64_t>> {
-        if (Reg == LinxV5::R0)
-          return std::set<uint64_t>{0};
-        auto It = State.Constants.find(Reg.id());
-        if (It == State.Constants.end())
-          return None;
-        return It->second;
-      };
-      auto evaluateImmediatePredicate = [](unsigned Opcode, uint64_t Value,
-                                           uint64_t Immediate)
-          -> Optional<bool> {
-        switch (Opcode) {
-        case LinxV5::SETC_EQI:
-        case LinxV5::SETC_EQI_BR:
-          return Value == Immediate;
-        case LinxV5::SETC_NEI:
-        case LinxV5::SETC_NEI_BR:
-          return Value != Immediate;
-        case LinxV5::SETC_GEI:
-          return static_cast<int64_t>(Value) >=
-                 static_cast<int64_t>(Immediate);
-        case LinxV5::SETC_LTI:
-        case LinxV5::SETC_LTI_BR:
-          return static_cast<int64_t>(Value) <
-                 static_cast<int64_t>(Immediate);
-        case LinxV5::SETC_LTUI:
-        case LinxV5::SETC_LTUI_BR:
-          return Value < Immediate;
-        default:
-          return None;
-        }
-      };
-      auto invalidateAliases = [&](PathState &State, Register Def) {
-        if (!Def.isPhysical())
+      const unsigned OutsideWindow = RC->getNumRegs() + 1;
+      DenseMap<MachineBasicBlock *, Values> In, Out;
+      auto transferInstruction = [&](MachineInstr &MI, Values &State) {
+        if (State.empty())
           return;
-        for (auto It = State.Constants.begin(); It != State.Constants.end();) {
-          if (TRI->regsOverlap(Register(It->first), Def))
-            It = State.Constants.erase(It);
-          else
-            ++It;
-        }
-        for (auto It = State.EqualRegisters.begin();
-             It != State.EqualRegisters.end();) {
-          if (TRI->regsOverlap(Register(It->first), Def) ||
-              TRI->regsOverlap(Register(It->second), Def))
-            It = State.EqualRegisters.erase(It);
-          else
-            ++It;
-        }
-      };
-      auto makeKey = [](const PathState &State) {
-        std::string Key = std::to_string(State.MBB->getNumber()) + ":" +
-                          std::to_string(static_cast<unsigned>(State.Kind)) +
-                          ":" +
-                          std::to_string(static_cast<unsigned>(State.Phase)) +
-                          ":" + std::to_string(
-                                      reinterpret_cast<uintptr_t>(State.Def)) +
-                          ":" + std::to_string(State.Distance);
-        return Key;
-      };
-
-      const MachineFrameInfo &MFI = MF.getFrameInfo();
-      auto getExactSpillAccess = [&](const MachineInstr &MI,
-                                     bool IsLoad) -> Optional<SpillSlotKey> {
-        if (MI.getOpcode() != (IsLoad ? LinxV5::LDI : LinxV5::SDI) ||
-            !MI.hasOneMemOperand())
-          return None;
-        const MachineMemOperand *MMO = *MI.memoperands_begin();
-        if ((IsLoad ? !MMO->isLoad() || MMO->isStore()
-                    : !MMO->isStore() || MMO->isLoad()) ||
-            MMO->isAtomic() || MMO->isVolatile() || MMO->getSize() != 8 ||
-            MMO->getAlign() < Align(8))
-          return None;
-        const auto *PSV =
-            dyn_cast_or_null<FixedStackPseudoSourceValue>(MMO->getPseudoValue());
-        if (!PSV)
-          return None;
-        int FI = PSV->getFrameIndex();
-        if (!MFI.isSpillSlotObjectIndex(FI) || PSV->mayAlias(&MFI))
-          return None;
-        return SpillSlotKey{FI, MMO->getOffset(), MMO->getSize()};
-      };
-      auto invalidateSpillWrites = [&](PathState &State,
-                                       const MachineInstr &MI) {
-        for (const MachineMemOperand *MMO : MI.memoperands()) {
-          if (!MMO->isStore())
-            continue;
-          const auto *PSV = dyn_cast_or_null<FixedStackPseudoSourceValue>(
-              MMO->getPseudoValue());
-          if (!PSV)
-            continue;
-          int FI = PSV->getFrameIndex();
-          uint64_t Size = MMO->getSize();
-          int64_t WriteEnd = 0;
-          bool UnknownRange =
-              Size == ~UINT64_C(0) || Size > uint64_t(INT64_MAX) ||
-              AddOverflow(MMO->getOffset(), static_cast<int64_t>(Size),
-                          WriteEnd);
-          for (auto It = State.SpillConstants.begin();
-               It != State.SpillConstants.end();) {
-            if (It->first.FI != FI) {
-              ++It;
-              continue;
-            }
-            int64_t SlotEnd = 0;
-            bool SlotOverflow =
-                AddOverflow(It->first.Offset,
-                            static_cast<int64_t>(It->first.Size), SlotEnd);
-            if (UnknownRange || SlotOverflow ||
-                (MMO->getOffset() < SlotEnd && It->first.Offset < WriteEnd))
-              It = State.SpillConstants.erase(It);
-            else
-              ++It;
-          }
-        }
-      };
-
-      // Keep only the scalar values that can affect an explored CFG edge.
-      // Address and payload temporaries otherwise multiply the path-state
-      // space even though they cannot change reachability.
-      std::set<unsigned> RelevantRegs;
-      std::set<SpillSlotKey> RelevantSpills;
-      for (const MachineBasicBlock &MBB : MF) {
-        for (const MachineInstr &MI : MBB) {
-          if ((MI.getOpcode() == LinxV5::BEQ ||
-               MI.getOpcode() == LinxV5::BNE) &&
-              MI.getNumOperands() >= 2) {
-            for (unsigned I = 0; I != 2; ++I)
-              if (MI.getOperand(I).isReg())
-                RelevantRegs.insert(MI.getOperand(I).getReg().id());
-          } else if ((MI.getOpcode() == LinxV5::SETC_EQI ||
-                      MI.getOpcode() == LinxV5::SETC_NEI ||
-                      MI.getOpcode() == LinxV5::SETC_GEI ||
-                      MI.getOpcode() == LinxV5::SETC_LTI ||
-                      MI.getOpcode() == LinxV5::SETC_LTUI ||
-                      MI.getOpcode() == LinxV5::SETC_EQI_BR ||
-                      MI.getOpcode() == LinxV5::SETC_NEI_BR ||
-                      MI.getOpcode() == LinxV5::SETC_LTI_BR) &&
-                     MI.getNumOperands() >= 1 && MI.getOperand(0).isReg()) {
-            RelevantRegs.insert(MI.getOperand(0).getReg().id());
-          }
-        }
-      }
-      bool RelevantChanged = true;
-      while (RelevantChanged) {
-        RelevantChanged = false;
-        for (const MachineBasicBlock &MBB : MF) {
-          for (const MachineInstr &MI : MBB) {
-            if (MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
-                RelevantRegs.count(MI.getOperand(0).getReg().id()) &&
-                (MI.getOpcode() == TargetOpcode::COPY ||
-                 MI.getOpcode() == LinxV5::ORI ||
-                 MI.getOpcode() == LinxV5::ADDI)) {
-              RelevantChanged |=
-                  RelevantRegs.insert(MI.getOperand(1).getReg().id()).second;
-            } else if (MI.getNumOperands() >= 3 &&
-                       MI.getOperand(0).isReg() &&
-                       RelevantRegs.count(MI.getOperand(0).getReg().id()) &&
-                       MI.getOpcode() == LinxV5::OR_SW) {
-              RelevantChanged |=
-                  RelevantRegs.insert(MI.getOperand(1).getReg().id()).second;
-              RelevantChanged |=
-                  RelevantRegs.insert(MI.getOperand(2).getReg().id()).second;
-            }
-            Optional<SpillSlotKey> Load =
-                getExactSpillAccess(MI, /*IsLoad=*/true);
-            if (Load && MI.getNumOperands() >= 1 &&
-                MI.getOperand(0).isReg() &&
-                RelevantRegs.count(MI.getOperand(0).getReg().id()))
-              RelevantChanged |= RelevantSpills.insert(*Load).second;
-            Optional<SpillSlotKey> Store =
-                getExactSpillAccess(MI, /*IsLoad=*/false);
-            if (Store && RelevantSpills.count(*Store) &&
-                MI.getNumOperands() >= 1 && MI.getOperand(0).isReg())
-              RelevantChanged |=
-                  RelevantRegs.insert(MI.getOperand(0).getReg().id()).second;
-          }
-        }
-      }
-
-      while (!Worklist.empty()) {
-        PathState State = Worklist.pop_back_val();
-        std::string StateKey = makeKey(State);
-        auto ExistingState = JoinedStates.find(StateKey);
-        if (ExistingState == JoinedStates.end()) {
-          JoinedStates.emplace(StateKey, State);
-        } else {
-          PathState Joined = ExistingState->second;
-          bool Changed = false;
-          for (auto It = Joined.Constants.begin();
-               It != Joined.Constants.end();) {
-            auto Incoming = State.Constants.find(It->first);
-            if (Incoming == State.Constants.end()) {
-              It = Joined.Constants.erase(It);
-              Changed = true;
-              continue;
-            }
-            std::set<uint64_t> Values = It->second;
-            Values.insert(Incoming->second.begin(), Incoming->second.end());
-            if (Values.size() > MaxTrackedConstants) {
-              It = Joined.Constants.erase(It);
-              Changed = true;
-              continue;
-            }
-            if (Values != It->second) {
-              It->second = std::move(Values);
-              Changed = true;
-            }
-            ++It;
-          }
-          for (auto It = Joined.SpillConstants.begin();
-               It != Joined.SpillConstants.end();) {
-            auto Incoming = State.SpillConstants.find(It->first);
-            if (Incoming == State.SpillConstants.end()) {
-              It = Joined.SpillConstants.erase(It);
-              Changed = true;
-              continue;
-            }
-            std::set<uint64_t> Values = It->second;
-            Values.insert(Incoming->second.begin(), Incoming->second.end());
-            if (Values.size() > MaxTrackedConstants) {
-              It = Joined.SpillConstants.erase(It);
-              Changed = true;
-              continue;
-            }
-            if (Values != It->second) {
-              It->second = std::move(Values);
-              Changed = true;
-            }
-            ++It;
-          }
-          for (auto It = Joined.EqualRegisters.begin();
-               It != Joined.EqualRegisters.end();) {
-            if (!State.EqualRegisters.count(*It)) {
-              It = Joined.EqualRegisters.erase(It);
-              Changed = true;
-            } else {
-              ++It;
-            }
-          }
-          if (!Changed)
-            continue;
-          ExistingState->second = Joined;
-          State = std::move(Joined);
-        }
-        if (++ProcessedStates > MaxPathStates) {
-          LLVM_DEBUG(dbgs() << "B.ASSEMBLE scalar proof state cap for "
-                            << printReg(Parent, TRI) << " init " << *InitMI
-                            << "use " << *UseMI);
-          ProofCache[UseMI] = UseProof();
-          return UseProof();
-        }
-
-        Optional<bool> CArg;
-        Optional<bool> ConditionalTaken;
-        MachineBasicBlock *ConditionalTarget = nullptr;
-        Register DirectConditionalReg;
-        Optional<unsigned> DirectConditionalOpcode;
-        uint64_t DirectConditionalValue = 0;
-        Register RegisterConditionalLHS;
-        Register RegisterConditionalRHS;
-        Optional<unsigned> RegisterConditionalOpcode;
-        bool EndedAtUse = false;
-        for (MachineInstr &MI : *State.MBB) {
-          if (&MI == UseMI) {
-            SawUse = true;
-            StateKind UseKind = State.Kind;
-            if (Requirement == ProofRequirement::OpenParent) {
-              if (UseKind != StateKind::Parent ||
-                  State.Phase != ParentPhase::Open || State.Def != InitMI) {
-                LLVM_DEBUG(dbgs()
-                           << "reached continuation without exact OPEN epoch "
-                           << printReg(Parent, TRI) << " init " << *InitMI
-                           << "state kind " << static_cast<unsigned>(UseKind)
-                           << " phase "
-                           << static_cast<unsigned>(State.Phase)
-                           << " distance " << State.Distance << " use "
-                           << MI << "constants";
-                           for (const auto &Entry : State.Constants) {
-                             dbgs() << " " << printReg(Register(Entry.first), TRI)
-                                    << "={";
-                             for (uint64_t Value : Entry.second)
-                               dbgs() << Value << ",";
-                             dbgs() << "}";
-                           }
-                           dbgs() << "\n";);
-                UseProof Failed;
-                Failed.Reached = true;
-                Failed.Complete = true;
-                ProofCache[UseMI] = Failed;
-                return Failed;
-              }
-              if (!ReachingParentDistance)
-                ReachingParentDistance = State.Distance;
-              else if (*ReachingParentDistance != State.Distance) {
-                UseProof Failed;
-                Failed.Reached = true;
-                Failed.Complete = true;
-                ProofCache[UseMI] = Failed;
-                return Failed;
-              }
-            } else if (Requirement == ProofRequirement::ExactClosed ||
-                       Requirement ==
-                           ProofRequirement::ExactClosedAnyDistance) {
-              if (UseKind != StateKind::Parent ||
-                  State.Phase != ParentPhase::Closed ||
-                  State.Def != InitMI) {
-                LLVM_DEBUG(if (Requirement ==
-                                   ProofRequirement::ExactClosedAnyDistance)
-                               dbgs()
-                                   << "ordinary source is not exact CLOSED "
-                                      "epoch on one path: kind "
-                                   << static_cast<unsigned>(UseKind)
-                                   << " phase "
-                                   << static_cast<unsigned>(State.Phase)
-                                   << " def " << State.Def << " expected "
-                                   << InitMI << " at " << MI;);
-                UseProof Failed;
-                Failed.Reached = true;
-                Failed.Complete = true;
-                ProofCache[UseMI] = Failed;
-                return Failed;
-              }
-              if (Requirement == ProofRequirement::ExactClosed) {
-                if (!ReachingParentDistance)
-                  ReachingParentDistance = State.Distance;
-                else if (*ReachingParentDistance != State.Distance) {
-                  ProofCache[UseMI] = UseProof();
-                  return UseProof();
-                }
-              }
-            } else {
-              if (!((UseKind == StateKind::Parent &&
-                     State.Phase == ParentPhase::Closed) ||
-                    UseKind == StateKind::Other)) {
-                ProofCache[UseMI] = UseProof();
-                return UseProof();
-              }
-              if (!ReachingUseKind) {
-                ReachingUseKind = UseKind;
-                ReachingOtherDef = State.Def;
-              } else if (*ReachingUseKind != UseKind ||
-                         (UseKind == StateKind::Other &&
-                          ReachingOtherDef != State.Def)) {
-                ProofCache[UseMI] = UseProof();
-                return UseProof();
-              }
-              if (UseKind == StateKind::Parent) {
-                if (!ReachingParentDistance)
-                  ReachingParentDistance = State.Distance;
-                else if (*ReachingParentDistance != State.Distance) {
-                  ProofCache[UseMI] = UseProof();
-                  return UseProof();
-                }
-              }
-            }
-            EndedAtUse = true;
-            break;
-          }
-
-          const bool IsParentRef =
-              LinxV5::getAssembleParentRef(MI) == Parent;
-          bool KillsTrackedParent = false;
-          for (const MachineOperand &MO : MI.operands())
-            if (MO.isReg() && MO.isUse() && !MO.isImplicit() &&
-                MO.getReg() == Parent)
-              KillsTrackedParent |= MO.isKill();
-          if (IsParentRef && State.Kind == StateKind::Parent) {
-            Optional<bool> Last =
-                LinxV5::getAssembleControlBit(MI, /*LastIdx=*/1);
-            if (Last && *Last) {
-              State.Phase = ParentPhase::Closed;
-            }
-          }
-
-          Optional<std::pair<Register, std::set<uint64_t>>> KnownDef;
-          Register EqualSource;
-          if (MI.getOpcode() == TargetOpcode::COPY &&
-              MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
-              MI.getOperand(1).isReg()) {
-            Optional<std::set<uint64_t>> Src =
-                getConstantSet(State, MI.getOperand(1).getReg());
-            if (Src) {
-              KnownDef = std::make_pair(MI.getOperand(0).getReg(), *Src);
-              EqualSource = MI.getOperand(1).getReg();
-            }
-          } else if (MI.getOpcode() == LinxV5::ORI && MI.getNumOperands() >= 3 &&
-              MI.getOperand(0).isReg() && MI.getOperand(1).isReg() &&
-              MI.getOperand(2).isImm()) {
-            Optional<std::set<uint64_t>> Src =
-                getConstantSet(State, MI.getOperand(1).getReg());
-            if (Src) {
-              std::set<uint64_t> Values;
-              uint64_t Imm =
-                  static_cast<uint64_t>(MI.getOperand(2).getImm());
-              for (uint64_t Value : *Src)
-                Values.insert(Value | Imm);
-              if (Values.size() <= MaxTrackedConstants)
-                KnownDef = std::make_pair(MI.getOperand(0).getReg(),
-                                          std::move(Values));
-            }
-          } else if (MI.getOpcode() == LinxV5::ADDI &&
-                     MI.getNumOperands() >= 3 && MI.getOperand(0).isReg() &&
-                     MI.getOperand(1).isReg() && MI.getOperand(2).isImm()) {
-            Optional<std::set<uint64_t>> Src =
-                getConstantSet(State, MI.getOperand(1).getReg());
-            if (Src) {
-              std::set<uint64_t> Values;
-              uint64_t Imm =
-                  static_cast<uint64_t>(MI.getOperand(2).getImm());
-              for (uint64_t Value : *Src)
-                Values.insert(Value + Imm);
-              if (Values.size() <= MaxTrackedConstants)
-                KnownDef = std::make_pair(MI.getOperand(0).getReg(),
-                                          std::move(Values));
-            }
-          } else if (MI.getOpcode() == LinxV5::OR_SW &&
-                     MI.getNumOperands() >= 4 && MI.getOperand(0).isReg() &&
-                     MI.getOperand(1).isReg() &&
-                     MI.getOperand(1).getReg() == LinxV5::R0 &&
-                     MI.getOperand(2).isReg() && MI.getOperand(3).isImm() &&
-                     MI.getOperand(3).getImm() == 0) {
-            // Only the unshifted zero-left form is a signed-word copy.
-            // General OR_SW preserves the full-width left input and shifts
-            // its transformed right input; forget those forms conservatively.
-            Register Source = MI.getOperand(2).getReg();
-            auto SourceValues = getConstantSet(State, Source);
-            if (SourceValues) {
-              std::set<uint64_t> Values;
-              bool IsExactCopy = true;
-              for (uint64_t V : *SourceValues) {
-                uint64_t Word = static_cast<uint64_t>(
-                    static_cast<int64_t>(static_cast<int32_t>(V)));
-                Values.insert(Word);
-                IsExactCopy &= Word == V;
-              }
-              KnownDef = std::make_pair(MI.getOperand(0).getReg(),
-                                        std::move(Values));
-              if (IsExactCopy)
-                EqualSource = Source;
-            }
-          }
-
-          Optional<SpillSlotKey> ExactSpillLoad =
-              getExactSpillAccess(MI, /*IsLoad=*/true);
-          if (ExactSpillLoad && MI.getNumOperands() >= 1 &&
-              MI.getOperand(0).isReg()) {
-            auto It = State.SpillConstants.find(*ExactSpillLoad);
-            if (It != State.SpillConstants.end())
-              KnownDef =
-                  std::make_pair(MI.getOperand(0).getReg(), It->second);
-          }
-          Optional<SpillSlotKey> ExactSpillStore =
-              getExactSpillAccess(MI, /*IsLoad=*/false);
-          Optional<std::set<uint64_t>> SpillStoreValue;
-          if (ExactSpillStore && MI.getNumOperands() >= 1 &&
-              MI.getOperand(0).isReg())
-            SpillStoreValue =
-                getConstantSet(State, MI.getOperand(0).getReg());
-
-          bool DefinesCArg = false;
-          bool RedefinesDirectConditionalSource = false;
-          Optional<bool> NewCArg;
-          const bool ModelsCArg =
-              MI.getOpcode() == LinxV5::SETC_EQI ||
-              MI.getOpcode() == LinxV5::SETC_NEI ||
-              MI.getOpcode() == LinxV5::SETC_GEI ||
-              MI.getOpcode() == LinxV5::SETC_LTI ||
-              MI.getOpcode() == LinxV5::SETC_LTUI;
-          if (ModelsCArg &&
-              MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
-              MI.getOperand(1).isImm()) {
-            Optional<std::set<uint64_t>> Values =
-                getConstantSet(State, MI.getOperand(0).getReg());
-            if (Values) {
-              int64_t Imm = MI.getOperand(1).getImm();
-              Optional<bool> Uniform;
-              for (uint64_t Value : *Values) {
-                Optional<bool> Result = evaluateImmediatePredicate(
-                    MI.getOpcode(), Value, static_cast<uint64_t>(Imm));
-                assert(Result && "modeled immediate predicate must evaluate");
-                if (!Uniform)
-                  Uniform = *Result;
-                else if (*Uniform != *Result) {
-                  Uniform = None;
-                  break;
-                }
-              }
-              NewCArg = Uniform;
-            }
-            if (MI.getOpcode() == LinxV5::SETC_EQI ||
-                MI.getOpcode() == LinxV5::SETC_NEI ||
-                MI.getOpcode() == LinxV5::SETC_GEI ||
-                MI.getOpcode() == LinxV5::SETC_LTI ||
-                MI.getOpcode() == LinxV5::SETC_LTUI) {
-              DirectConditionalReg = MI.getOperand(0).getReg();
-              DirectConditionalOpcode = MI.getOpcode();
-              DirectConditionalValue =
-                  static_cast<uint64_t>(MI.getOperand(1).getImm());
-            }
-          }
-
-          const bool ModelsDirectBranch =
-              MI.getOpcode() == LinxV5::SETC_EQI_BR ||
-              MI.getOpcode() == LinxV5::SETC_NEI_BR ||
-              MI.getOpcode() == LinxV5::SETC_LTI_BR;
-          if (ModelsDirectBranch &&
-              MI.getNumOperands() >= 3 && MI.getOperand(0).isReg() &&
-              MI.getOperand(1).isImm() && MI.getOperand(2).isMBB()) {
-            ConditionalTarget = MI.getOperand(2).getMBB();
-            DirectConditionalReg = MI.getOperand(0).getReg();
-            DirectConditionalOpcode = MI.getOpcode();
-            DirectConditionalValue =
-                static_cast<uint64_t>(MI.getOperand(1).getImm());
-            Optional<std::set<uint64_t>> Values =
-                getConstantSet(State, DirectConditionalReg);
-            if (Values) {
-              uint64_t Imm =
-                  static_cast<uint64_t>(MI.getOperand(1).getImm());
-              Optional<bool> Uniform;
-              for (uint64_t Value : *Values) {
-                Optional<bool> Taken = evaluateImmediatePredicate(
-                    MI.getOpcode(), Value, Imm);
-                assert(Taken && "modeled direct predicate must evaluate");
-                if (!Uniform)
-                  Uniform = *Taken;
-                else if (*Uniform != *Taken) {
-                  Uniform = None;
-                  break;
-                }
-              }
-              ConditionalTaken = Uniform;
-            }
-          } else if (MI.getOpcode() == LinxV5::SETC_LTUI_BR &&
-                     MI.getNumOperands() >= 3 && MI.getOperand(0).isReg() &&
-                     MI.getOperand(2).isMBB()) {
-            // This branch is outside the small signed phase-control subset.
-            // Explore both edges and forget its induction source so an
-            // unrelated high-trip loop cannot manufacture one exact path
-            // state per iteration merely because register allocation reused
-            // the same physical scalar as a modeled phase counter.
-            ConditionalTarget = MI.getOperand(2).getMBB();
-            DirectConditionalReg = Register();
-            DirectConditionalOpcode = None;
-            ConditionalTaken = None;
-            invalidateAliases(State, MI.getOperand(0).getReg());
-          } else if ((MI.getOpcode() == LinxV5::BEQ ||
-                      MI.getOpcode() == LinxV5::BNE) &&
-              MI.getNumOperands() >= 3 && MI.getOperand(0).isReg() &&
-              MI.getOperand(1).isReg() && MI.getOperand(2).isMBB()) {
-            ConditionalTarget = MI.getOperand(2).getMBB();
-            // This edge is controlled by the register comparison, regardless
-            // of any preceding SETC that left a live predicate in CARG.
-            DirectConditionalReg = Register();
-            DirectConditionalOpcode = None;
-            ConditionalTaken = None;
-            RegisterConditionalLHS = MI.getOperand(0).getReg();
-            RegisterConditionalRHS = MI.getOperand(1).getReg();
-            RegisterConditionalOpcode = MI.getOpcode();
-            Optional<std::set<uint64_t>> LHS =
-                getConstantSet(State, RegisterConditionalLHS);
-            Optional<std::set<uint64_t>> RHS =
-                getConstantSet(State, RegisterConditionalRHS);
-            if (LHS && RHS) {
-              Optional<bool> Uniform;
-              bool Mixed = false;
-              for (uint64_t L : *LHS) {
-                for (uint64_t R : *RHS) {
-                  bool Taken =
-                      MI.getOpcode() == LinxV5::BEQ ? L == R : L != R;
-                  if (!Uniform)
-                    Uniform = Taken;
-                  else if (*Uniform != Taken) {
-                    Uniform = None;
-                    Mixed = true;
-                    break;
-                  }
-                }
-                if (Mixed)
-                  break;
-              }
-              ConditionalTaken = Uniform;
-            }
-          } else if (MI.getOpcode() == LinxV5::PseudoBRCondCARG &&
-                     MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB()) {
-            ConditionalTarget = MI.getOperand(0).getMBB();
-            ConditionalTaken = CArg;
-          }
-
-          invalidateSpillWrites(State, MI);
-          if (ExactSpillStore && RelevantSpills.count(*ExactSpillStore) &&
-              SpillStoreValue)
-            State.SpillConstants[*ExactSpillStore] = *SpillStoreValue;
-
-          for (const MachineOperand &MO : MI.operands()) {
-            if (MO.isReg() && MO.isDef()) {
-              if (DirectConditionalOpcode &&
-                  TRI->regsOverlap(MO.getReg(), DirectConditionalReg))
-                RedefinesDirectConditionalSource = true;
-              invalidateAliases(State, MO.getReg());
-              if (MO.getReg().isPhysical() &&
-                  TRI->regsOverlap(MO.getReg(), LinxV5::CARG))
-                DefinesCArg = true;
-            } else if (MO.isRegMask()) {
-              if (DirectConditionalOpcode && DirectConditionalReg.isPhysical() &&
-                  MO.clobbersPhysReg(DirectConditionalReg))
-                RedefinesDirectConditionalSource = true;
-              for (auto It = State.Constants.begin();
-                   It != State.Constants.end();) {
-                if (MO.clobbersPhysReg(Register(It->first)))
-                  It = State.Constants.erase(It);
-                else
-                  ++It;
-              }
-              for (auto It = State.EqualRegisters.begin();
-                   It != State.EqualRegisters.end();) {
-                if (MO.clobbersPhysReg(Register(It->first)) ||
-                    MO.clobbersPhysReg(Register(It->second)))
-                  It = State.EqualRegisters.erase(It);
-                else
-                  ++It;
-              }
-              DefinesCArg |= MO.clobbersPhysReg(LinxV5::CARG);
-            }
-          }
-          if (KnownDef)
-            if (RelevantRegs.count(KnownDef->first.id())) {
-              State.Constants[KnownDef->first.id()] = KnownDef->second;
-              if (EqualSource && EqualSource != KnownDef->first &&
-                  !TRI->regsOverlap(EqualSource, KnownDef->first) &&
-                  State.Constants.count(EqualSource.id()))
-                State.EqualRegisters.insert(std::minmax(
-                    KnownDef->first.id(), EqualSource.id()));
-            }
-          // SETC is the only modeled producer.  Every other explicit or
-          // implicit CARG definition, including a regmask clobber, destroys
-          // the previous predicate so a later branch explores both edges.
-          if (DefinesCArg)
-            CArg = None;
-          if (ModelsCArg)
-            CArg = NewCArg;
-          if ((DefinesCArg && !ModelsCArg && !ModelsDirectBranch) ||
-              RedefinesDirectConditionalSource) {
-            DirectConditionalReg = Register();
-            DirectConditionalOpcode = None;
-            DirectConditionalValue = 0;
-          }
-
-          if (MI.isImplicitDef()) {
-            for (const MachineOperand &MO : MI.operands())
-              if (MO.isReg() && MO.isDef() && MO.getReg() == Parent) {
-                State.Kind = StateKind::ExplicitUndef;
-                State.Phase = ParentPhase::None;
-                State.Def = nullptr;
-                State.Distance = 0;
-              }
-            continue;
-          }
-          if (MI.getOpcode() != LinxV5::PseudoEmptyTile) {
-            for (const MachineOperand &MO : MI.operands()) {
-              if (!MO.isReg() || !MO.isDef() || MO.isImplicit())
-                continue;
-              Register Def = MO.getReg();
-              if (!Def.isPhysical() || !ParentRC->contains(Def))
-                continue;
-              if (&MI == InitMI && Def == Parent) {
-                State.Kind = StateKind::Parent;
-                State.Phase = ParentPhase::Open;
-                State.Def = InitMI;
-                State.Distance = 1;
-              } else if (Def == Parent) {
-                // Even a bit-preserving self-copy publishes a new ordinary
-                // identity. It cannot retain the original assembly epoch.
-                State.Kind = StateKind::Other;
-                State.Phase = ParentPhase::None;
-                State.Def = &MI;
-                State.Distance = 1;
-              } else if (State.Kind == StateKind::Parent) {
-                if (++State.Distance > ParentRC->getNumRegs()) {
-                  LLVM_DEBUG(if (Requirement ==
-                                     ProofRequirement::ExactClosedAnyDistance)
-                                 dbgs() << "exact CLOSED epoch left Local "
-                                            "tile window before ordinary use "
-                                         << *UseMI << "from "
-                                         << printMBBReference(*State.MBB)
-                                         << " at " << MI;);
-                  ProofCache[UseMI] = UseProof();
-                  return UseProof();
-                }
-              }
-            }
-          }
-          if (KillsTrackedParent && State.Kind == StateKind::Parent &&
-              State.Phase == ParentPhase::Closed &&
-              !isSelfTileCopyOf(MI, Parent)) {
-            State.Kind = StateKind::Absent;
-            State.Phase = ParentPhase::None;
-            State.Def = nullptr;
-            State.Distance = 0;
-          }
-        }
-        if (EndedAtUse)
-          continue;
-
-        for (MachineBasicBlock *Succ : State.MBB->successors()) {
-          if (ConditionalTarget && ConditionalTaken) {
-            if (*ConditionalTaken && Succ != ConditionalTarget)
-              continue;
-            if (!*ConditionalTaken && Succ == ConditionalTarget)
-              continue;
-          }
-          PathState Next = State;
-          if (ConditionalTarget && DirectConditionalOpcode &&
-              Next.Constants.count(DirectConditionalReg.id())) {
-            bool TargetEdge = Succ == ConditionalTarget;
-            std::set<uint64_t> Filtered;
-            for (uint64_t Value :
-                 Next.Constants[DirectConditionalReg.id()]) {
-              Optional<bool> Taken = evaluateImmediatePredicate(
-                  *DirectConditionalOpcode, Value, DirectConditionalValue);
-              assert(Taken && "tracked immediate predicate must evaluate");
-              if (*Taken == TargetEdge)
-                Filtered.insert(Value);
-            }
-            if (Filtered.empty())
-              continue;
-            Next.Constants[DirectConditionalReg.id()] = std::move(Filtered);
-          } else if (ConditionalTarget && RegisterConditionalOpcode) {
-            Optional<std::set<uint64_t>> LHS =
-                getConstantSet(Next, RegisterConditionalLHS);
-            Optional<std::set<uint64_t>> RHS =
-                getConstantSet(Next, RegisterConditionalRHS);
-            if (LHS && RHS) {
-              bool TargetEdge = Succ == ConditionalTarget;
-              bool EqualityEdge =
-                  (*RegisterConditionalOpcode == LinxV5::BEQ) == TargetEdge;
-              if (RegisterConditionalLHS == RegisterConditionalRHS) {
-                if (!EqualityEdge)
-                  continue;
-              } else if (EqualityEdge) {
-                std::set<uint64_t> Intersection;
-                std::set_intersection(
-                    LHS->begin(), LHS->end(), RHS->begin(), RHS->end(),
-                    std::inserter(Intersection, Intersection.begin()));
-                if (Intersection.empty())
-                  continue;
-                Next.Constants[RegisterConditionalLHS.id()] = Intersection;
-                Next.Constants[RegisterConditionalRHS.id()] =
-                    std::move(Intersection);
-              } else if (LHS->size() == 1) {
-                std::set<uint64_t> Filtered = *RHS;
-                Filtered.erase(*LHS->begin());
-                if (Filtered.empty())
-                  continue;
-                Next.Constants[RegisterConditionalRHS.id()] =
-                    std::move(Filtered);
-              } else if (RHS->size() == 1) {
-                std::set<uint64_t> Filtered = *LHS;
-                Filtered.erase(*RHS->begin());
-                if (Filtered.empty())
-                  continue;
-                Next.Constants[RegisterConditionalLHS.id()] =
-                    std::move(Filtered);
-              }
-            }
-          }
-          // Propagate edge restrictions through proven copy equalities.
-          // This retains phase-counter correlations without inferring them
-          // merely from independently joined sets with matching members.
-          bool EqualitiesChanged = true;
-          bool Feasible = true;
-          while (EqualitiesChanged && Feasible) {
-            EqualitiesChanged = false;
-            for (const auto &Equality : Next.EqualRegisters) {
-              auto L = Next.Constants.find(Equality.first);
-              auto R = Next.Constants.find(Equality.second);
-              if (L == Next.Constants.end() || R == Next.Constants.end())
-                continue;
-              std::set<uint64_t> Intersection;
-              std::set_intersection(
-                  L->second.begin(), L->second.end(), R->second.begin(),
-                  R->second.end(),
-                  std::inserter(Intersection, Intersection.begin()));
-              if (Intersection.empty()) {
-                Feasible = false;
-                break;
-              }
-              if (L->second != Intersection || R->second != Intersection) {
-                L->second = Intersection;
-                R->second = std::move(Intersection);
-                EqualitiesChanged = true;
-              }
-            }
-          }
-          if (!Feasible)
-            continue;
-          Next.MBB = Succ;
-          Worklist.push_back(std::move(Next));
-        }
-      }
-      UseProof Proof;
-      Proof.Proven = SawUse;
-      Proof.Reached = SawUse;
-      Proof.Complete = true;
-      if (ReachingParentDistance)
-        Proof.Distance = *ReachingParentDistance;
-      Proof.OtherAssemblyEpoch =
-          ReachingOtherDef && ParentEpochDefinitions.count(ReachingOtherDef);
-      ProofCache[UseMI] = Proof;
-      return Proof;
-    };
-
-    if (CollectClosedTailProofs) {
-      for (MachineBasicBlock &MBB : MF) {
-        auto Before = MBB.end();
-        for (auto I = MBB.end(); I != MBB.begin(); --I) {
-          if (LinxV5::isTileOp(*std::prev(I))) {
-            Before = I;
-            break;
-          }
-          Before = MBB.begin();
-        }
-        // An end-of-block point has no stable instruction anchor.  Reject it
-        // conservatively instead of proving a different insertion position.
-        if (Before == MBB.end())
-          continue;
-        UseProof Proof =
-            proveUse(&*Before, ProofRequirement::ExactClosed);
-        if (Proof.Proven && Proof.Complete) {
-          ClosedAssembleParentsAtTail[&MBB].insert(InitMI);
-          LLVM_DEBUG(dbgs() << "proved CLOSED assembly epoch at tail of "
-                            << printMBBReference(MBB) << ": " << *InitMI);
-        }
-      }
-      continue;
-    }
-
-    auto transfer = [&](MachineBasicBlock &MBB, ParentState State,
-                        bool RecordUses) -> ParentState {
-      for (MachineInstr &MI : MBB) {
-        // Resolve sources against the pre-instruction queue. INIT may reuse
-        // the physical register number that still names an older source.
-        const bool UsesParentRef =
-            LinxV5::getAssembleParentRef(MI) == Parent;
-        bool UsesParentRegister = false;
-        bool KillsParent = false;
-        for (const MachineOperand &MO : MI.operands()) {
-          if (!MO.isReg() || !MO.isUse() || MO.isImplicit() ||
-              MO.getReg() != Parent)
-            continue;
-          UsesParentRegister = true;
-          KillsParent |= MO.isKill();
-        }
-        if (RecordUses && UsesParentRef) {
-          UseProof Proof =
-              proveUse(&MI, ProofRequirement::OpenParent);
-          ++ParentRefAnalysisCounts[&MI];
-          if (!Proof.Complete)
-            IncompleteParentRefProofs.insert(&MI);
-          if (Proof.Reached && !Proof.Proven)
-            ReachedUnprovedParentRefs.insert(&MI);
-          if (Proof.Proven) {
-            if (++ParentRefProofCounts[&MI] != 1)
-              report_fatal_error(
-                  "B.ASSEMBLE continuation matches multiple parent epochs");
-            AssembleParentUseDistances[&MI][Parent] = Proof.Distance;
-          }
-        }
-
-        // A TCOPY/TMOV consumes its source as ordinary published tile data.
-        // An OPEN parent still names the in-progress assembly generation, so
-        // copying it would manufacture a second architectural identity even
-        // when the destination uses another physical hand.  A Maybe phase is
-        // equally unsafe because at least one predecessor keeps it OPEN.
-        if (UsesParentRegister &&
-            (MI.getOpcode() == LinxV5::PseudoTCOPY ||
-             (MI.getOpcode() == LinxV5::PseudoTCOPYDesc ||
-              MI.getOpcode() == LinxV5::PseudoPCOPYDesc)) &&
-            State.Kind == StateKind::Parent && State.Phase == ParentPhase::Open)
-          report_fatal_error(
-              "cannot copy an OPEN B.ASSEMBLE parent source before LAST");
-
-        // A physical hand may be reused by several independent assembly
-        // generations.  Only the B.ASSEMBLE ParentRef operand continues the
-        // generation tracked by this dataflow instance.  Every other use is
-        // an ordinary tile source and is legal only after every reaching path
-        // has LAST-closed the tracked generation.  This keeps a closed child
-        // usable as the writer for its next hierarchy level without mistaking
-        // that source for the child's old ParentRef epoch.
-        if (RecordUses && UsesParentRegister && !UsesParentRef) {
-          UseProof Proof =
-              proveUse(&MI, ProofRequirement::PublishedSource);
-          ++OrdinaryAnalysisCounts[&MI][Parent];
-          if (Proof.Reached && !Proof.OtherAssemblyEpoch)
-            ++OrdinaryReachedCounts[&MI][Parent];
-          if (!Proof.Complete)
-            IncompleteOrdinaryUses[&MI].insert(Parent);
-          if (!Proof.Complete && State.Kind == StateKind::Conflict)
-            ConflictOrdinaryUses[&MI].insert(Parent);
-          if (!Proof.Complete && State.Kind == StateKind::Parent &&
-              State.Phase != ParentPhase::Closed)
-            OpenOrdinaryUses[&MI].insert(Parent);
-          if (Proof.Reached && !Proof.Proven)
-            ReachedUnprovedOrdinaryUses[&MI].insert(Parent);
-          if (Proof.Proven && Proof.Distance != 0) {
-            unsigned &Agreed = OrdinaryProofDistances[&MI][Parent];
-            if (Agreed && Agreed != Proof.Distance)
-              report_fatal_error(
-                  "B.ASSEMBLE ordinary source has conflicting native "
-                  "distances across parent epochs");
-            Agreed = Proof.Distance;
-          }
-          if (Proof.Proven && Proof.Reached && Proof.Distance == 0 &&
-              !Proof.OtherAssemblyEpoch)
-            ++OrdinaryOtherReachedCounts[&MI][Parent];
-        }
-
-        // LAST consumes the OPEN parent at its pre-state distance and only
-        // then publishes it as ordinary data.
-        if (LinxV5::getAssembleParentRef(MI) == Parent &&
-            State.Kind == StateKind::Parent &&
-            State.Phase != ParentPhase::Closed) {
-          Optional<bool> Last = LinxV5::getAssembleControlBit(MI, /*LastIdx=*/1);
-          if (Last && *Last)
-            State.Phase = ParentPhase::Closed;
-        }
-
         if (MI.isImplicitDef()) {
-          for (const MachineOperand &MO : MI.operands()) {
-            if (MO.isReg() && MO.isDef() && MO.getReg() == Parent) {
-              State = ParentState();
-              State.Kind = StateKind::ExplicitUndef;
-            }
-          }
-          continue;
-        }
-
-        if (MI.getOpcode() != LinxV5::PseudoEmptyTile) {
-          for (const MachineOperand &MO : MI.operands()) {
-            if (!MO.isReg() || !MO.isDef() || MO.isImplicit())
-              continue;
-            Register Def = MO.getReg();
-            if (!Def.isPhysical() || !ParentRC->contains(Def))
-              continue;
-
-            if (&MI == InitMI && Def == Parent) {
-              State.Kind = StateKind::Parent;
-              State.Def = InitMI;
-              State.Distance = 1;
-              State.Phase = ParentPhase::Open;
-              continue;
-            }
-
-            if (Def == Parent) {
-              if (State.Kind == StateKind::Parent &&
-                  State.Phase != ParentPhase::Closed && RecordUses)
-                report_fatal_error(
-                    "OPEN B.ASSEMBLE parent register has a second real "
-                    "definition");
-              if (State.Kind == StateKind::Parent &&
-                  State.Phase == ParentPhase::Closed &&
-                  isSelfTileCopyOf(MI, Parent)) {
-                State.Kind = StateKind::Other;
-                State.Def = &MI;
-                State.Phase = ParentPhase::None;
-                State.Distance = 1;
-              } else if (State.Kind == StateKind::Parent &&
-                         State.Phase == ParentPhase::Closed) {
-                State = absentState();
-              } else {
-                State.Kind = StateKind::Other;
-                State.Def = &MI;
-                State.Distance = 1;
-                State.Phase = ParentPhase::None;
-              }
-              continue;
-            }
-
-            if (State.Kind == StateKind::Parent) {
-              const bool IsOrdinaryQueueRotationCopy =
-                  (MI.getOpcode() == LinxV5::PseudoTCOPYDesc ||
-                   MI.getOpcode() == LinxV5::PseudoPCOPYDesc) &&
-                  MI.getNumOperands() > 2 && MI.getOperand(0).isReg() &&
-                  MI.getOperand(2).isReg() &&
-                  MI.getOperand(0).getReg() == MI.getOperand(2).getReg() &&
-                  Def == MI.getOperand(0).getReg();
-              if (State.Kind == StateKind::Parent &&
-                  State.Phase != ParentPhase::Closed && RecordUses &&
-                  !IsOrdinaryQueueRotationCopy)
-                report_fatal_error(
-                    "OPEN B.ASSEMBLE parent hand contains another real tile "
-                    "definition after CFG copy insertion");
-              if (++State.Distance > ParentRC->getNumRegs()) {
-                SawOutOfWindow = true;
-                return conflictState();
-              }
-            }
-          }
-        }
-        if (KillsParent && State.Kind == StateKind::Parent &&
-            State.Phase == ParentPhase::Closed &&
-            !isSelfTileCopyOf(MI, Parent))
-          State = absentState();
-      }
-      return State;
-    };
-
-    bool Changed = true;
-    unsigned Iterations = 0;
-    while (Changed) {
-      if (++Iterations > MF.size() * (ParentRC->getNumRegs() + 2))
-        report_fatal_error(
-            "B.ASSEMBLE parent relative-distance dataflow did not converge");
-      Changed = false;
-      for (MachineBasicBlock &MBB : MF) {
-        ParentState Joined = MBB.pred_empty() ? absentState() : unknownState();
-        for (MachineBasicBlock *Pred : MBB.predecessors()) {
-          ParentState PredState = OutState[Pred];
-          if (PredState.Kind == StateKind::Unknown)
-            continue;
-          if (PredState.Kind == StateKind::ExplicitUndef) {
-            if (Joined.Kind == StateKind::Unknown)
-              Joined = PredState;
-            continue;
-          }
-          if (Joined.Kind == StateKind::Unknown ||
-              Joined.Kind == StateKind::ExplicitUndef)
-            Joined = PredState;
-          else if (Joined.Kind == StateKind::Parent &&
-                   PredState.Kind == StateKind::Parent &&
-                   Joined.Def == PredState.Def &&
-                   Joined.Distance == PredState.Distance &&
-                   Joined.Phase != PredState.Phase)
-            Joined.Phase = ParentPhase::Maybe;
-          else if (!sameState(Joined, PredState))
-            Joined = conflictState();
-        }
-        ParentState NewOut = transfer(MBB, Joined, /*RecordUses=*/false);
-        if (!sameState(InState[&MBB], Joined) ||
-            !sameState(OutState[&MBB], NewOut)) {
-          InState[&MBB] = Joined;
-          OutState[&MBB] = NewOut;
-          Changed = true;
-        }
-      }
-    }
-
-    for (MachineBasicBlock &MBB : MF) {
-      if (InState[&MBB].Kind == StateKind::Unknown ||
-          OutState[&MBB].Kind == StateKind::Unknown)
-        report_fatal_error(
-            "B.ASSEMBLE parent relative-distance dataflow has unresolved "
-            "CFG state");
-      if (SawOutOfWindow)
-        report_fatal_error(
-            "B.ASSEMBLE parent relative distance exceeds the 16-entry "
-            "Local tile window");
-    }
-    for (MachineBasicBlock &MBB : MF)
-      (void)transfer(MBB, InState[&MBB], /*RecordUses=*/true);
-  }
-
-  if (CollectClosedTailProofs)
+          if (MI.definesRegister(Reg, TRI))
+            State = {{&MI, 0}};
     return;
-
-  for (const auto &MIEntry : OrdinaryAnalysisCounts) {
-    const MachineInstr *MI = MIEntry.first;
-    for (const auto &ParentEntry : MIEntry.second) {
-      Register Parent = ParentEntry.first;
-      unsigned Analyses = ParentEntry.second;
-      unsigned CandidateEpochs = ParentEpochCounts.lookup(Parent.id());
-      bool Incomplete = IncompleteOrdinaryUses[MI].count(Parent);
-      bool ReachedUnproved =
-          ReachedUnprovedOrdinaryUses[MI].count(Parent);
-      if (ConflictOrdinaryUses[MI].count(Parent))
-        report_fatal_error(
-            "B.ASSEMBLE parent has conflicting relative distances at a CFG "
-            "join");
-      if (OpenOrdinaryUses[MI].count(Parent))
-        report_fatal_error(
-            "cannot use an OPEN B.ASSEMBLE parent as an ordinary tile source "
-            "before LAST");
-      if (Analyses != CandidateEpochs || Incomplete)
-        report_fatal_error(
-            "B.ASSEMBLE ordinary source phase proof did not complete for "
-            "every candidate epoch");
-      if (ReachedUnproved)
-        report_fatal_error(
-            "cannot use an OPEN B.ASSEMBLE parent as an ordinary tile source "
-            "before LAST");
-      unsigned Reached = OrdinaryReachedCounts[MI].lookup(Parent);
-      unsigned ReachedOther =
-          OrdinaryOtherReachedCounts[MI].lookup(Parent);
-      unsigned Distance = OrdinaryProofDistances[MI].lookup(Parent);
-      if (Distance && ReachedOther)
-        report_fatal_error(
-            "B.ASSEMBLE ordinary source mixes a CLOSED parent epoch with a "
-            "different ordinary definition");
-      if (Distance) {
-        AssembleOrdinaryUseDistances[MI][Parent] = Distance;
-        continue;
+  }
+        if (MI.getOpcode() == LinxV5::PseudoEmptyTile)
+          return;
+        for (const MachineOperand &MO : MI.operands())
+          if (MO.isRegMask() && MO.clobbersPhysReg(Reg))
+            State = {{nullptr, 0}};
+        unsigned Allocations = 0;
+        Optional<unsigned> DefPosition;
+        bool CompilerCopy = false;
+        for (const MachineOperand &MO : MI.operands()) {
+          CompilerCopy |= QueueCopyUseDistances.count(&MO) != 0;
+          if (!MO.isReg() || !MO.isDef() || MO.isImplicit() ||
+              !RC->contains(MO.getReg()))
+            continue;
+          if (MO.getReg() == Reg && !QueueDeadPublicationDefs.count(&MO))
+            DefPosition = Allocations;
+          ++Allocations;
+        }
+        if (MI.getOpcode() == LinxV5::PseudoLocalTileABISeed) {
+          State = DefPosition ? Values{{&MI, 1}} : Values{{nullptr, 0}};
+          return;
+        }
+        if (DefPosition && !(ParentIdentity && CompilerCopy)) {
+          State = {{&MI, Allocations - *DefPosition}};
+        } else if (Allocations) {
+          Values Aged;
+          for (const Value &V : State)
+            Aged.insert({V.Definition,
+                         V.Definition
+                             ? std::min(OutsideWindow, V.Age + Allocations)
+                             : 0});
+          State = std::move(Aged);
+    }
+  };
+      SmallVector<MachineBasicBlock *, 32> Work;
+      DenseSet<MachineBasicBlock *> Queued;
+      for (MachineBasicBlock &MBB : reverse(MF)) {
+        Work.push_back(&MBB);
+        Queued.insert(&MBB);
       }
-      if (ReachedOther) {
-        if (ReachedOther != Reached)
-          report_fatal_error(
-              "B.ASSEMBLE ordinary source has inconsistent reaching "
-              "definitions across parent epochs");
-        // A real ordinary definition reached the use.  Leave this operand to
-        // the normal descriptor-aware queue identity rewrite.
-        continue;
+      while (!Work.empty()) {
+        MachineBasicBlock *MBB = Work.pop_back_val();
+        Queued.erase(MBB);
+        Values State;
+        if (MBB == &MF.front() || MBB->pred_empty())
+          State.insert({nullptr, 0});
+        for (MachineBasicBlock *Pred : MBB->predecessors())
+          State.insert(Out[Pred].begin(), Out[Pred].end());
+        In[MBB] = State;
+        for (MachineInstr &MI : *MBB)
+          transferInstruction(MI, State);
+        if (Out[MBB] == State)
+          continue;
+        Out[MBB] = std::move(State);
+        for (MachineBasicBlock *Succ : MBB->successors())
+          if (Queued.insert(Succ).second)
+            Work.push_back(Succ);
       }
-      if (Reached)
-        report_fatal_error(
-            "B.ASSEMBLE ordinary source reached without a native distance");
-      // Every bounded epoch analysis completed without reaching this
-      // syntactic ordinary use.  Its encoded source is unobservable, but it
-      // must still be a legal native offset rather than an absolute Tile
-      // register.
-      AssembleOrdinaryUseDistances[MI][Parent] = 1;
+      DenseMap<Register, DenseMap<const MachineInstr *, Values>> RefinedUses;
+      DenseSet<Register> AttemptedRefinements;
+      auto refineDistances = [&](Register Counter) -> bool {
+        using ProgramPoint = std::pair<MachineBasicBlock *, Optional<uint64_t>>;
+        std::map<ProgramPoint, Values> Pending;
+        SmallVector<ProgramPoint, 32> Worklist;
+        DenseMap<MachineBasicBlock *, unsigned> NumPoints;
+        DenseMap<Register, Optional<uint64_t>> Constants;
+        auto getConstant = [&](Register R) -> Optional<uint64_t> {
+          if (R == LinxV5::R0)
+            return 0;
+          auto Existing = Constants.find(R);
+          if (Existing != Constants.end())
+            return Existing->second;
+          // Only a constant defined before any branch in the entry block can
+          // stand in for the other operand of a tracked comparison.
+          const MachineInstr *Def = nullptr;
+          for (MachineBasicBlock &Block : MF)
+            for (MachineInstr &Inst : Block)
+              if (clobbersQueueCounter(Inst, R, *TRI)) {
+                if (Def || &Block != &MF.front() || Inst.isTerminator())
+                  return Constants[R] = None;
+                Def = &Inst;
+              }
+          if (!Def)
+            return Constants[R] = None;
+          for (const MachineInstr &Inst : MF.front()) {
+            if (&Inst == Def)
+              return Constants[R] = getQueueCounterValue(Inst, R, None);
+            if (Inst.isTerminator())
+              break;
+          }
+          return Constants[R] = None;
+        };
+        for (MachineBasicBlock &Block : MF)
+          if (&Block == &MF.front() || Block.pred_empty()) {
+            Pending[{&Block, None}].insert({nullptr, 0});
+            Worklist.emplace_back(&Block, None);
+          }
+        DenseMap<const MachineInstr *, Values> Reaching;
+        while (!Worklist.empty()) {
+          ProgramPoint Point = Worklist.pop_back_val();
+          auto *Block = Point.first;
+          auto Scalar = Point.second;
+          Values State = Pending[Point];
+          MachineBasicBlock *KnownSuccessor = nullptr;
+          for (MachineInstr &Inst : *Block) {
+            if (llvm::any_of(Inst.operands(), [&](const MachineOperand &MO) {
+                  return MO.isReg() && MO.isUse() && !MO.isImplicit() &&
+                         MO.getReg() == Reg &&
+                         (&MO == AssembleParentRefs.lookup(&Inst)) ==
+                             ParentIdentity;
+                }))
+              Reaching[&Inst].insert(State.begin(), State.end());
+            if (clobbersQueueCounter(Inst, Counter, *TRI))
+              Scalar = getQueueCounterValue(Inst, Counter, Scalar);
+            transferInstruction(Inst, State);
+          }
+          auto Branch = Block->getFirstTerminator();
+          if (Block->succ_size() == 2 && Branch != Block->end() &&
+              (Branch->getOpcode() == LinxV5::BEQ ||
+               Branch->getOpcode() == LinxV5::BNE) &&
+              Branch->getOperand(0).isReg() && Branch->getOperand(1).isReg() &&
+              Branch->getOperand(2).isMBB()) {
+            auto value = [&](Register R) {
+              return R == Counter ? Scalar : getConstant(R);
+            };
+            auto Left = value(Branch->getOperand(0).getReg());
+            auto Right = value(Branch->getOperand(1).getReg());
+            if (Left && Right) {
+              bool Taken =
+                  (*Left == *Right) == (Branch->getOpcode() == LinxV5::BEQ);
+              auto *Target = Branch->getOperand(2).getMBB();
+              for (MachineBasicBlock *Succ : Block->successors())
+                if ((Succ == Target) == Taken)
+                  KnownSuccessor = Succ;
+            }
+          }
+          for (MachineBasicBlock *Succ : Block->successors()) {
+            if (KnownSuccessor && Succ != KnownSuccessor)
+              continue;
+            ProgramPoint Next{Succ, Scalar};
+            auto Match = Pending.emplace(Next, Values());
+            if (Match.second && ++NumPoints[Succ] > 64)
+              return false;
+            auto &Incoming = Match.first->second;
+            size_t OldSize = Incoming.size();
+            Incoming.insert(State.begin(), State.end());
+            if (Incoming.size() != OldSize)
+              Worklist.push_back(Next);
+          }
+        }
+        RefinedUses[Counter] = std::move(Reaching);
+        return true;
+      };
+      SmallVector<Register, 4> Counters;
+      if (Final)
+        for (MachineBasicBlock &Block : MF) {
+          auto Branch = Block.getFirstTerminator();
+          if (Branch == Block.end() || (Branch->getOpcode() != LinxV5::BEQ &&
+                                        Branch->getOpcode() != LinxV5::BNE))
+            continue;
+          for (unsigned Index : {0u, 1u}) {
+            const MachineOperand &Op = Branch->getOperand(Index);
+            if (Op.isReg() && Op.getReg() != LinxV5::R0 &&
+                !llvm::is_contained(Counters, Op.getReg()) &&
+                Counters.size() < 4)
+              Counters.push_back(Op.getReg());
+          }
+        }
+      for (MachineBasicBlock &MBB : MF) {
+        Values State = In[&MBB];
+        for (MachineInstr &MI : MBB) {
+          MachineOperand *ParentRef = AssembleParentRefs.lookup(&MI);
+          bool Uses =
+              llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
+                return MO.isReg() && MO.isUse() && !MO.isImplicit() &&
+                       MO.getReg() == Reg &&
+                       (&MO == ParentRef) == ParentIdentity &&
+                       !QueueCopyUseDistances.count(&MO);
+              });
+          if (Uses) {
+            auto getDistance =
+                [&](const Values &Incoming) -> Optional<unsigned> {
+              Optional<unsigned> Distance;
+              const MachineInstr *Generation = nullptr;
+              bool Invalid = Incoming.empty(), OutOfWindow = false,
+                   Conflicting = false;
+              for (const Value &V : Incoming) {
+                if (!V.Definition) {
+                  // A missing or clobbered allocation has no native offset.
+                  Invalid = true;
+                  continue;
+                }
+                // Explicit undef does not constrain the slot selected by a
+                // use that has a defined value on the other incoming edges.
+                if (V.Definition->isImplicitDef())
+                  continue;
+                if (ParentIdentity) {
+                  bool Init = LinxV5::getAssembleControlBit(*V.Definition, 0)
+                                  .value_or(false);
+                  bool Last = LinxV5::getAssembleControlBit(*V.Definition, 1)
+                                  .value_or(true);
+                  Invalid |= !Init || Last ||
+                             (Generation && Generation != V.Definition);
+                  Generation = V.Definition;
+                }
+                OutOfWindow |= V.Age > RC->getNumRegs();
+                Conflicting |= Distance && *Distance != V.Age;
+                Distance = V.Age;
+              }
+              if (Invalid || Conflicting || OutOfWindow)
+                return None;
+              return Distance;
+            };
+            Optional<unsigned> Distance = getDistance(State);
+            if (!Distance && Final &&
+                (ParentIdentity || PureAssembleRCs.count(RC) ||
+                 AssembleInitRegisters.count(Reg)))
+              for (Register Counter : Counters) {
+                if (AttemptedRefinements.insert(Counter).second)
+                  refineDistances(Counter);
+                auto Refined = RefinedUses.find(Counter);
+                if (Refined != RefinedUses.end() &&
+                    (Distance = getDistance(Refined->second[&MI])))
+                  break;
+              }
+            bool NeedsDistance = ParentIdentity || PureAssembleRCs.count(RC) ||
+                                 AssembleInitRegisters.count(Reg);
+            if (NeedsDistance && !Distance) {
+              if (Final && ParentIdentity)
+                report_fatal_error("B.ASSEMBLE ParentRef requires one reaching "
+                                   "INIT allocation "
+                                   "at a uniform in-window native distance");
+              if (Final && (PureAssembleRCs.count(RC) ||
+                            AssembleInitRegisters.count(Reg)))
+                report_fatal_error("B.ASSEMBLE source has conflicting or "
+                                   "out-of-window native distances");
+            } else if (NeedsDistance) {
+              auto &Distances = ParentIdentity ? AssembleParentUseDistances
+                                               : AssembleOrdinaryUseDistances;
+              Distances[&MI][Reg] = *Distance;
+            }
+          }
+          transferInstruction(MI, State);
+            }
+        }
+      }
     }
   }
-
-  for (const MachineInstr *MI : ParentRefUses) {
-    unsigned ProofCount = ParentRefProofCounts.lookup(MI);
-    Register ParentRef = LinxV5::getAssembleParentRef(*MI);
-    unsigned CandidateEpochCount = ParentEpochCounts.lookup(ParentRef.id());
-    if (ProofCount == 1)
-      continue;
-    // A scalar proof may establish that a syntactic continuation is
-    // unreachable for every parent epoch.  It still needs a legal encoded
-    // ParentRef operand, but its architectural distance is unobservable.
-    // Use the nearest offset only after every bounded analysis completed
-    // without reaching the instruction.
-    if (ProofCount == 0 && CandidateEpochCount != 0 &&
-        ParentRefAnalysisCounts.lookup(MI) == CandidateEpochCount &&
-        !IncompleteParentRefProofs.count(MI) &&
-        !ReachedUnprovedParentRefs.count(MI)) {
-      AssembleParentUseDistances[MI][ParentRef] = 1;
-      continue;
-    }
-    LLVM_DEBUG(dbgs() << "unproved B.ASSEMBLE continuation: " << *MI);
-    LLVM_DEBUG(dbgs() << "proofs " << ProofCount << " analyses "
-                      << ParentRefAnalysisCounts.lookup(MI) << " of "
-                      << CandidateEpochCount << " candidate epochs, "
-                      << ParentEpochs.size() << " total, incomplete "
-                      << IncompleteParentRefProofs.count(MI) << " reached "
-                      << ReachedUnprovedParentRefs.count(MI) << "\n");
-    report_fatal_error(
-        "B.ASSEMBLE continuation requires one exact OPEN parent epoch at "
-        "a uniform relative distance");
-  }
-}
 
 bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
   TII = static_cast<const LinxV5InstrInfo *>(MF.getSubtarget().getInstrInfo());
-  TRI = static_cast<const LinxV5RegisterInfo *>(MF.getSubtarget().getRegisterInfo());
+  TRI = static_cast<const LinxV5RegisterInfo *>(
+      MF.getSubtarget().getRegisterInfo());
   MRI = &MF.getRegInfo();
   SyncConflictRCs.clear();
   PureAssembleRCs.clear();
-  OpenAssembleParentRegisters.clear();
+  AssembleInitRegisters.clear();
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : MBB) {
       Optional<bool> Init = LinxV5::getAssembleControlBit(MI, 0);
@@ -4646,9 +3336,8 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
         continue;
       for (const MachineOperand &MO : MI.operands())
         if (MO.isReg() && MO.isDef())
-          OpenAssembleParentRegisters.insert(MO.getReg());
+          AssembleInitRegisters.insert(MO.getReg());
     }
-  ClosedAssembleParentsAtTail.clear();
   RewriteTRIdentities.clear();
   QueueCopyUseDistances.clear();
   QueueDeadPublicationDefs.clear();
@@ -4657,6 +3346,37 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
   CanonicalRewriteEntryStates.clear();
 
   prepareLocalTileABIBoundaries(MF, *TII, *TRI);
+
+  UseDescriptorQueueIdentities = MF.size() > 1 && AssembleInitRegisters.empty();
+  for (MachineBasicBlock &MBB : MF) {
+    if (!UseDescriptorQueueIdentities)
+      break;
+    for (MachineInstr &MI : MBB) {
+      if (MI.isCall()) {
+        UseDescriptorQueueIdentities = false;
+        break;
+      }
+      for (const MachineOperand &MO : MI.defs()) {
+        if (!MO.isReg() || MO.isImplicit() ||
+            !LinxV5::Tile_ABSRegClass.contains(MO.getReg()))
+          continue;
+        // Runtime dimensions and opaque producers retain native-distance
+        // proofs; exact descriptor identities are used only for known values.
+        if (MI.isInlineAsm()) {
+          StringRef Text =
+              MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+          if (!Text.contains("BSTART.")) {
+            UseDescriptorQueueIdentities = false;
+            continue;
+          }
+        }
+        auto Descriptor = LinxV5::tryGetTileRegDescriptor(
+            MBB, std::next(MI.getIterator()), MO.getReg());
+        if (!Descriptor || Descriptor->HasRuntimeDimensions)
+          UseDescriptorQueueIdentities = false;
+      }
+    }
+  }
 
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : MBB) {
@@ -4678,7 +3398,7 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
         continue;
       Register Reg = MI.getOperand(0).getReg();
       if (!MBB.pred_empty() || !LinxV5::Tile_ABSRegClass.contains(Reg) ||
-          OpenAssembleParentRegisters.count(Reg))
+          AssembleInitRegisters.count(Reg))
         continue;
       Optional<LinxV5::TileDescriptor> Descriptor;
       for (MachineBasicBlock *Successor : MBB.successors()) {
@@ -4761,12 +3481,9 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
     }
   }
 
-  // A hand used exclusively by OPEN-generating INITs is identity-reserved.
-  // Ordinary alignment copies would churn another live OPEN epoch on a loop
-  // backedge. Keep ordinary references absolute in these structurally proven
-  // hands during scheduling. Phase 2 still lowers every definition and uses
-  // separately proved ParentRef/ordinary-source distances.
-  // Mixed hands (including hand-written MIR) retain the existing strict path.
+  // ClockHands can reserve a hand for INIT allocations. Use native distances
+  // for the hand instead of imposing an ordinary queue contract on loop edges
+  // that transport the INIT allocation without creating another Tile value.
   for (const TargetRegisterClass *RC :
        {&LinxV5::Tile_TRRegClass, &LinxV5::Tile_URRegClass,
         &LinxV5::Tile_MRRegClass, &LinxV5::Tile_NRRegClass}) {
@@ -4784,8 +3501,8 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
           continue;
         Optional<bool> Init = LinxV5::getAssembleControlBit(MI, 0);
         Optional<bool> Last = LinxV5::getAssembleControlBit(MI, 1);
-        bool IsOpenInit = Init && *Init && Last && !*Last &&
-                          getTSlotOccupation(MI, RC) == 1;
+        bool IsOpenInit =
+            Init && *Init && Last && !*Last && getTSlotOccupation(MI, RC) == 1;
         HasOpenInit |= IsOpenInit;
         OnlyOpenInits &= IsOpenInit;
       }
@@ -4800,14 +3517,9 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
 
   LLVM_DEBUG(dbgs() << "before insert copy:\n"; MF.dump());
 
-  // Prove exact CLOSED epochs at the real tail-copy insertion points before
-  // Phase 1 mutates the CFG queue.  These proofs allow only ordinary payload
-  // relocation; post-copy ParentRef distances are solved again below.
-  solveAssembleParentDataflow(MF, /*CollectClosedTailProofs=*/true);
-  // Detect ordinary CLOSED joins before queue synchronization can introduce
-  // asymmetric copies or churn a different OPEN epoch out of its hand.
-  // ParentRef distance proofs remain exact and are recomputed after Phase 1.
-  solveAssembleParentDataflow(MF);
+  // Record generation/age before queue edits, then solve again after COPY
+  // insertion. Consumer publication/readiness is handled by the ISA.
+  solveAssembleParentDistances(MF, /*Final=*/false);
 
   for (MachineBasicBlock &UseBlock : MF) {
     for (MachineInstr &Use : UseBlock) {
@@ -4818,6 +3530,8 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
             !LinxV5::Tile_ABSRegClass.contains(Operand.getReg()))
           continue;
         Register Reg = Operand.getReg();
+        if (&Operand == AssembleParentRefs.lookup(&Use))
+          continue;
         if ((AssembleParentUseDistances.count(&Use) &&
              AssembleParentUseDistances[&Use].count(Reg)) ||
             (AssembleOrdinaryUseDistances.count(&Use) &&
@@ -4831,8 +3545,9 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
             Bank = Candidate;
         if (!Bank)
           continue;
-        SmallVector<std::pair<MachineBasicBlock *,
-                              MachineBasicBlock::iterator>, 8> Pending;
+        SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock::iterator>,
+                    8>
+            Pending;
         Pending.emplace_back(&UseBlock, MachineBasicBlock::iterator(&Use));
         SmallPtrSet<MachineBasicBlock *, 8> Visited;
         while (!Pending.empty()) {
@@ -4889,8 +3604,8 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
       if (!LinxV5::Tile_ABSRegClass.contains(Reg) ||
           !incomingTileValueHasReachableUse(MBB, Reg, TRI))
         continue;
-      bool EveryPredecessorDefines = llvm::all_of(
-          MBB.predecessors(), [&](const MachineBasicBlock *Pred) {
+      bool EveryPredecessorDefines =
+          llvm::all_of(MBB.predecessors(), [&](const MachineBasicBlock *Pred) {
             return llvm::any_of(*Pred, [&](const MachineInstr &MI) {
               return MI.definesRegister(Reg);
             });
@@ -4920,10 +3635,8 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
 
   normalizeEntryContracts(MF);
 
-  // Clockhands reserves an OPEN parent's hand before register allocation.
-  // Validate the final Phase-1 machine function, including every inserted
-  // copy, before relying on that isolation in the relative-window rewrite.
-  solveAssembleParentDataflow(MF);
+  // Include all compiler-inserted publications in final source ages.
+  solveAssembleParentDistances(MF);
 
   LLVM_DEBUG(dbgs() << "copys " << NumCopy - OldNumCopy << " total "
                     << MF.getInstructionCount() << "\n");
@@ -4959,29 +3672,34 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
         BuildMI(*MI.getParent(), std::next(MI.getIterator()), MI.getDebugLoc(),
                 TII->get(LinxV5::PseudoTEXPANDS_Row_SizeI))
             .addReg(Entry.first->getReg(), RegState::Define | RegState::Dead)
-            .addReg(LinxV5::R0).addImm(1)
-            .addReg(LinxV5::R0).addImm(1)
+            .addReg(LinxV5::R0)
+            .addImm(1)
+            .addReg(LinxV5::R0)
+            .addImm(1)
             .addImm(LinxV5Op::DataType::U32)
             .addImm(LinxV5Op::ArgFormat::NORM)
-            .addImm(1).addReg(LinxV5::R0).addImm(1)
+            .addImm(1)
+            .addReg(LinxV5::R0)
+            .addImm(1)
             .addImm(PEBit);
       }
     }
   };
 
+  for (const auto &Entry : AssembleParentRefs)
+    Entry.second->setIsKill(false);
+
   // So that we can use absolute register for LLVM-MCA to build DEF-USE Chain.
   if (!EnableReg2Offset) {
-    if (EnableGenericElement) {
-      preserveRequiredTileSources(MF, true);
-    } else {
+    if (!UseDescriptorQueueIdentities) {
       for (MachineBasicBlock &MBB : MF)
         for (MachineInstr &MI : MBB)
           for (MachineOperand &MO : MI.operands())
             if (MO.isReg() && MO.isUse() && MO.getReg().isPhysical() &&
                 !MO.isKill())
               MO.setReg(getTileReuseReg(MO.getReg()));
-      preserveRequiredTileSources(MF, false);
     }
+    preserveRequiredTileSources(MF);
     eraseLocalTileABISeeds(MF);
     BalanceMatrixPublications();
     return true;
@@ -4995,7 +3713,7 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
   // allocated to one physical hand remain separately addressable.
   RewriteTRIdentities.clear();
   proveSyncConflictUseDistances(MF);
-  if (!EnableGenericElement) {
+  if (!UseDescriptorQueueIdentities) {
     DoneMBBs.clear();
     for (MachineBasicBlock &MBB : MF)
       TBDoneMBBs.push_back(&MBB);
@@ -5005,7 +3723,7 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
       llvm::erase_value(TBDoneMBBs, MBB);
       DoneMBBs.push_back(MBB);
     }
-    preserveRequiredTileSources(MF, false);
+    preserveRequiredTileSources(MF);
     eraseLocalTileABISeeds(MF);
     BalanceMatrixPublications();
     return true;
@@ -5029,12 +3747,7 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
           }
         if (OperandRC && PureAssembleRCs.count(OperandRC))
           continue;
-        if (isAssembleParentDefinition(MI, MO))
-          continue;
-        if (MO.isUse() && MI.isInlineAsm() &&
-            StringRef(MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName())
-                .contains("B.ASSEMBLE") &&
-            MO.getReg() == LinxV5::getAssembleParentRef(MI))
+        if (&MO == AssembleParentRefs.lookup(&MI))
           continue;
         if (MO.isDef() && MO.isDead() &&
             MI.getOpcode() == LinxV5::PseudoTCOPY) {
@@ -5046,11 +3759,6 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
         if (MO.isUse() && QueueCopyUseDistances.count(&MO))
           continue;
         if (MO.isUse()) {
-          MachineOperand *ParentRef = getAssembleParentRefOperand(MI);
-          auto ParentUse = AssembleParentUseDistances.find(&MI);
-          if (&MO == ParentRef && ParentUse != AssembleParentUseDistances.end() &&
-              ParentUse->second.count(MO.getReg()))
-            continue;
           auto OrdinaryUse = AssembleOrdinaryUseDistances.find(&MI);
           if (OrdinaryUse != AssembleOrdinaryUseDistances.end() &&
               OrdinaryUse->second.count(MO.getReg()))
@@ -5068,11 +3776,11 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
             Identity = Reaching->first;
         }
         if (!Identity && MO.isDef() && OperandRC)
-          Identity = LinxRegOp(
-              MO.getReg(), LinxV5::getTileOpRegSize(MI, MO.getReg()));
+          Identity =
+              LinxRegOp(MO.getReg(), LinxV5::getTileOpRegSize(MI, MO.getReg()));
         if (!Identity) {
-          LLVM_DEBUG(dbgs() << "unresolved Phase-2 Tile identity operand "
-                            << MO << " in " << MI);
+          LLVM_DEBUG(dbgs() << "unresolved Phase-2 Tile identity operand " << MO
+                            << " in " << MI);
           report_fatal_error(
               "cannot snapshot exact Local tile queue identity before "
               "offset rewrite");
@@ -5094,7 +3802,7 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
     DoneMBBs.push_back(MBB);
   }
 
-  preserveRequiredTileSources(MF, true);
+  preserveRequiredTileSources(MF);
   eraseLocalTileABISeeds(MF);
   BalanceMatrixPublications();
 
@@ -5107,46 +3815,72 @@ void LinxV5TRegToOffsetOpt::markTileLastUses(MachineFunction &MF) {
     if (!isTileReg(RC) || RC == &LinxV5::TILE_ABS_ACCRegClass)
       continue;
 
-    for (MachineBasicBlock &MBB : MF) {
-      DenseSet<Register> Live;
-      DenseSet<Register> SeenUse;
-      for (const auto &LiveOut : MBB.liveouts())
-        if (isRC(LiveOut.PhysReg, RC, MRI))
-          Live.insert(LiveOut.PhysReg);
+    using RegisterSet = DenseSet<Register>;
+    DenseMap<const MachineBasicBlock *, RegisterSet> LiveIns;
+    auto LiveOut = [&](const MachineBasicBlock &MBB) {
+      RegisterSet Live;
+      for (const auto &Out : MBB.liveouts())
+        if (isRC(Out.PhysReg, RC, MRI))
+          Live.insert(Out.PhysReg);
+      for (const MachineBasicBlock *Successor : MBB.successors())
+        Live.insert(LiveIns[Successor].begin(), LiveIns[Successor].end());
+      return Live;
+    };
+    auto Transfer = [&](const MachineInstr &MI, RegisterSet &Live) {
+      if (MI.isDebugInstr() || MI.isKill())
+        return;
+      // A physical redefinition ends the old value's lifetime. Propagating
+      // uses only until that definition keeps distinct queue generations
+      // separate, including a reused physical slot on a loop backedge.
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.isDef() && isRC(MO.getReg(), RC, MRI))
+          Live.erase(MO.getReg());
+        if (MO.isRegMask())
+          for (auto It = Live.begin(); It != Live.end();) {
+            Register Reg = *It++;
+            if (MO.clobbersPhysReg(Reg))
+              Live.erase(Reg);
+          }
+      }
+      for (const MachineOperand &MO : MI.operands())
+        if (MO.isReg() && MO.isUse() && isRC(MO.getReg(), RC, MRI))
+          Live.insert(MO.getReg());
+    };
 
-      for (MachineInstr &MI : MBB)
+    // MBB.liveouts() alone does not describe every successor use after
+    // physical Tile allocation. Solve CFG liveness before assigning any
+    // last-use bits, so a distant matrix consumer retains its source.
+    bool Changed;
+    do {
+      Changed = false;
+      for (MachineBasicBlock &MBB : reverse(MF)) {
+        RegisterSet Live = LiveOut(MBB);
+        for (const MachineInstr &MI : reverse(MBB))
+          Transfer(MI, Live);
+        if (Live != LiveIns[&MBB]) {
+          LiveIns[&MBB] = std::move(Live);
+          Changed = true;
+        }
+      }
+    } while (Changed);
+
+    for (MachineBasicBlock &MBB : MF) {
+      RegisterSet Live = LiveOut(MBB);
+      for (MachineInstr &MI : reverse(MBB)) {
+        if (MI.isDebugInstr() || MI.isKill())
+          continue;
+        // A definition publishes a new generation even when allocation uses
+        // the same physical name as an input. Its later uses must not retain
+        // the old source generation. Tied operands remain conservative.
+        RegisterSet SourceLive = Live;
+        for (const MachineOperand &MO : MI.operands())
+          if (MO.isReg() && MO.isDef() && isRC(MO.getReg(), RC, MRI))
+            SourceLive.erase(MO.getReg());
         for (MachineOperand &MO : MI.operands())
           if (MO.isReg() && MO.isUse() && !MO.isDef() &&
               isRC(MO.getReg(), RC, MRI))
-            MO.setIsKill(false);
-
-      if (EnableGenericElement)
-        continue;
-
-      for (auto MII = MBB.rbegin(), MIE = MBB.rend(); MII != MIE; ++MII) {
-        MachineInstr &MI = *MII;
-        if (canSkipMI(MI))
-          continue;
-
-        for (MachineOperand &MO : MI.defs()) {
-          if (!MO.isReg() || !isRC(MO.getReg(), RC, MRI))
-            continue;
-          Live.erase(MO.getReg());
-          SeenUse.erase(MO.getReg());
-        }
-
-        DenseMap<Register, SmallVector<MachineOperand *, 2>> Uses;
-        for (MachineOperand &MO : MI.uses()) {
-          if (MO.isReg() && !MO.isDef() && isRC(MO.getReg(), RC, MRI))
-            Uses[MO.getReg()].push_back(&MO);
-        }
-        for (auto &Use : Uses) {
-          Register Reg = Use.first;
-          if (!Live.count(Reg) && !SeenUse.count(Reg))
-            for (MachineOperand *MO : Use.second)
-              MO->setIsKill(true);
-          SeenUse.insert(Reg);
-        }
+            MO.setIsKill(!SourceLive.count(MO.getReg()) && !MO.isTied());
+        Transfer(MI, Live);
       }
     }
   }
@@ -5181,13 +3915,14 @@ getTCOPYDescriptor(const MachineInstr &MI) {
   return Descriptor;
 }
 
-static Optional<LinxRegOp>
-getTileQueueIdentity(MachineBasicBlock &MBB, MachineInstr &MI,
-                     const MachineOperand &MO, bool IsDef) {
+static Optional<LinxRegOp> getTileQueueIdentity(MachineBasicBlock &MBB,
+                                                MachineInstr &MI,
+                                                const MachineOperand &MO,
+                                                bool IsDef) {
   Optional<LinxV5::TileDescriptor> Descriptor = getTCOPYDescriptor(MI);
   if (Descriptor) {
-    auto Source = LinxV5::tryGetTileRegDescriptor(
-        MBB, MI.getIterator(), MI.getOperand(2).getReg());
+    auto Source = LinxV5::tryGetTileRegDescriptor(MBB, MI.getIterator(),
+                                                  MI.getOperand(2).getReg());
     if (Source)
       Descriptor->PredicateBasisType = Source->PredicateBasisType;
   }
@@ -5229,9 +3964,10 @@ static void eraseRegisterIdentities(TRegIndexState &State, Register Reg) {
                  [&](const auto &Entry) { return Entry.first.Reg == Reg; });
 }
 
-static void resetStateAtLocalTileABISeed(
-    MachineInstr &MI, const TargetRegisterClass *RC,
-    TRegIndexState &State, unsigned &CurIdx,
+static void resetStateAtLocalTileABISeed(MachineInstr &MI,
+                                         const TargetRegisterClass *RC,
+                                         TRegIndexState &State,
+                                         unsigned &CurIdx,
     const MachineRegisterInfo *MRI) {
   State.clear();
   CurIdx = RC->getNumRegs();
@@ -5247,8 +3983,7 @@ static void resetStateAtLocalTileABISeed(
   State.emplace_back(Imported, CurIdx - 1);
 }
 
-void LinxV5TRegToOffsetOpt::proveSyncConflictUseDistances(
-    MachineFunction &MF) {
+void LinxV5TRegToOffsetOpt::proveSyncConflictUseDistances(MachineFunction &MF) {
   SyncConflictUseDistances.clear();
   for (const TargetRegisterClass *RC :
        {&LinxV5::Tile_TRRegClass, &LinxV5::Tile_URRegClass,
@@ -5266,7 +4001,7 @@ void LinxV5TRegToOffsetOpt::proveSyncConflictUseDistances(
           Optional<unsigned> CachedCopyDistance;
           if (QueueCopyUseDistances.count(&MO))
             CachedCopyDistance = QueueCopyUseDistances.lookup(&MO);
-          MachineOperand *ParentRef = getAssembleParentRefOperand(MI);
+          MachineOperand *ParentRef = AssembleParentRefs.lookup(&MI);
           if (&MO == ParentRef && AssembleParentUseDistances.count(&MI) &&
               AssembleParentUseDistances[&MI].count(MO.getReg()))
             continue;
@@ -5278,11 +4013,10 @@ void LinxV5TRegToOffsetOpt::proveSyncConflictUseDistances(
           SmallPtrSet<MachineBasicBlock *, 8> Active;
           Optional<unsigned> Distance = proveNativeDistance(
               &MBB, MachineBasicBlock::iterator(&MI), Reg, RC, 0, Active);
-          if (!Distance || *Distance < 1 ||
-              *Distance > RC->getNumRegs()) {
-            LLVM_DEBUG(dbgs() << "unproved sync-conflict source "
-                              << printReg(Reg, TRI) << " in "
-                              << printMBBReference(MBB) << ": " << MI);
+          if (!Distance || *Distance < 1 || *Distance > RC->getNumRegs()) {
+            LLVM_DEBUG(dbgs()
+                       << "unproved sync-conflict source " << printReg(Reg, TRI)
+                       << " in " << printMBBReference(MBB) << ": " << MI);
             report_fatal_error(
                 "Local tile synchronization conflict use has no unique "
                 "reaching native distance");
@@ -5306,14 +4040,14 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
     unsigned CurIdx = 0;
     if (PureAssembleRCs.count(RC)) {
       // Disabling alignment does not disable native register lowering. Every
-      // use in a pure parent hand has an independently proved epoch distance;
+      // use in a reserved hand has a native queue distance;
       // real definitions must still become the architectural destination hand.
       Register OffsetBase = RCInfo.second[1];
       for (MachineInstr &MI : MBB) {
         if (canSkipMI(MI) || MI.isKill() || MI.isImplicitDef() ||
             MI.getOpcode() == LinxV5::PseudoEmptyTile)
           continue;
-        MachineOperand *ParentRef = getAssembleParentRefOperand(MI);
+        MachineOperand *ParentRef = AssembleParentRefs.lookup(&MI);
         SmallVector<MachineOperand *, 2> Defs;
         for (MachineOperand &MO : MI.operands()) {
           if (!MO.isReg() || MO.isImplicit() || !RC->contains(MO.getReg()))
@@ -5328,12 +4062,18 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
                                             : AssembleOrdinaryUseDistances;
           auto Use = Distances.find(&MI);
           if (Use == Distances.end() || !Use->second.count(MO.getReg()))
-            report_fatal_error(
-                "reserved B.ASSEMBLE hand use lacks one proved native distance");
+            report_fatal_error("reserved B.ASSEMBLE hand use lacks one proved "
+                               "native distance");
           unsigned Distance = Use->second.lookup(MO.getReg());
           if (Distance < 1 || Distance > RC->getNumRegs())
-            report_fatal_error("reserved B.ASSEMBLE hand use exceeds its window");
-          MO.setReg(OffsetBase + Distance - 1);
+            report_fatal_error(
+                "reserved B.ASSEMBLE hand use exceeds its window");
+          Register Relative = OffsetBase + Distance - 1;
+          if (&MO == ParentRef || !MO.isKill())
+            Relative = getTileReuseReg(Relative);
+          MO.setReg(Relative);
+          if (&MO == ParentRef)
+            MO.setIsKill(false);
         }
         for (MachineOperand *Def : Defs)
           Def->setReg(RCInfo.second[0]);
@@ -5346,7 +4086,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
         // queue. Preserve their historical absolute-register fallback.
         continue;
       }
-      if (EnableGenericElement)
+      if (UseDescriptorQueueIdentities)
         report_fatal_error(
             "Local tile queue synchronization conflict has no certified "
             "native offset rewrite");
@@ -5354,7 +4094,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
       for (MachineInstr &MI : MBB) {
         if (MI.isImplicitDef() || MI.getOpcode() == LinxV5::PseudoEmptyTile)
           continue;
-        MachineOperand *ParentRef = getAssembleParentRefOperand(MI);
+        MachineOperand *ParentRef = AssembleParentRefs.lookup(&MI);
         SmallVector<MachineOperand *, 2> Defs;
         for (MachineOperand &MO : MI.operands()) {
           if (!MO.isReg() || MO.isImplicit() || !RC->contains(MO.getReg()))
@@ -5380,7 +4120,12 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
             report_fatal_error(
                 "Local tile synchronization conflict use lacks a proved "
                 "native distance");
-          MO.setReg(OffsetBase + *Distance - 1);
+          Register Relative = OffsetBase + *Distance - 1;
+          if (&MO == ParentRef || !MO.isKill())
+            Relative = getTileReuseReg(Relative);
+          MO.setReg(Relative);
+          if (&MO == ParentRef)
+            MO.setIsKill(false);
         }
         if (getTSlotOccupation(MI, RC) != 0)
           for (MachineOperand *Def : Defs)
@@ -5411,8 +4156,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
                 "Local tile block lacks a certified canonical rewrite entry");
         }
       }
-      rewriteMBB(MBB, TRegIdx, CurIdx, RC, RCInfo.second[0],
-                 RCInfo.second[1]);
+      rewriteMBB(MBB, TRegIdx, CurIdx, RC, RCInfo.second[0], RCInfo.second[1]);
       RewriteTRDefInfo[&MBB][RC] = std::make_pair(TRegIdx, CurIdx);
     } else {
       if (MBB.pred_empty()) {
@@ -5420,7 +4164,8 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
         rewriteMBB(MBB, TRegIdx, CurIdx, RC, RCInfo.second[0],
                    RCInfo.second[1]);
       } else {
-        // if we have multiple predecessors, choose the one that has no implicit_def
+        // if we have multiple predecessors, choose the one that has no
+        // implicit_def
         bool picked = false;
         for (MachineBasicBlock *Pred : MBB.predecessors()) {
           if (llvm::find(DoneMBBs, Pred) == DoneMBBs.end())
@@ -5430,9 +4175,8 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
           LLVM_DEBUG(dbgs()
                      << "pred " << printMBBReference(*Pred) << " TRegIdx: [");
           for (auto &RI : TRegIdx) {
-            LLVM_DEBUG(dbgs()
-                       << printReg(RI.first.Reg, TRI) << "/" << RI.first.Size
-                       << "(" << RI.second << ") ");
+            LLVM_DEBUG(dbgs() << printReg(RI.first.Reg, TRI) << "/"
+                              << RI.first.Size << "(" << RI.second << ") ");
           }
           LLVM_DEBUG(dbgs() << "]\n");
           if (hasImplicitDef(TRegIdx)) {
@@ -5470,10 +4214,11 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
   }
 }
 
-void LinxV5TRegToOffsetOpt::rewriteMBB(
-    MachineBasicBlock &MBB, TRegIndexState &TRegIdx,
-    unsigned &CurIdx, const TargetRegisterClass *RC, Register Out,
-    Register OffsetBase) {
+void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB,
+                                       TRegIndexState &TRegIdx,
+                                       unsigned &CurIdx,
+                                       const TargetRegisterClass *RC,
+                                       Register Out, Register OffsetBase) {
   LLVM_DEBUG(dbgs() << ">> preform rewrite \n");
 
   for (MachineInstr &MI : MBB) {
@@ -5521,39 +4266,53 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(
       } else if (MO.isUse()) {
         if (isRC(MO.getReg(), RC, MRI)) {
           Register OriginalReg = MO.getReg();
-          auto UseIt = AssembleParentUseDistances.find(&MI);
-          if (&MO != getAssembleParentRefOperand(MI))
-            UseIt = AssembleParentUseDistances.end();
-          if (UseIt != AssembleParentUseDistances.end()) {
-            auto DistanceIt = UseIt->second.find(OriginalReg);
-            if (DistanceIt != UseIt->second.end()) {
-              unsigned Distance = DistanceIt->second;
-              assert(Distance >= 1 && Distance <= RC->getNumRegs());
-              MO.setReg(OffsetBase + (Distance - 1));
-              continue;
-            }
-          }
-          auto OrdinaryUseIt = AssembleOrdinaryUseDistances.find(&MI);
-          if (OrdinaryUseIt != AssembleOrdinaryUseDistances.end()) {
-            auto DistanceIt = OrdinaryUseIt->second.find(OriginalReg);
-            if (DistanceIt != OrdinaryUseIt->second.end()) {
-              unsigned Distance = DistanceIt->second;
-              assert(Distance >= 1 && Distance <= RC->getNumRegs());
-              MO.setReg(OffsetBase + (Distance - 1));
-              continue;
-            }
-          }
           auto CopyDistance = QueueCopyUseDistances.find(&MO);
           if (CopyDistance != QueueCopyUseDistances.end()) {
             unsigned Distance = CopyDistance->second;
             if (Distance < 1 || Distance > RC->getNumRegs())
               report_fatal_error(
                   "compiler-inserted Local tile copy source exceeds window");
-            MO.setReg(OffsetBase + (Distance - 1));
+            Register Relative = OffsetBase + (Distance - 1);
+            if (isTileReg(RC) && RC != &LinxV5::TILE_ABS_ACCRegClass &&
+                !MO.isKill())
+              Relative = getTileReuseReg(Relative);
+            MO.setReg(Relative);
             continue;
           }
+          auto UseIt = AssembleParentUseDistances.find(&MI);
+          if (&MO != AssembleParentRefs.lookup(&MI))
+            UseIt = AssembleParentUseDistances.end();
+          if (UseIt != AssembleParentUseDistances.end()) {
+            auto DistanceIt = UseIt->second.find(OriginalReg);
+            if (DistanceIt != UseIt->second.end()) {
+              unsigned Distance = DistanceIt->second;
+              assert(Distance >= 1 && Distance <= RC->getNumRegs());
+              // A continuation names the OPEN generation; even LAST must
+              // retain ParentRef rather than consume its payload as data.
+              MO.setReg(getTileReuseReg(OffsetBase + (Distance - 1)));
+              MO.setIsKill(false);
+              continue;
+            }
+          }
+          if (&MO == AssembleParentRefs.lookup(&MI))
+            report_fatal_error(
+                "B.ASSEMBLE ParentRef lacks a solved INIT distance");
+          auto OrdinaryUseIt = AssembleOrdinaryUseDistances.find(&MI);
+          if (OrdinaryUseIt != AssembleOrdinaryUseDistances.end()) {
+            auto DistanceIt = OrdinaryUseIt->second.find(OriginalReg);
+            if (DistanceIt != OrdinaryUseIt->second.end()) {
+              unsigned Distance = DistanceIt->second;
+              assert(Distance >= 1 && Distance <= RC->getNumRegs());
+              Register Relative = OffsetBase + (Distance - 1);
+              if (isTileReg(RC) && RC != &LinxV5::TILE_ABS_ACCRegClass &&
+                  !MO.isKill())
+                Relative = getTileReuseReg(Relative);
+              MO.setReg(Relative);
+              continue;
+            }
+          }
           TRegIndexState::iterator Reaching = TRegIdx.end();
-          if (EnableGenericElement && isTileReg(RC)) {
+          if (UseDescriptorQueueIdentities && isTileReg(RC)) {
             auto Identity = RewriteTRIdentities.find(&MO);
             if (Identity == RewriteTRIdentities.end())
               report_fatal_error(
@@ -5567,17 +4326,11 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(
             Reaching = findLatestRegister(TRegIdx, MO.getReg());
           }
           if (Reaching == TRegIdx.end()) {
-            if (EnableGenericElement && isTileReg(RC))
+            if (UseDescriptorQueueIdentities && isTileReg(RC))
               report_fatal_error(
                   "Local tile use lacks one certified canonical source");
-            // After coalescer, some tile vregs may be used without a prior
-            // def in this block's tracked TRegIdx (e.g. live-in from a
-            // block we couldn't pick a pred for). Ordinary uses retain their
-            // absolute register.  OPEN assembly parents are never allowed to
-            // fall back: their use must have a solved reaching-INIT distance.
-            if (&MO == getAssembleParentRefOperand(MI))
-              report_fatal_error(
-                  "OPEN B.ASSEMBLE parent use lacks solved relative distance");
+            // Legacy ordinary live-ins without a selected predecessor can
+            // retain their physical register.
             continue;
           }
           int64_t Index = CurIdx - Reaching->second;
@@ -5597,11 +4350,6 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(
     }
 
     for (auto *Def : TRDefs) {
-      if (isTileReg(RC) && isAssembleParentDefinition(MI, *Def)) {
-        Def->setReg(Out);
-        ++CurIdx;
-        continue;
-      }
       if (isTileReg(RC) && QueueDeadPublicationDefs.count(Def)) {
         LLVM_DEBUG(dbgs() << "   publish dead queue hole at " << CurIdx
                           << "\n");
@@ -5610,7 +4358,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(
         continue;
       }
       LinxRegOp Identity(Def->getReg(), LinxV5::SIMT_REG_SIZE_D);
-      if (EnableGenericElement && isTileReg(RC)) {
+      if (UseDescriptorQueueIdentities && isTileReg(RC)) {
         auto TileIdentity = RewriteTRIdentities.find(Def);
         if (TileIdentity == RewriteTRIdentities.end())
           report_fatal_error(

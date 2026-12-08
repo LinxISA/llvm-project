@@ -1078,7 +1078,8 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
     return false;
   };
 
-  auto matchesForm = [&](const TileMacroFormDesc &Form) {
+  auto matchesForm = [&](const TileMacroFormDesc &Form,
+                         bool AllowAdjacentIOTCompaction) {
     if (!Form.CanonicalWithoutRuntimeState)
       return false;
     const TileMacroConfigDesc *HeaderConfig = targetConfig(
@@ -1425,7 +1426,8 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
         // CodeGen may compact adjacent source/source/destination schema roles
         // into one B.IOT. Validate the complete adjacent role set against that
         // record instead of requiring one physical B.IOT per catalog command.
-        for (unsigned Next = C + 1; Next != Form.NumCommands; ++Next) {
+        for (unsigned Next = C + 1;
+             AllowAdjacentIOTCompaction && Next != Form.NumCommands; ++Next) {
           const auto &Adjacent =
               TileMacroCommands[Form.FirstCommand + Next];
           if (IndexedRange || Adjacent.Kind != TileMacroCommandKind::IOT)
@@ -1490,7 +1492,8 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
           // An emitted encoding names an exact physical grouping. In
           // particular, a packed parent binder must not also match its
           // split variant merely because their source counts add up.
-          if ((Form.Encoding || StringRef(Operation->Mnemonic) == "TMATMUL") &&
+          if ((!AllowAdjacentIOTCompaction || Form.Encoding ||
+               StringRef(Operation->Mnemonic) == "TMATMUL") &&
               (Actual.Sources != MaxSources ||
                Actual.Destination != AllowsDestination))
             return false;
@@ -1680,15 +1683,33 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
 
   const TileMacroFormDesc *MatchedForm = nullptr;
   unsigned FormIndex = 0;
-  for (unsigned I = 0; I != Operation->NumForms; ++I) {
-    unsigned CandidateIndex = Operation->FirstForm + I;
-    if (NonCanonicalBoundary || !matchesForm(TileMacroForms[CandidateIndex]))
-      continue;
-    if (MatchedForm) {
-      return false;
+  bool UsedAdjacentIOTCompaction = false;
+  // Prefer an explicit Encoding alternative with the exact physical grouping,
+  // then the default form's exact grouping. An emitted matrix alternative can
+  // share a grouping with the generic default form but names its transport
+  // roles explicitly. Only try legacy adjacent-role compaction when neither
+  // exact interpretation applies. Ambiguity within a priority remains an error.
+  for (unsigned Pass = 0; Pass != 3; ++Pass) {
+    const bool AllowAdjacentIOTCompaction = Pass == 2;
+    MatchedForm = nullptr;
+    for (unsigned I = 0; I != Operation->NumForms; ++I) {
+      unsigned CandidateIndex = Operation->FirstForm + I;
+      const auto &Candidate = TileMacroForms[CandidateIndex];
+      if ((Pass == 0 && !Candidate.Encoding) ||
+          (Pass == 1 && Candidate.Encoding))
+        continue;
+      if (NonCanonicalBoundary ||
+          !matchesForm(Candidate, AllowAdjacentIOTCompaction))
+        continue;
+      if (MatchedForm)
+        return false;
+      MatchedForm = &TileMacroForms[CandidateIndex];
+      FormIndex = CandidateIndex;
     }
-    MatchedForm = &TileMacroForms[CandidateIndex];
-    FormIndex = CandidateIndex;
+    if (MatchedForm) {
+      UsedAdjacentIOTCompaction = AllowAdjacentIOTCompaction;
+      break;
+    }
   }
   if (!MatchedForm)
     return false;
@@ -1697,6 +1718,7 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
   MI.addOperand(MCOperand::createImm(FormIndex));
   MI.addOperand(MCOperand::createImm(DataType));
   MI.addOperand(MCOperand::createImm(Commands.size()));
+  MI.addOperand(MCOperand::createImm(UsedAdjacentIOTCompaction));
   for (const MCInst &Command : Commands) {
     MI.addOperand(MCOperand::createImm(Command.getOpcode()));
     MI.addOperand(MCOperand::createImm(Command.getNumOperands()));

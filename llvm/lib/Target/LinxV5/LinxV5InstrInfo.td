@@ -34,13 +34,6 @@ def linxv5_mcall   : SDNode<"LinxV5ISD::MCALL", SDT_LinxV5Call, [SDNPHasChain, S
 //       (4)Tile Element Type-A, (5)Tile Element Type-B, (6)Tile Output Size
 //       (7)TileSrc0, (8)TileSrc1, (9)....
 def linxv5_blk_matmul   : SDNode<"LinxV5ISD::BLK_MATMUL", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_blk_matmul_masked : SDNode<"LinxV5ISD::BLK_MATMUL_MASKED", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_tadd_masked : SDNode<"LinxV5ISD::EW_TADD_MASKED", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_tsub_masked : SDNode<"LinxV5ISD::EW_TSUB_MASKED", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_tbinary_gpr_masked : SDNode<"LinxV5ISD::EW_TBINARY_GPR_MASKED", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_tcmp : SDNode<"LinxV5ISD::EW_TCMP", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_tsel : SDNode<"LinxV5ISD::EW_TSEL", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
-def linxv5_ew_texpands : SDNode<"LinxV5ISD::EW_TEXPANDS", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
 def linxv5_blk_matmul_ac   : SDNode<"LinxV5ISD::BLK_MATMUL_AC", SDT_LinxV5Call, [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
 
 // Format of Template Block MX Instruction:
@@ -3772,11 +3765,13 @@ def PseudoTReload : PseudoMCalllImpl<(outs TILE_DstWithArrow:$DstTile), (ins GPR
   let mayLoad = 1;
 }
 
+// Optional trailing PredicateBasisType and PEMask retain a PredicateCell
+// descriptor until frame-index elimination expands its numeric transport.
 def PseudoTSpillDesc : PseudoMCalllImpl<(outs),
     (ins TILE_Src_Reg:$SrcTile, GPRSrc:$SrcR,
          uimm17:$ValidCol, uimm17:$ValidRow, uimm17:$PhysicalCol,
          BstartDataType:$DataType, BArgFormat:$Layout,
-         TileSizeWithBracket:$TileSize)> {
+         TileSizeWithBracket:$TileSize, variable_ops)> {
   let isCodeGenOnly = 1;
   let mayStore = 1;
 }
@@ -3784,7 +3779,7 @@ def PseudoTSpillDesc : PseudoMCalllImpl<(outs),
 def PseudoTReloadDesc : PseudoMCalllImpl<(outs TILE_DstWithArrow:$DstTile),
     (ins GPRSrc:$SrcR, uimm17:$ValidCol, uimm17:$ValidRow,
          uimm17:$PhysicalCol, BstartDataType:$DataType, BArgFormat:$Layout,
-         TileSizeWithBracket:$TileSize)> {
+         TileSizeWithBracket:$TileSize, variable_ops)> {
   let isCodeGenOnly = 1;
   let mayLoad = 1;
 }
@@ -3797,6 +3792,7 @@ class PseudoMTClImpl<dag outs, dag ins> : PseudoTileOplImpl<outs, ins> {
 def PseudoTLOAD_noDsrc_noDdst : PseudoMTClImpl<(outs TILE_DstWithArrow:$DstTile),
   (ins GPRPlusImm:$RegM, PlusImm17:$immM, GPRPlusImm:$RegN, PlusImm17:$immN, GPRPlusImm:$RegK, PlusImm17:$immK, BstartDataType:$DataType,
   TileSizeWithBracket:$TileSize, BArgFormat:$Layout, PadValue:$PadValue, GPRList:$List)> {
+    let mayLoad = 1;
     let AsmString = "TLOAD.$Layout\t<LB0: $RegM$immM, LB1: $RegN$immN, LB2: $RegK$immK, ${DataType}, ${PadValue}>" #"\t[$List], $DstTile$TileSize";
 }
 
@@ -3924,15 +3920,6 @@ def PseudoMSCATTER_ADD_SizeI : PseudoMTClImpl<(outs),
   let AsmString = "MSCATTER.ADD\t<LB0: $RegM$immM, LB1: $RegN$immN, ${DataType}>\t$SrcTile, $OffsetTile, [$List]";
 }
 
-let isCodeGenOnly = 1 in
-def PseudoMSCATTER_ADD_Predicate : PseudoMTClImpl<(outs),
-  (ins TILE_Src_Reg:$Value, TILE_Src_Reg:$Offsets,
-       PRED_TILE_Src_Reg:$Predicate, GPRSrc:$Base,
-       uimm16:$Rows, uimm16:$Columns, uimm16:$PhysicalColumns,
-       BstartDataType:$DataType, BArgFormat:$Layout, uimm1:$PredInv)> {
-  let mayLoad = 1;
-  let mayStore = 1;
-}
 
 // Cube Call
 class PseudoCCallImpl<dag outs, dag ins> : PseudoTileOplImpl<outs, ins> {
@@ -3993,19 +3980,6 @@ class PseudoTEPL_TBinary_Base :
 
 def PseudoTBinary_SizeI : PseudoTEPL_TBinary_Base;
 
-class PseudoTEPL_TBinary_GPR_Masked_Base :
-  PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, BArgFormat:$Layout,
-       TileSizeWithBracket:$TileSize,
-       TILE_Src_Reg:$SrcTile0, TILE_Src_Reg:$SrcTile1,
-       TileOPTEPL:$Selector, GPRSrc:$MaskLow, GPRSrc:$MaskHigh,
-       uimm1:$PredInv, uimm1:$Zero)> {
-  let isCodeGenOnly = 1;
-  let AsmString = "EW.TBINARY.GPR.MASKED\t<Rows: $RegM$immM, Cols: $RegN$immN, ${DataType}>, $SrcTile0, $SrcTile1, $Selector, $DstTile$TileSize";
-}
-def PseudoTBinary_GPR_Masked_SizeI : PseudoTEPL_TBinary_GPR_Masked_Base;
 
 class PseudoTEPL_TLEA_Base :
   PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
@@ -4019,30 +3993,7 @@ class PseudoTEPL_TLEA_Base :
 
 def PseudoTLEA_SizeI : PseudoTEPL_TLEA_Base;
 
-class PseudoTEPL_TNEG_GPR_Masked_Base :
-  PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, BArgFormat:$Layout,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$SrcTile,
-       GPRSrc:$ExecMask)> {
-  let isCodeGenOnly = 1;
-  let AsmString = "TNEG.GPR.MASKED\t<Rows: $RegM$immM, Cols: $RegN$immN, ${DataType}, $Layout>, $SrcTile, $ExecMask, $DstTile$TileSize";
-}
-def PseudoTNEG_GPR_Masked_SizeI : PseudoTEPL_TNEG_GPR_Masked_Base;
 
-class PseudoTEPL_TCVT_GPR_Masked_Base :
-  PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$SrcDataType, BstartDataType:$DstDataType,
-       BArgFormat:$Layout, TileSizeWithBracket:$TileSize,
-       TILE_Src_Reg:$SrcTile, RMode:$RMode, Sat:$Sat,
-       GPRSrc:$MaskLow, GPRSrc:$MaskHigh, uimm1:$PredInv, uimm1:$Zero)> {
-  let isCodeGenOnly = 1;
-  let AsmString = "TCVT.GPR.MASKED\t<Rows: $RegM$immM, Cols: $RegN$immN, ${SrcDataType}, ${DstDataType}, $Layout>, $SrcTile, $MaskLow, $MaskHigh, $DstTile$TileSize";
-}
-def PseudoTCVT_GPR_Masked_SizeI : PseudoTEPL_TCVT_GPR_Masked_Base;
 
 class PseudoTEPL_TCI_Row_Base :
   PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
@@ -4084,29 +4035,7 @@ class PseudoTEPL_TCMP_GPR_Base :
 }
 def PseudoTCMP_GPR : PseudoTEPL_TCMP_GPR_Base;
 
-class PseudoTEPL_TCMPS_GPR_Masked_Base :
-  PseudoTEPLImpl<(outs GPRDstWithOptionalArrow:$ResultMask),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, BArgFormat:$Layout,
-       TILE_Src_Reg:$SrcTile, GPRSrc:$Scalar, CmpMode:$CmpMode,
-       GPRSrc:$ExecMask)> {
-  let isCodeGenOnly = 1;
-  let AsmString = "TCMPS.GPR.MASKED\t<Rows: $RegM$immM, Cols: $RegN$immN, ${DataType}, $Layout, $CmpMode>, $SrcTile, $Scalar, $ExecMask, $ResultMask";
-}
-def PseudoTCMPS_GPR_Masked : PseudoTEPL_TCMPS_GPR_Masked_Base;
 
-class PseudoTEPL_TCMP_GPR_Masked_Base :
-  PseudoTEPLImpl<(outs GPRDstWithOptionalArrow:$ResultMask),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, BArgFormat:$Layout,
-       TILE_Src_Reg:$SrcTile0, TILE_Src_Reg:$SrcTile1, CmpMode:$CmpMode,
-       GPRSrc:$ExecMask)> {
-  let isCodeGenOnly = 1;
-  let AsmString = "TCMP.GPR.MASKED\t<Rows: $RegM$immM, Cols: $RegN$immN, ${DataType}, $Layout, $CmpMode>, $SrcTile0, $SrcTile1, $ExecMask, $ResultMask";
-}
-def PseudoTCMP_GPR_Masked : PseudoTEPL_TCMP_GPR_Masked_Base;
 
 class PseudoTEPL_TCMP_Row_Base :
   PseudoTEPLImpl<(outs PRED_TILE_DstWithArrow:$DstTile),
@@ -4938,79 +4867,3 @@ defm L_CASBP : V5_Atomic_64_TwoDst_Mul<0b0000, "l.casbp">;
 defm L_CASHP : V5_Atomic_64_TwoDst_Mul<0b0001, "l.cashp">;
 defm L_CASWP : V5_Atomic_64_TwoDst_Mul<0b0010, "l.caswp">;
 defm L_CASDP : V5_Atomic_64_TwoDst_Mul<0b0011, "l.casdp">;
-
-// PTO #424 range-bearing counterparts. MinIndex excludes R0 even at zero.
-def PseudoMGATHER_MASK_SizeI_Range : PseudoMTClImpl<(outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM, GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, PadValue:$PadValue,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       PRED_TILE_Src_Reg:$MaskTile, BArgFormat:$Layout,
-       GPRSrc:$Base, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMGATHER_GPR_Masked_SizeI_Range : PseudoMTClImpl<
-  (outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, PadValue:$PadValue, BArgFormat:$Layout,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       GPRSrc:$MaskLow, GPRSrc:$MaskHigh, GPRSrc:$Base,
-       uimm1:$PredInv, uimm1:$Zero, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMSCATTER_MASK_SizeI_Range : PseudoMTClImpl<(outs),
-  (ins TILE_Src_Reg:$SrcTile, GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN, BstartDataType:$DataType,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       PRED_TILE_Src_Reg:$MaskTile,
-       GPRSrc:$Base, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMSCATTER_GPR_Masked_SizeI_Range : PseudoMTClImpl<(outs),
-  (ins TILE_Src_Reg:$SrcTile, GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN, BstartDataType:$DataType,
-       BArgFormat:$Layout, TileSizeWithBracket:$TileSize,
-       TILE_Src_Reg:$OffsetTile, GPRSrc:$MaskLow, GPRSrc:$MaskHigh,
-       GPRSrc:$Base, uimm1:$PredInv, uimm1:$Zero, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMGATHER_ADD_SizeI_Range : PseudoMTClImpl<(outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM, GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, PadValue:$PadValue,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       TILE_Src_Reg:$ValueTile, GPRSrc:$Base, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMGATHER_ADD_Masked_SizeI_Range : PseudoMTClImpl<
-  (outs TILE_DstWithArrow:$DstTile),
-  (ins GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN,
-       BstartDataType:$DataType, PadValue:$PadValue, BArgFormat:$Layout,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       TILE_Src_Reg:$ValueTile, GPRSrc:$MaskLow, GPRSrc:$MaskHigh,
-       GPRSrc:$Base, uimm1:$PredInv, uimm1:$Zero, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMSCATTER_ADD_SizeI_Range : PseudoMTClImpl<(outs),
-  (ins TILE_Src_Reg:$SrcTile, GPRPlusImm:$RegM, PlusImm17:$immM,
-       GPRPlusImm:$RegN, PlusImm17:$immN, BstartDataType:$DataType,
-       TileSizeWithBracket:$TileSize, TILE_Src_Reg:$OffsetTile,
-       GPRSrc:$Base, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-}
-
-def PseudoMSCATTER_ADD_Predicate_Range : PseudoMTClImpl<(outs),
-  (ins TILE_Src_Reg:$Value, TILE_Src_Reg:$Offsets,
-       PRED_TILE_Src_Reg:$Predicate, GPRSrc:$Base,
-       uimm16:$Rows, uimm16:$Columns, uimm16:$PhysicalColumns,
-       BstartDataType:$DataType, BArgFormat:$Layout, uimm1:$PredInv, GRNoR0:$MinIndex, GPRSrc:$MaxIndex)> {
-  let isCodeGenOnly = 1;
-  let mayLoad = 1;
-  let mayStore = 1;
-}
