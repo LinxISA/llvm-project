@@ -85,6 +85,69 @@ def extend_model(model):
                 f["encoding"] = "E" + str(len(op["forms"]))
                 op["forms"].append(f)
 
+    add_single_scale_transport_forms(model)
+
+
+def add_single_scale_transport_forms(model):
+    """Describe the exact mixed Local/Shared streams emitted without fixpipe.
+
+    These bytes identify transport roles, not the original matrix storage
+    provenance. Keep that distinction in the operand names, as in the existing
+    emitted-shared-acc-tail forms. Append after all existing alternatives so
+    their Encoding IDs remain stable.
+    """
+    for op in model["operations"]:
+        if op["name"] not in {"TMATMUL_MX", "TMATMUL_MX_ACC"}:
+            continue
+        accumulator = op["name"] == "TMATMUL_MX_ACC"
+        for shared_scale in (True, False):
+            f = deepcopy(op["forms"][0])
+            f["id"] += "-single-scale-" + ("shared" if shared_scale else "local")
+            f["encoding"] = "E" + str(len(op["forms"]))
+            for entry in f["configs"]:
+                if entry[0] == "AType":
+                    entry[3] = "MXScaleBOnly" if shared_scale else "MXScaleAOnly"
+                if entry[0] == "PEMask":
+                    entry[3] = "AllPE"
+                # Every supported single-scale stream has a Shared right
+                # operand group and a Local left operand group. PTO permits
+                # transpose controls only on the corresponding Shared primary.
+                if entry[0] == "TransposeA":
+                    entry[3] = "0"
+                if entry[0] in {
+                    "PreMode", "PostMode", "PostScale", "RowMax", "GroupMax",
+                    "RowMaxInit", "FlushToZero", "CScale",
+                }:
+                    entry[3] = "0"
+
+            f["bindings"] = []
+            f["commands"] = []
+            groups = [("IOS", ["SharedMatrix"])]
+            if shared_scale:
+                groups.append(("IOS", ["SharedScale"]))
+                groups.append(("IOT", (["AccTile"] if accumulator else [])
+                               + ["LocalMatrix", "DstTile"]))
+            elif accumulator:
+                groups += [("IOT", ["AccTile", "LocalMatrix"]),
+                           ("IOT", ["LocalScale", "DstTile"])]
+            else:
+                groups.append(("IOT", ["LocalMatrix", "LocalScale", "DstTile"]))
+            for kind, names in groups:
+                members = []
+                for slot, name in enumerate(names):
+                    destination = name == "DstTile"
+                    binding_kind = ("SharedSource" if kind == "IOS" else
+                                    "LocalDestination" if destination else
+                                    "LocalSource")
+                    syntax = "->DstTile<Size>" if destination else name
+                    members.append([len(f["bindings"]), 0])
+                    f["bindings"].append([
+                        name, syntax, binding_kind,
+                        [["Role" + str(slot), None, None, False, 0]],
+                    ])
+                f["commands"].append([kind, len(f["commands"]), members])
+            op["forms"].append(f)
+
 
 def align_normative_catalog(model):
     normative = json.loads(SEED.with_name("pto_0590_catalog.json").read_text())
