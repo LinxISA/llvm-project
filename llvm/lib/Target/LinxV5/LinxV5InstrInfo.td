@@ -3243,43 +3243,6 @@ def SharedTIDWithArrowOp : Operand<i64>, ImmLeaf<i64, [{return isUInt<6>(Imm);}]
   let PrintMethod = "printSharedTIDWithArrow";
   let EncoderMethod = "getImmOpValueSharedTID";
 }
-def SACounterAsmOperand : AsmOperandClass {
-  let Name = "SACounter";
-  let ParserMethod = "parseSACounter";
-  let RenderMethod = "addImmOperands";
-}
-def SACounterOp : Operand<i64>, ImmLeaf<i64, [{ return isUInt<6>(Imm); }]> {
-  let ParserMatchClass = SACounterAsmOperand;
-  let PrintMethod = "printSharedTID";
-  let EncoderMethod = "getImmOpValueSharedTID";
-}
-
-// Shared-TREG synchronization counter lifecycle, in a SYS block.
-class SAInstruction<dag inputs, string name, string operands> :
-    LinxV5Inst<(outs), inputs, name, operands> {
-  let Size = 4;
-  let PE = PET_SYS;
-  let hasSideEffects = 1;
-  let isNotDuplicable = 1;
-  let isConvergent = 1;
-}
-def SA_OPEN : SAInstruction<(ins SACounterOp:$SharedTID, GPRSrc:$SrcL),
-                           "sa.open", "$SharedTID, $SrcL"> {
-  bits<6> SharedTID;
-  bits<5> SrcL;
-  let Inst{31-26} = 0b000010;
-  let Inst{25-20} = SharedTID;
-  let Inst{19-15} = SrcL;
-  let Inst{14-0} = 0x002b;
-}
-def SA_CLOSE : SAInstruction<(ins SACounterOp:$SharedTID),
-                            "sa.close", "$SharedTID"> {
-  bits<6> SharedTID;
-  let Inst{31-26} = 0b000011;
-  let Inst{25-20} = SharedTID;
-  let Inst{19-0} = 0x0002b;
-}
-
 def SharedRegOp : RegisterOperand<Shared_ABS>;
 def SharedSrcRegOp : RegisterOperand<Shared_SRC>;
 class B_IOT_Base<bits<3> Func, dag outs, dag ins, string opcodestr="", string argstr="">

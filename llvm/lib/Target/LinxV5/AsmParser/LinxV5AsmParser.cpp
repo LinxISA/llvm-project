@@ -207,7 +207,6 @@ class LinxV5AsmParser : public MCTargetAsmParser {
   // PTO v0.58 reissue: parse "->S17" destination Shared ID (B.IOS).
   OperandMatchResultTy parseSharedTIDWithArrow(OperandVector &Operands);
   // Parse the absolute Shared counter and legacy TSize operands.
-  OperandMatchResultTy parseSACounter(OperandVector &Operands);
   OperandMatchResultTy parseTSize(OperandVector &Operands);
   OperandMatchResultTy parseGPRWithBracket(OperandVector &Operands);
   OperandMatchResultTy parseGPRPlusImm(OperandVector &Operands);
@@ -577,7 +576,6 @@ public:
   // Shared IDs, SA counters, and TSize are parsed as immediates.
   bool isSharedTID() const { return isImm(); }
   bool isSharedTIDWithArrow() const { return isImm(); }
-  bool isSACounter() const { return isImm(); }
   bool isTSize() const { return isImm(); }
 
   // B.SUBVIEW SubviewSizeCode: raw legal range 1..12 (ADR-0098).
@@ -2693,13 +2691,6 @@ LinxV5AsmParser::parseSharedTID(OperandVector &Operands) {
     return MatchOperand_ParseFail;
   }
   return MatchOperand_Success;
-}
-
-OperandMatchResultTy
-LinxV5AsmParser::parseSACounter(OperandVector &Operands) {
-  if (getLexer().getTok().getString() == "->")
-    return MatchOperand_NoMatch;
-  return parseSharedTIDWithArrow(Operands);
 }
 
 OperandMatchResultTy
