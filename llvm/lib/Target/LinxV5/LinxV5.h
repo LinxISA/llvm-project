@@ -37,18 +37,6 @@ bool LowerLinxV5MachineOperandToMCOperand(const MachineOperand &MO,
                                           const AsmPrinter &AP);
 
 FunctionPass *createLinxV5ISelDag(LinxV5TargetMachine &TM);
-struct LinxV5ScalarShareabilityEarlyPass
-    : PassInfoMixin<LinxV5ScalarShareabilityEarlyPass> {
-  const LinxV5TargetMachine *TM;
-  explicit LinxV5ScalarShareabilityEarlyPass(
-      const LinxV5TargetMachine *TM = nullptr)
-      : TM(TM) {}
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
-FunctionPass *
-createLinxV5ScalarShareabilityPass(const LinxV5TargetMachine *TM = nullptr);
-void initializeLinxV5ScalarShareabilityPass(PassRegistry &);
 FunctionPass *createLinxV5SharedReuseFinalizePass();
 void initializeLinxV5SharedReuseFinalizePass(PassRegistry &);
 
@@ -67,11 +55,6 @@ struct LinxV5TileContractVerifierPass
 
 FunctionPass *createLinxV5TileDefinednessPass();
 void initializeLinxV5TileDefinednessPass(PassRegistry &);
-
-struct LinxV5PrivateObjectPromotionPass
-    : PassInfoMixin<LinxV5PrivateObjectPromotionPass> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-};
 
 // Promote private carrier fields and rewrite marked numeric boundaries into
 // typed layout transports. Early preparation protects M-layout accesses from
