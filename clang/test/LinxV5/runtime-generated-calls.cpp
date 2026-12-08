@@ -1,5 +1,5 @@
-// RUN: %clang_cc1 -triple linx64v5-unknown-linux-musl -mlinx-runtime-intra-abi -fcxx-exceptions -fexceptions -emit-llvm -o - %s | FileCheck %s
-// RUN: %clang --target=linx64v5-unknown-linux-musl -mlinx-runtime-intra-abi -fexceptions -O2 -c %s -o %t.o
+// RUN: %clang_cc1 -triple linx64v5-unknown-linux-musl -fcxx-exceptions -fexceptions -emit-llvm -o - %s | FileCheck %s
+// RUN: %clang --target=linx64v5-unknown-linux-musl -fexceptions -O2 -c %s -o %t.o
 // RUN: %clang_cc1 -triple linx64v5-unknown-linux-musl -fcxx-exceptions -fexceptions -disable-llvm-passes -emit-llvm -o - %s | FileCheck %s --check-prefix=DEFAULT
 
 extern void work();

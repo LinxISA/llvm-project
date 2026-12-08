@@ -1,4 +1,4 @@
-// RUN: %clang -target linx64v5-unknown-linux-musl -mlxbc -mlinx-runtime-intra-abi -fenable-matrix -O2 \
+// RUN: %clang -target linx64v5-unknown-linux-musl -mlxbc -fenable-matrix -O2 \
 // RUN:     -mllvm -enable-all-vector-as-tilereg=true -std=c++20 -D__linx \
 // RUN:     -isystem %S/Inputs -S %s -o - | FileCheck %s
 

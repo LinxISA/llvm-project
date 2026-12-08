@@ -40,8 +40,7 @@ escape and calls do not infer sharing. Shared accesses select IntraCore or
 InterCore on each load/store/atomic builtin or library view operation. There
 is no function-level scope attribute or scope propagation across calls.
 Shared copies and initialization must use explicit scoped operations throughout
-the implementation, including runtime library boundaries. The legacy
-`-mlinx-runtime-intra-abi` flag is accepted as a compatibility no-op.
+the implementation, including runtime library boundaries.
 
 Native Tile carriers retain their fixed IntraCore lowering, including Tile
 transport and spills; ordinary Scalar spills remain Private. SIMT bodies and

@@ -7,6 +7,10 @@
 // The actual runtime must share its descriptor, status and result explicitly.
 #include "../../../compiler-rt/lib/builtins/linx64v5/group_worker.c"
 
+#ifdef PTO_RUNTIME_INTRA
+#error "obsolete runtime function scope macro"
+#endif
+
 // O0-LABEL: define{{.*}} @__linx_group_entry(
 // O0: call i64 @llvm.linx.scalar.load({{.*}}i32 4, i32 1)
 // O0: call i64 @llvm.linx.scalar.load({{.*}}i32 2, i32 1)

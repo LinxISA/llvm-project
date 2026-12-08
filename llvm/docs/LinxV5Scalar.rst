@@ -37,9 +37,7 @@ where required) to preserve dependencies through ordinary optimization.
 
 External functions, indirect calls and runtime helpers use the
 ordinary Private ABI. Shared copies/initialization must use explicit scoped
-interfaces, including across runtime library boundaries. The legacy
-``-mlinx-runtime-intra-abi`` option is accepted for build-script compatibility and has no effect: it no longer injects sharing
-contracts into definitions, external declarations or calls. Libraries that
+interfaces, including across runtime library boundaries. Libraries that
 previously relied on automatic IntraCore conversion must migrate shared
 operations to explicit interfaces and be rebuilt with their callers.
 
