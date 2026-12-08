@@ -30,12 +30,11 @@ bool expandV5TLSU(const MCInst &Inst, MCContext &Ctx,
     Expanded.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                            .addOperand(Inst.getOperand(0))
                            .addOperand(Inst.getOperand(2))
-                           .addOperand(Inst.getOperand(3))
                            .addImm(1)
-                           .addOperand(Inst.getOperand(5)));
+                           .addOperand(Inst.getOperand(4)));
     Expanded.push_back(MCInstBuilder(LinxV5::B_IO)
                            .addReg(LinxV5::R0)
-                           .addOperand(Inst.getOperand(4))
+                           .addOperand(Inst.getOperand(3))
                            .addReg(LinxV5::R0)
                            .addReg(LinxV5::R0));
     normalizeBIOTLifetimeOpcode(Expanded[Expanded.size() - 2]);
@@ -53,24 +52,20 @@ bool expandV5TLSU(const MCInst &Inst, MCContext &Ctx,
     Expanded.push_back(MCInstBuilder(LinxV5::B_IOS)
                            .addImm(MRI.getEncodingValue(
                                Inst.getOperand(0).getReg()))
-                           .addOperand(Inst.getOperand(3))
-                           .addOperand(Inst.getOperand(4)));
+                           .addOperand(Inst.getOperand(3)));
     Expanded.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
-                           .addOperand(Inst.getOperand(3))
                            .addImm(1)
-                           .addOperand(Inst.getOperand(5)));
+                           .addOperand(Inst.getOperand(4)));
   } else {
     MCRegister Reg = Inst.getOperand(3).getReg();
     bool Reuse = Reg >= LinxV5::Shared_S0_RU && Reg <= LinxV5::Shared_S63_RU;
     Expanded.push_back(MCInstBuilder(LinxV5::B_IOS)
                            .addImm(MRI.getEncodingValue(Reg) |
                                    (Reuse ? 0u : 0x40u))
-                           .addOperand(Inst.getOperand(4))
                            .addImm(0));
     Expanded.push_back(MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                            .addOperand(Inst.getOperand(0))
                            .addOperand(Inst.getOperand(4))
-                           .addOperand(Inst.getOperand(5))
                            .addImm(1));
   }
   for (MCInst &Command : Expanded)
@@ -90,8 +85,8 @@ static bool isTileReuseReg(MCRegister Reg) {
 }
 
 void normalizeBIOTLifetimeOpcode(MCInst &Inst) {
-  unsigned Src0 = 0;
-  unsigned Src1 = 0;
+  unsigned Src0 = -1;
+  unsigned Src1 = -1;
   bool HasOneSource = false;
   bool HasDst = false;
 
@@ -102,27 +97,27 @@ void normalizeBIOTLifetimeOpcode(MCInst &Inst) {
   case LinxV5::B_IOT_OneSrc_Dst_Reuse:
     HasOneSource = true;
     HasDst = true;
-    Src0 = 4;
+    Src0 = 3;
     break;
   case LinxV5::B_IOT_OneSrc_NoDst:
   case LinxV5::B_IOT_OneSrc_NoDst_Reuse:
     HasOneSource = true;
-    Src0 = 2;
+    Src0 = 1;
     break;
   case LinxV5::B_IOT_TwoSrc_Dst:
   case LinxV5::B_IOT_TwoSrc_Dst_Reuse0:
   case LinxV5::B_IOT_TwoSrc_Dst_Reuse1:
   case LinxV5::B_IOT_TwoSrc_Dst_ReuseBoth:
     HasDst = true;
-    Src0 = 4;
-    Src1 = 5;
+    Src0 = 3;
+    Src1 = 4;
     break;
   case LinxV5::B_IOT_TwoSrc_NoDst:
   case LinxV5::B_IOT_TwoSrc_NoDst_Reuse0:
   case LinxV5::B_IOT_TwoSrc_NoDst_Reuse1:
   case LinxV5::B_IOT_TwoSrc_NoDst_ReuseBoth:
-    Src0 = 2;
-    Src1 = 3;
+    Src0 = 1;
+    Src1 = 2;
     break;
   }
 
@@ -342,10 +337,9 @@ void getPseudoCallBIOTBySrcDstNum(llvm::SmallVector<MCInst> &McVec,
 
   if (TileDstNum == 0 && TileSrcNum == 0) {
     if (CallReader.HasS())
-      // v5 B_IOT_NoSrc_Dst: (outs DstTile), (ins PE_MASK, TSize, Last)
+      // v5 B_IOT_NoSrc_Dst: (outs DstTile), (ins TSize, Last)
       McVec.push_back(MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                           .addOperand(CallReader.getS())              // DstTile (OUT)
-                          .addOperand(MCOperand::createImm(0b1111))  // PE_MASK=all
                           .addOperand(CallReader.getStackSize())      // TSize
                           .addOperand(MCOperand::createImm(1)));     // Last
     return;
@@ -368,10 +362,9 @@ void getPseudoCallBIOTBySrcDstNum(llvm::SmallVector<MCInst> &McVec,
   unsigned dstIdx = 0;
 
   if (CallReader.HasS())
-    // v5 B_IOT_NoSrc_Dst: (outs DstTile), (ins PE_MASK, TSize, Last)
+    // v5 B_IOT_NoSrc_Dst: (outs DstTile), (ins TSize, Last)
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                         .addOperand(CallReader.getS())              // DstTile (OUT)
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK=all
                         .addOperand(CallReader.getStackSize())      // TSize
                         .addOperand(MCOperand::createImm(0)));     // Last (not last)
 
@@ -389,8 +382,6 @@ void getPseudoCallBIOTBySrcDstNum(llvm::SmallVector<MCInst> &McVec,
     if (hasDst)
       builder.addOperand(CallReader.getTileDst(dstIdx));
 
-    // PE_MASK initialized to all-1 (1111) for all PEs.
-    builder.addOperand(MCOperand::createImm(0b1111));  // PE_MASK=all
 
     if (hasDst) {
       builder.addOperand(CallReader.getTileSize(dstIdx));  // TSize
@@ -477,7 +468,6 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
   case LinxV5::PseudoTGEMV_SizeI:
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                         .addOperand(Inst.getOperand(0))             // DstTile
-                        .addOperand(MCOperand::createImm(0b1111))   // PE_MASK
                         .addOperand(Inst.getOperand(9))             // TSize
                         .addOperand(MCOperand::createImm(1))        // Last=1
                         .addOperand(Inst.getOperand(10))            // SrcTile0 (A)
@@ -490,7 +480,6 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
     //   Op0=DstTile(def), Op9=TileSize, Op10=SrcTile0(A), Op11=SharedTID.
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                         .addOperand(Inst.getOperand(0))             // DstTile
-                        .addOperand(MCOperand::createImm(0b1111))   // PE_MASK (fixed)
                         .addOperand(Inst.getOperand(9))             // TSize
                         .addOperand(MCOperand::createImm(1))        // Last=1
                         .addOperand(Inst.getOperand(10)));          // SrcTile0 (A)
@@ -498,25 +487,22 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
   case LinxV5::PseudoMAMULBAC_SizeI:
   case LinxV5::PseudoMAMULBACC_SizeI:
     if (Inst.getOpcode() == LinxV5::PseudoMAMULBAC_SizeI) {
-      // v5: B_IOT_TwoSrc_Dst(PE_MASK, TSize, Last, SrcTile0, SrcTile1, DstTile)
+      // v5: B_IOT_TwoSrc_Dst(TSize, Last, SrcTile0, SrcTile1, DstTile)
       McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                           .addOperand(Inst.getOperand(0))  // DstTile
-                          .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                           .addOperand(Inst.getOperand(9))            // TSize
                           .addOperand(MCOperand::createImm(0))       // Last=0
                           .addOperand(Inst.getOperand(10))            // SrcTile0
                           .addOperand(Inst.getOperand(11)));  // SrcTile1
-      // v5: B_IOT_OneSrc_NoDst(PE_MASK, Last, SrcTile0)
+      // v5: B_IOT_OneSrc_NoDst(Last, SrcTile0)
       McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
-                          .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                           .addOperand(MCOperand::createImm(1))       // Last=1
                           .addOperand(Inst.getOperand(12)));         // SrcTile0
       break;
     }
-    // v5: B_IOT_TwoSrc_Dst(PE_MASK, TSize, Last, SrcTile0, SrcTile1, DstTile)
+    // v5: B_IOT_TwoSrc_Dst(TSize, Last, SrcTile0, SrcTile1, DstTile)
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                         .addOperand(Inst.getOperand(0))  // DstTile
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(Inst.getOperand(9))            // TSize
                         .addOperand(MCOperand::createImm(1))       // Last=1
                         .addOperand(Inst.getOperand(10))            // SrcTile0
@@ -529,13 +515,11 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
     // final source packet.
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                         .addOperand(Inst.getOperand(0))
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(Inst.getOperand(9))
                         .addOperand(MCOperand::createImm(0))
                         .addOperand(Inst.getOperand(10))
                         .addOperand(Inst.getOperand(11)));
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(MCOperand::createImm(1))
                         .addOperand(Inst.getOperand(12)));
     break;
@@ -543,36 +527,31 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
   case LinxV5::PseudoMAMULBMXAC_SizeI:
   case LinxV5::PseudoMAMULBMXACC_SizeI:
     if (Inst.getOpcode() == LinxV5::PseudoMAMULBMXAC_SizeI) {
-      // v5: B_IOT_TwoSrc_NoDst(PE_MASK, Last, SrcTile0, SrcTile1)
+      // v5: B_IOT_TwoSrc_NoDst(Last, SrcTile0, SrcTile1)
       McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                          .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                           .addOperand(MCOperand::createImm(0))       // Last=0
                           .addOperand(Inst.getOperand(10))          // SrcTile0
                           .addOperand(Inst.getOperand(11)));        // SrcTile1
       McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                          .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                           .addOperand(MCOperand::createImm(0))       // Last=0
                           .addOperand(Inst.getOperand(12))          // SrcTile0
                           .addOperand(Inst.getOperand(13)));        // SrcTile1
-      // v5: B_IOT_OneSrc_Dst(PE_MASK, TSize, Last, SrcTile0, DstTile)
+      // v5: B_IOT_OneSrc_Dst(TSize, Last, SrcTile0, DstTile)
       McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                           .addOperand(Inst.getOperand(0))   // DstTile
-                          .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                           .addOperand(Inst.getOperand(9))            // TSize
                           .addOperand(MCOperand::createImm(1))       // Last=1
                           .addOperand(Inst.getOperand(14))); // SrcTile0
       break;
     }
-    // v5: B_IOT_TwoSrc_NoDst(PE_MASK, Last, SrcTile0, SrcTile1)
+    // v5: B_IOT_TwoSrc_NoDst(Last, SrcTile0, SrcTile1)
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(MCOperand::createImm(0))       // Last=0
                         .addOperand(Inst.getOperand(10))          // SrcTile0
                         .addOperand(Inst.getOperand(11)));        // SrcTile1
-    // v5: B_IOT_TwoSrc_Dst(PE_MASK, TSize, Last, SrcTile0, SrcTile1, DstTile)
+    // v5: B_IOT_TwoSrc_Dst(TSize, Last, SrcTile0, SrcTile1, DstTile)
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                         .addOperand(Inst.getOperand(0))   // DstTile
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(Inst.getOperand(9))            // TSize
                         .addOperand(MCOperand::createImm(1))       // Last=1
                         .addOperand(Inst.getOperand(12))            // SrcTile0
@@ -580,13 +559,11 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
     break;
   case LinxV5::PseudoTGEMVMX_SizeI:
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(MCOperand::createImm(0))
                         .addOperand(Inst.getOperand(10))
                         .addOperand(Inst.getOperand(11)));
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                         .addOperand(Inst.getOperand(0))
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(Inst.getOperand(9))
                         .addOperand(MCOperand::createImm(1))
                         .addOperand(Inst.getOperand(12))
@@ -595,18 +572,15 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
   case LinxV5::PseudoTGEMVMX_BIAS_SizeI:
   case LinxV5::PseudoTGEMVMX_ACC_SizeI:
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(MCOperand::createImm(0))
                         .addOperand(Inst.getOperand(10))
                         .addOperand(Inst.getOperand(11)));
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(MCOperand::createImm(0))
                         .addOperand(Inst.getOperand(12))
                         .addOperand(Inst.getOperand(13)));
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                         .addOperand(Inst.getOperand(0))
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(Inst.getOperand(9))
                         .addOperand(MCOperand::createImm(1))
                         .addOperand(Inst.getOperand(14)));
@@ -615,53 +589,41 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
   case LinxV5::PseudoMAMULBMXBAC_SizeI:
   case LinxV5::PseudoMAMULBMXBACC_SizeI:
     if (Inst.getOpcode() == LinxV5::PseudoMAMULBMXBAC_SizeI) {
-      // v5: B_IOT_TwoSrc_NoDst(PE_MASK, Last, SrcTile0, SrcTile1)
+      // v5: B_IOT_TwoSrc_NoDst(Last, SrcTile0, SrcTile1)
       McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                          .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                           .addOperand(MCOperand::createImm(0))       // Last=0
                           .addOperand(Inst.getOperand(10))          // SrcTile0
                           .addOperand(Inst.getOperand(11)));        // SrcTile1
-      // v5: B_IOT_TwoSrc_Dst(PE_MASK, TSize, Last, SrcTile0, SrcTile1, DstTile)
+      // v5: B_IOT_TwoSrc_Dst(TSize, Last, SrcTile0, SrcTile1, DstTile)
       McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                           .addOperand(Inst.getOperand(0))   // DstTile
-                          .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                           .addOperand(Inst.getOperand(9))            // TSize
                           .addOperand(MCOperand::createImm(1))       // Last=1
                           .addOperand(Inst.getOperand(12))            // SrcTile0
                           .addOperand(Inst.getOperand(13)));  // SrcTile1
       break;
     }
-    // v5: B_IOT_TwoSrc_NoDst(PE_MASK, Last, SrcTile0, SrcTile1)
+    // v5: B_IOT_TwoSrc_NoDst(Last, SrcTile0, SrcTile1)
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(MCOperand::createImm(0))       // Last=0
                         .addOperand(Inst.getOperand(10))          // SrcTile0
                         .addOperand(Inst.getOperand(11)));        // SrcTile1
-    // v5: B_IOT_OneSrc_Dst(PE_MASK, TSize, Last, SrcTile0, DstTile)
+    // v5: B_IOT_OneSrc_Dst(TSize, Last, SrcTile0, DstTile)
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                         .addOperand(Inst.getOperand(0))   // DstTile
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(Inst.getOperand(9))            // TSize
                         .addOperand(MCOperand::createImm(1))       // Last=1
                         .addOperand(Inst.getOperand(12)));  // SrcTile0
     break;
-    // v5: NoSrc_Dst(PE_MASK, TSize, Last)
-    McVec.push_back(MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
-                        .addOperand(Inst.getOperand(7))             // TSize
-                        .addOperand(MCOperand::createImm(1)));     // Last
-    break;
   case LinxV5::PseudoESAVE:
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                         .addOperand(Inst.getOperand(0))            // DstTile
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(Inst.getOperand(1))            // TSize(StackSize)
                         .addOperand(MCOperand::createImm(1)));     // Last
     break;
   case LinxV5::PseudoERCOV:
-    // v5: OneSrc_NoDst(PE_MASK, Last, SrcTile0)
+    // v5: OneSrc_NoDst(Last, SrcTile0)
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(MCOperand::createImm(1))       // Last
                         .addOperand(Inst.getOperand(0)));          // SrcTile0
     break;
@@ -672,25 +634,22 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
     // memory access for this clock-hand placeholder.
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                         .addOperand(Inst.getOperand(0))            // DstTile
-                        .addOperand(MCOperand::createImm(0))       // PE_MASK
                         .addOperand(Inst.getOperand(1))            // TSize
                         .addOperand(MCOperand::createImm(1)));     // Last
     break;
   case LinxV5::PseudoTMOV_SizeI:
-    // v5: OneSrc_Dst(PE_MASK, TSize, Last, SrcTile0, DstTile)
+    // v5: OneSrc_Dst(TSize, Last, SrcTile0, DstTile)
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                         .addOperand(Inst.getOperand(0))  // DstTile
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(Inst.getOperand(8))            // TSize
                         .addOperand(MCOperand::createImm(1))       // Last
                         .addOperand(Inst.getOperand(9)));  // SrcTile0
     break;
   case LinxV5::PseudoTCOPY: {
-    // v5: OneSrc_Dst(PE_MASK, TSize, Last, SrcTile0, DstTile)
+    // v5: OneSrc_Dst(TSize, Last, SrcTile0, DstTile)
     // PseudoTCOPY operands: [0]=DstTile(def), [1]=TileSize(imm), [2]=SrcTile.
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                         .addOperand(Inst.getOperand(0))  // DstTile
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(Inst.getOperand(1))            // TSize
                         .addOperand(MCOperand::createImm(1))       // Last
                         .addOperand(Inst.getOperand(2)));  // SrcTile0
@@ -700,9 +659,8 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
   case LinxV5::PseudoTSTORE_noDsrc_Ddst:
   case LinxV5::PseudoTSTORE_Dsrc_noDdst:
   case LinxV5::PseudoTSTORE_Dsrc_Ddst:
-    // v5: OneSrc_NoDst(PE_MASK, Last, SrcTile0)
+    // v5: OneSrc_NoDst(Last, SrcTile0)
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(MCOperand::createImm(1))       // Last
                         .addOperand(Inst.getOperand(0)));          // SrcTile0
     break;
@@ -713,14 +671,12 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
   case LinxV5::PseudoTLOAD_Dsrc_Ddst:
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                         .addOperand(Inst.getOperand(0))            // DstTile
-                        .addOperand(MCOperand::createImm(0b1111))  // PE_MASK
                         .addOperand(Inst.getOperand(8))            // TSize
                         .addOperand(MCOperand::createImm(1)));     // Last
     break;
   case LinxV5::PseudoMGATHER_MASK_SizeI:
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                         .addOperand(Inst.getOperand(0))
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(Inst.getOperand(7))
                         .addOperand(MCOperand::createImm(1))
                         .addOperand(Inst.getOperand(8))
@@ -729,7 +685,6 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
   case LinxV5::PseudoMGATHER_ADD_SizeI:
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                         .addOperand(Inst.getOperand(0))
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(Inst.getOperand(7))
                         .addOperand(MCOperand::createImm(1))
                         .addOperand(Inst.getOperand(8))
@@ -737,19 +692,16 @@ llvm::SmallVector<MCInst> getBIOTFromInst(MCInst Inst, const MCInstrInfo &MII) {
     break;
   case LinxV5::PseudoMSCATTER_ADD_SizeI:
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(MCOperand::createImm(1))
                         .addOperand(Inst.getOperand(0))
                         .addOperand(Inst.getOperand(7)));
     break;
   case LinxV5::PseudoMSCATTER_MASK_SizeI:
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(MCOperand::createImm(0))
                         .addOperand(Inst.getOperand(0))
                         .addOperand(Inst.getOperand(7)));
     McVec.push_back(MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
-                        .addOperand(MCOperand::createImm(0b1111))
                         .addOperand(MCOperand::createImm(1))
                         .addOperand(Inst.getOperand(8)));
     break;

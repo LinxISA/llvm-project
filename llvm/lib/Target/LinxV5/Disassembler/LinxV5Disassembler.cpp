@@ -394,11 +394,6 @@ static DecodeStatus decodeUImmOperandAndPlus1(MCInst &Inst, uint64_t Imm,
   return MCDisassembler::Success;
 }
 
-// Extract bits v[begin:end], where range is inclusive, and begin must be < 63.
-static uint32_t extractBits(uint64_t v, uint32_t begin, uint32_t end) {
-  return (v & ((1ULL << (begin + 1)) - 1)) >> end;
-}
-
 template <unsigned N>
 static DecodeStatus decodeUImmOperand(MCInst &Inst, uint64_t Imm,
                                       int64_t Address,
@@ -555,18 +550,6 @@ static DecodeStatus decodeWriterSizeCode(MCInst &Inst, const InsnType &insn,
   return MCDisassembler::Success;
 }
 
-// PEMode operand decoder: receives the already-extracted 3-bit mode value
-// (fieldFromInstruction(insn, 9, 3) in the generated table) and expands it
-// back to the 4-bit semantic mask that the printer renders as mask=NNNN.
-template <typename InsnType>
-static DecodeStatus decodePEMode(MCInst &Inst, const InsnType &insn,
-                                 int64_t Address,
-                                 const MCDisassembler *Decoder) {
-  uint64_t Mode = static_cast<uint64_t>(insn) & 0x7;
-  Inst.addOperand(MCOperand::createImm(LinxV5PEMode::maskForMode(Mode)));
-  return MCDisassembler::Success;
-}
-
 #include "LinxV5GenDisassemblerTables.inc"
 
 enum DecoderNS {
@@ -576,16 +559,10 @@ enum DecoderNS {
   Last = FP,
 };
 
-static bool isShareSpace(ArrayRef<uint8_t> Bytes) {
-  if ((Bytes[0] & 0x7) == 0x3 || (Bytes[0] & 0x7) == 0x5)
-    return true;
-  return false;
-}
-
 static DecodeStatus decodeBIOTLifetimeEncoding(MCInst &MI, uint32_t Insn,
                                                uint64_t Address,
                                                const MCDisassembler *Decoder) {
-  if ((Insn & 0x7f) != 0x13)
+  if ((Insn & 0xe7f) != 0x13)
     return MCDisassembler::Fail;
 
   unsigned Func = fieldFromInstruction(Insn, 12, 3);
@@ -625,9 +602,6 @@ static DecodeStatus decodeBIOTLifetimeEncoding(MCInst &MI, uint32_t Insn,
   // PEMode, the destination SizeCode, the last flag, and the sources.
   if (HasDst && DecodeTILE_DSTRegisterClass(MI, DstTile, Address, Decoder) ==
                     MCDisassembler::Fail)
-    return MCDisassembler::Fail;
-  if (decodePEMode(MI, fieldFromInstruction(Insn, 9, 3), Address, Decoder) ==
-      MCDisassembler::Fail)
     return MCDisassembler::Fail;
   if (HasDst &&
       decodeBIOTDstSizeCode(MI, SizeCode, Address, Decoder) ==
@@ -958,22 +932,19 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
   struct IOTShape {
     unsigned Sources = 0;
     bool Destination = false;
-    unsigned Mask = 0;
     bool Last = false;
   };
   auto decodeIOTShape = [&](const MCInst &Inst, IOTShape &Shape) {
     switch (Inst.getOpcode()) {
     case LinxV5::B_IOT_NoSrc_Dst:
       Shape.Destination = true;
-      Shape.Mask = Inst.getOperand(1).getImm();
-      Shape.Last = Inst.getOperand(3).getImm();
+      Shape.Last = Inst.getOperand(2).getImm();
       return true;
     case LinxV5::B_IOT_OneSrc_Dst:
     case LinxV5::B_IOT_OneSrc_Dst_Reuse:
       Shape.Sources = 1;
       Shape.Destination = true;
-      Shape.Mask = Inst.getOperand(1).getImm();
-      Shape.Last = Inst.getOperand(3).getImm();
+      Shape.Last = Inst.getOperand(2).getImm();
       return true;
     case LinxV5::B_IOT_TwoSrc_Dst:
     case LinxV5::B_IOT_TwoSrc_Dst_Reuse0:
@@ -981,22 +952,19 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
     case LinxV5::B_IOT_TwoSrc_Dst_ReuseBoth:
       Shape.Sources = 2;
       Shape.Destination = true;
-      Shape.Mask = Inst.getOperand(1).getImm();
-      Shape.Last = Inst.getOperand(3).getImm();
+      Shape.Last = Inst.getOperand(2).getImm();
       return true;
     case LinxV5::B_IOT_OneSrc_NoDst:
     case LinxV5::B_IOT_OneSrc_NoDst_Reuse:
       Shape.Sources = 1;
-      Shape.Mask = Inst.getOperand(0).getImm();
-      Shape.Last = Inst.getOperand(1).getImm();
+      Shape.Last = Inst.getOperand(0).getImm();
       return true;
     case LinxV5::B_IOT_TwoSrc_NoDst:
     case LinxV5::B_IOT_TwoSrc_NoDst_Reuse0:
     case LinxV5::B_IOT_TwoSrc_NoDst_Reuse1:
     case LinxV5::B_IOT_TwoSrc_NoDst_ReuseBoth:
       Shape.Sources = 2;
-      Shape.Mask = Inst.getOperand(0).getImm();
-      Shape.Last = Inst.getOperand(1).getImm();
+      Shape.Last = Inst.getOperand(0).getImm();
       return true;
     default:
       return false;
@@ -1402,8 +1370,6 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
     };
 
     SmallVector<unsigned, 16> IOTPositions;
-    bool SawMask = false;
-    unsigned CommonMask = 0;
     for (unsigned C = 0; C != Form.NumCommands; ++C) {
       const auto &Expected = TileMacroCommands[Form.FirstCommand + C];
       SmallVector<unsigned, 8> Members;
@@ -1497,11 +1463,6 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
               (Actual.Sources != MaxSources ||
                Actual.Destination != AllowsDestination))
             return false;
-          if (!SawMask) {
-            SawMask = true;
-            CommonMask = Actual.Mask;
-          } else if (CommonMask != Actual.Mask)
-            return false;
           SmallVector<unsigned, 2> RangeSources;
           for (unsigned I = 0; I != Actual.Sources; ++I)
             RangeSources.push_back(SourceMembers[SeenSources + I]);
@@ -1510,7 +1471,7 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
           if (!consumeRangeModifiers(
                   RangeSources,
                   Actual.Destination ? DestinationMember : -1,
-                  Actual.Destination ? Body[CommandStart].getOperand(2).getImm()
+                  Actual.Destination ? Body[CommandStart].getOperand(1).getImm()
                                      : 0,
                   Pos))
             return false;
@@ -1532,14 +1493,8 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
           bool Destination =
               Binding &&
               Binding->Kind == TileMacroBindingKind::SharedDestination;
-          unsigned SizeCode = Body[Pos].getOperand(2).getImm();
+          unsigned SizeCode = Body[Pos].getOperand(1).getImm();
           if (Destination != (SizeCode != 0))
-            return false;
-          unsigned Mask = Body[Pos].getOperand(1).getImm();
-          if (!SawMask) {
-            SawMask = true;
-            CommonMask = Mask;
-          } else if (CommonMask != Mask)
             return false;
           ++Pos;
           SmallVector<unsigned, 1> RangeSources;
@@ -1671,9 +1626,6 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
       if (Config.Constraint && StringRef(Config.Field) == "CScale" &&
           StringRef(Config.Constraint) == "1" &&
           (!FPATR || !FPATR->getOperand(9).getImm()))
-        return false;
-      if (Config.Constraint && StringRef(Config.Constraint) == "AllPE" &&
-          SawMask && CommonMask != 0xf)
         return false;
       if (Config.Constraint && !scaleConstraintSatisfied(Config.Constraint))
         return false;

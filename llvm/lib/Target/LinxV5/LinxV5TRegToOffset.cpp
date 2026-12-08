@@ -861,8 +861,8 @@ static void buildTileDescriptorCopy(
         }
       });
   Copy.addImm(Descriptor.DataType).addImm(Descriptor.Layout);
-  if (Descriptor.PEMask != 0b1111)
-    Copy.addImm(Descriptor.PEMask);
+  if (Descriptor.ActivePECount != 4)
+    Copy.addImm(Descriptor.ActivePECount);
 }
 
 bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
@@ -2350,7 +2350,7 @@ void LinxV5TRegToOffsetOpt::normalizeEntryContracts(MachineFunction &MF) {
                                     MachineBasicBlock &LHSEdge,
                                     MachineBasicBlock &RHSEdge) {
             if (LHS.DataType != RHS.DataType || LHS.Layout != RHS.Layout ||
-                LHS.SizeCode != RHS.SizeCode || LHS.PEMask != RHS.PEMask ||
+                LHS.SizeCode != RHS.SizeCode || LHS.ActivePECount != RHS.ActivePECount ||
                 LHS.PackedPredicate != RHS.PackedPredicate)
               return false;
             bool HasSymbolicDimension = false;
@@ -3646,46 +3646,6 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
 
   markTileLastUses(MF);
 
-  SmallVector<std::pair<MachineOperand *, unsigned>, 8> PartialMatrixDefs;
-  for (MachineBasicBlock &MBB : MF) {
-    for (MachineInstr &MI : MBB) {
-      if (!MI.isInlineAsm() ||
-          !StringRef(MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName())
-               .contains("TMATMUL"))
-        continue;
-      for (MachineOperand *Def : LinxV5::parseSingleAsm(&MI).Defs) {
-        if (!LinxV5::Tile_ABSRegClass.contains(Def->getReg()))
-          continue;
-        auto Descriptor = LinxV5::tryGetTileRegDescriptor(
-            MBB, std::next(MI.getIterator()), Def->getReg());
-        if (Descriptor && Descriptor->PEMask != 0b1111)
-          PartialMatrixDefs.emplace_back(Def, Descriptor->PEMask);
-      }
-    }
-  }
-  auto BalanceMatrixPublications = [&] {
-    for (const auto &Entry : PartialMatrixDefs) {
-      MachineInstr &MI = *Entry.first->getParent();
-      for (unsigned PEBit = 0b1000; PEBit; PEBit >>= 1) {
-        if (Entry.second & PEBit)
-          continue;
-        BuildMI(*MI.getParent(), std::next(MI.getIterator()), MI.getDebugLoc(),
-                TII->get(LinxV5::PseudoTEXPANDS_Row_SizeI))
-            .addReg(Entry.first->getReg(), RegState::Define | RegState::Dead)
-            .addReg(LinxV5::R0)
-            .addImm(1)
-            .addReg(LinxV5::R0)
-            .addImm(1)
-            .addImm(LinxV5Op::DataType::U32)
-            .addImm(LinxV5Op::ArgFormat::NORM)
-            .addImm(1)
-            .addReg(LinxV5::R0)
-            .addImm(1)
-            .addImm(PEBit);
-      }
-    }
-  };
-
   for (const auto &Entry : AssembleParentRefs)
     Entry.second->setIsKill(false);
 
@@ -3701,7 +3661,6 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
     }
     preserveRequiredTileSources(MF);
     eraseLocalTileABISeeds(MF);
-    BalanceMatrixPublications();
     return true;
   }
 
@@ -3725,7 +3684,6 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
     }
     preserveRequiredTileSources(MF);
     eraseLocalTileABISeeds(MF);
-    BalanceMatrixPublications();
     return true;
   }
   for (MachineBasicBlock &MBB : MF) {
@@ -3804,7 +3762,6 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
 
   preserveRequiredTileSources(MF);
   eraseLocalTileABISeeds(MF);
-  BalanceMatrixPublications();
 
   return true;
 }
@@ -3910,7 +3867,7 @@ getTCOPYDescriptor(const MachineInstr &MI) {
   Descriptor.PhysicalCol = MI.getOperand(5).getImm();
   Descriptor.DataType = MI.getOperand(6).getImm();
   Descriptor.Layout = MI.getOperand(7).getImm();
-  Descriptor.PEMask = LinxV5::getTileCopyPEMask(MI);
+  Descriptor.ActivePECount = LinxV5::getTileCopyActivePECount(MI);
   Descriptor.PackedPredicate = MI.getOpcode() == LinxV5::PseudoPCOPYDesc;
   return Descriptor;
 }

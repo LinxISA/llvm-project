@@ -83,18 +83,18 @@ def int_linx_sync_core : Intrinsic<[], [],
     [IntrHasSideEffects, IntrConvergent, IntrNoDuplicate]>;
 
 def int_linx_v5_gmov : Intrinsic<[llvm_anyvector_ty],
-    [llvm_i64_ty, llvm_i64_ty, llvm_i64_ty, LLVMMatchType<0>],
+    [llvm_i64_ty, llvm_i64_ty, LLVMMatchType<0>],
     [IntrHasSideEffects]>;
 def int_linx_v5_shared_l2s_insert : Intrinsic<[llvm_i64_ty],
-    [llvm_i64_ty, llvm_i64_ty, llvm_anyvector_ty],
+    [llvm_i64_ty, llvm_anyvector_ty],
     [IntrHasSideEffects]>;
 def int_linx_v5_shared_l2s_publish : Intrinsic<[llvm_i64_ty],
-    [llvm_i64_ty, llvm_i64_ty, llvm_anyvector_ty],
+    [llvm_i64_ty, llvm_anyvector_ty],
     [IntrHasSideEffects]>;
 def int_linx_v5_shared_s2l_broadcast : Intrinsic<[llvm_anyvector_ty],
-    [llvm_i64_ty, llvm_i64_ty, llvm_i64_ty], [IntrHasSideEffects]>;
+    [llvm_i64_ty, llvm_i64_ty], [IntrHasSideEffects]>;
 def int_linx_v5_shared_s2l_extract : Intrinsic<[llvm_anyvector_ty],
-    [llvm_i64_ty, llvm_i64_ty, llvm_i64_ty], [IntrHasSideEffects]>;
+    [llvm_i64_ty, llvm_i64_ty], [IntrHasSideEffects]>;
 
 def int_linx_set_loop_iterations : Intrinsic<[],
                                              [llvm_i64_ty, llvm_anyint_ty],

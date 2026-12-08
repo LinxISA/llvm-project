@@ -1,7 +1,7 @@
 # RUN: not llvm-mc -triple=linx64v5 -show-encoding %s 2>&1 | FileCheck %s
 
-# PTO-ISA v0.58.4 negative cases: SizeCode out of range / reserved, PE masks
-# with no PEMode, B.IOT legacy TSize violating the Local 1..10 contract, and
+# SizeCode out of range / reserved, removed PE-mask syntax, B.IOT legacy
+# TSize violating the Local 1..10 contract, and
 # B.IOS destination spelling with SizeCode 0 (silent source) must all fail.
 
 # CHECK: B.IOS{{.*}}->S0<512KB
@@ -10,9 +10,9 @@ B.IOS mask=1111, ->S0<512KB>
 B.IOS mask=1111, ->S0<13>
 # CHECK: B.IOT{{.*}}->t<128KB
 B.IOT mask=1111, last, ->t<128KB>
-# CHECK: PE mask has no PEMode encoding
+# CHECK: PE mask operands have been removed
 B.IOS S1, mask=0110
-# CHECK: PE mask has no PEMode encoding
+# CHECK: PE mask operands have been removed
 B.IOT mask=0110, last, ->t<128B>
 
 # B.IOT legacy "TSize=N" destination spelling honors the Local 1..10 contract.

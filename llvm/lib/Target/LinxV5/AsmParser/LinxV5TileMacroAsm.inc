@@ -39,7 +39,6 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
     const TileMacroFormDesc *Form = nullptr;
     std::vector<ConfigValue> Configs;
     std::vector<BoundValue> Members;
-    unsigned PEMask = 0xf;
     unsigned HeaderType = DataType::EMPTY_DataType;
   };
 
@@ -76,18 +75,6 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
         .Case("U8", DataType::U8)
         .Case("U4X2", DataType::U4x2)
         .Case("DTYPE_NONE", DataType::EMPTY_DataType)
-        .Default(32u);
-  };
-  auto parseMaskName = [&](StringRef Name) {
-    return StringSwitch<unsigned>(Name.upper())
-        .Case("NOPE", 0x0U)
-        .Case("PE0", 0x8U)
-        .Case("PE1", 0x4U)
-        .Case("PE2", 0x2U)
-        .Case("PE3", 0x1U)
-        .Case("PE0_1", 0xcU)
-        .Case("PE0_1_2", 0xeU)
-        .Case("ALLPE", 0xfU)
         .Default(32u);
   };
   auto parsePadName = [&](StringRef Name) {
@@ -284,8 +271,6 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
     else if (Field == "DTYPE_NONE")
       ParsedValue =
           Name.equals_insensitive("DTYPE_NONE") ? DataType::EMPTY_DataType : 32;
-    else if (Field == "PEMask")
-      ParsedValue = parseMaskName(Name);
     else if (Field == "PadValue")
       ParsedValue = parsePadName(Name);
     else if (Field == "PadValueOrByteId") {
@@ -676,13 +661,8 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
           const auto &Target = TileMacroConfigTargets[Desc.FirstTarget + T];
           if (Target.Kind == TileMacroTargetKind::Header)
             P.HeaderType = Value.Imm;
-          if (Target.Slot == TileMacroTargetSlot::PEMask)
-            P.PEMask = Value.Imm;
         }
       }
-      if (Desc.Constraint && StringRef(Desc.Constraint) == "AllPE" &&
-          Value.HasValue && Value.Imm != 0xf)
-        return false;
       if (Desc.Constraint && Desc.IsDimension) {
         if (StringRef(Desc.Constraint) == "NonUnitM" &&
             (!Value.HasValue || (Value.Dim.Reg == LinxV5::R0 &&
@@ -1295,32 +1275,27 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
         if (Sources.empty())
           emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                                   .addReg(Destination)
-                                  .addImm(P.PEMask)
                                   .addImm(DestinationSize)
                                   .addImm(Last));
         else if (Sources.size() == 1)
           emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                                   .addReg(Destination)
-                                  .addImm(P.PEMask)
                                   .addImm(DestinationSize)
                                   .addImm(Last)
                                   .addReg(Sources[0]));
         else
           emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                                   .addReg(Destination)
-                                  .addImm(P.PEMask)
                                   .addImm(DestinationSize)
                                   .addImm(Last)
                                   .addReg(Sources[0])
                                   .addReg(Sources[1]));
       } else if (Sources.size() == 1)
         emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
-                                .addImm(P.PEMask)
                                 .addImm(Last)
                                 .addReg(Sources[0]));
       else if (Sources.size() == 2)
         emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                                .addImm(P.PEMask)
                                 .addImm(Last)
                                 .addReg(Sources[0])
                                 .addReg(Sources[1]));
@@ -1346,7 +1321,6 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
                                       !P.Members[Member].SharedReuse
                                   ? 0x40
                                   : 0))
-                     .addImm(P.PEMask)
                      .addImm(IsDestination ? P.Members[Member].SizeCode : 0));
         emitRangeModifiers(Member);
       }
