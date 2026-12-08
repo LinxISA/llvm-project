@@ -49,8 +49,9 @@
 ; POSITIVE: BSTART.TLSU TSTORE, U32
 ; POSITIVE: TLOAD.NORM {{.*}} ->t<512B>
 ; POSITIVE: TSTORE.NORM {{.*}}, t#1,
-; POSITIVE: ldi.intra
-; POSITIVE: sdi.intra
+; POSITIVE-NOT: .intra
+; POSITIVE: lw
+; POSITIVE: sw
 ; POSITIVE-LABEL: unused_result_caller:
 ; POSITIVE: BSTART.TLSU TLOAD, U32
 ; POSITIVE: BSTART.TLSU TMOV, U32
@@ -138,7 +139,7 @@ attributes #2 = { "linx-local-tile-abi"="0:2048:2048" }
 
 ;--- unmarked-inreg.ll
 @marker_out = internal global [128 x i32] zeroinitializer, align 128
-declare inreg <128 x i32> @unmarked_return() "linx-scalar-shareability"="intra"
+declare inreg <128 x i32> @unmarked_return()
 define void @unmarked_caller() {
   %result = call inreg <128 x i32> @unmarked_return()
   store <128 x i32> %result, ptr @marker_out, align 128

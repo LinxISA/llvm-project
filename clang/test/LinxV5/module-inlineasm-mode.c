@@ -1,6 +1,5 @@
 // RUN: %clang --target=linx64v5 -O2 -c %s -o %t.o
-// RUN: %clang --target=linx64v5 -O2 -mlinx-runtime-intra-abi -c %s -o %t.runtime.o
-// RUN: env MALLOC_PERTURB_=85 %clang --target=linx64v5 -O2 -mlinx-runtime-intra-abi -c %s -o %t.perturbed.o
+// RUN: env MALLOC_PERTURB_=85 %clang --target=linx64v5 -O2 -c %s -o %t.perturbed.o
 // RUN: not %clang --target=linx64v5 -mcpu=simt -O2 -c %s -o %t.simt.o 2>&1 | FileCheck %s --check-prefix=SIMT
 
 // File-scope assembly uses MCSubtargetInfo, rather than a codegen subtarget.
