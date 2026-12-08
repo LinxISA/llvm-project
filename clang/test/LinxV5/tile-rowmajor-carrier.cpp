@@ -86,7 +86,7 @@ extern "C" void compact_carrier(Compact &dst, Compact &src) { dst.data_ = src.da
 
 // This loop lets GVN/PRE hoist a boundary carrier load. Resolve the typed
 // transport before that optimization can discard unknown load metadata.
-extern "C" void barrier() __attribute__((linx_scalar_shareability("intra")));
+extern "C" void barrier();
 extern "C" unsigned typed_loop(U &value, int n) {
   unsigned result = 0;
   for (int i = 0; i < n; ++i) {

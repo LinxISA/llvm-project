@@ -1,4 +1,4 @@
-// RUN: %clang -target linx64v5-unknown-linux-musl -mlxbc -mlinx-runtime-intra-abi -fenable-matrix -O2 \
+// RUN: %clang -target linx64v5-unknown-linux-musl -mlxbc -fenable-matrix -O2 \
 // RUN:     -mllvm -enable-all-vector-as-tilereg=true -std=c++20 -D__linx \
 // RUN:     -isystem %S/Inputs -S %s -o - | FileCheck %s
 
@@ -31,7 +31,7 @@ static inline TileV fake_cvt(const TileV &src) {
   return out;
 }
 
-extern "C" __attribute__((linx_scalar_shareability("intra"))) void opaque(void);
+extern "C" void opaque(void);
 
 extern "C" void kernel(void) {
   TileV src;
