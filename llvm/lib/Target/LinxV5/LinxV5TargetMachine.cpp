@@ -48,7 +48,6 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeLinxV5Target() {
   initializeLinxV5BGPRFixupPass(*PR);
   initializeLinxV5ClockhandsPreAllocPass(*PR);
   initializeLinxV5LoadStoreBridgeOptPass(*PR);
-  initializeLinxV5ScalarShareabilityPass(*PR);
   initializeLinxV5ClockhandsPostAllocPass(*PR);
   initializeLinxV5ClockhandsColoringPass(*PR);
   initializeLinxV5SharedRegAllocPass(*PR);
@@ -158,21 +157,17 @@ bool LinxV5TargetMachine::isNoopAddrSpaceCast(unsigned SrcAS,
 
 void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
   PB.registerPipelineParsingCallback(
-      [this](StringRef Name, FunctionPassManager &FPM,
-             ArrayRef<PassBuilder::PipelineElement>) {
+      [](StringRef Name, FunctionPassManager &FPM,
+         ArrayRef<PassBuilder::PipelineElement>) {
         if (Name == "linx-v5-tile-contract-verify") {
           FPM.addPass(LinxV5TileContractVerifierPass());
-          return true;
-        }
-        if (Name == "linx-v5-scalar-shareability") {
-          FPM.addPass(LinxV5ScalarShareabilityEarlyPass(this));
           return true;
         }
 
         return false;
       });
   PB.registerPipelineStartEPCallback(
-      [this](ModulePassManager &MPM, OptimizationLevel) {
+      [](ModulePassManager &MPM, OptimizationLevel) {
         MPM.addPass(createModuleToFunctionPassAdaptor(
             LinxV5TileContractVerifierPass(/*Early=*/true)));
         MPM.addPass(AlwaysInlinerPass());
@@ -184,7 +179,6 @@ void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         // GVN/PRE can clone a load without its frontend type metadata. Local
         // carriers are promoted first; N8 transport waits for fixp inlining.
         FPM.addPass(LinxV5TileCarrierTransportPass(/*Early=*/true));
-        FPM.addPass(LinxV5ScalarShareabilityEarlyPass(this));
         MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
       });
   PB.registerOptimizerLastEPCallback(
@@ -253,7 +247,6 @@ TargetPassConfig *LinxV5TargetMachine::createPassConfig(PassManagerBase &PM) {
 
 void LinxV5PassConfig::addIRPasses() {
   addPass(createLinxV5TileContractVerifierPass());
-  addPass(createLinxV5ScalarShareabilityPass(&getLinxV5TargetMachine()));
   addPass(createAtomicExpandPass());
   // Call SeparateConstOffsetFromGEP pass to extract constants within indices
   // and lower a GEP with multiple indices to either arithmetic operations or
@@ -318,7 +311,6 @@ bool LinxV5PassConfig::addRegAssignAndRewriteOptimized() {
 }
 
 bool LinxV5PassConfig::addPreISel() {
-  addPass(createLinxV5ScalarShareabilityPass(&getLinxV5TargetMachine()));
   addPass(createStructurizeCFGPass(true)); // true -> SkipUniformRegions
   addPass(createLinxV5AnnotateControlFlowPass());
   return true;

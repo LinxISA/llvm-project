@@ -1,4 +1,4 @@
-; RUN: opt -mtriple=linx64v5 -passes=linx-v5-scalar-shareability -verify-each -S %s | FileCheck %s --check-prefix=IR
+; RUN: opt -mtriple=linx64v5 -passes='default<O0>' -verify-each -S %s | FileCheck %s --check-prefix=IR
 ; RUN: opt -mtriple=linx64v5 -passes='default<O2>' -verify-each -S %s | FileCheck %s --check-prefix=OPT
 ; RUN: llc -mtriple=linx64v5 -mcpu=janus -enable-all-vector-as-tilereg=true %s -o - | FileCheck %s --check-prefix=ASM
 

@@ -29,7 +29,7 @@ extern "C" void local_predicate() {
   asm volatile("" : : "Tr"(t.data()));
 }
 
-extern "C" __attribute__((linx_scalar_shareability("intra"))) void escape(T *);
+extern "C" void escape(T *);
 
 // An opaque callee can observe or modify the carrier. Keep its memory boundary.
 // CHECK-LABEL: define {{.*}} @escaped_carrier(

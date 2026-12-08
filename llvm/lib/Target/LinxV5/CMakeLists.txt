@@ -24,7 +24,6 @@ add_llvm_target(LinxV5CodeGen
   LinxV5FrameLowering.cpp
   LinxV5InstrInfo.cpp
   LinxV5TileDimension.cpp
-  LinxV5ScalarShareability.cpp
   LinxV5ISelDAGToDAG.cpp
   LinxV5ISelLowering.cpp
   LinxV5LoopIndVarPromote.cpp

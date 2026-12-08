@@ -1,4 +1,4 @@
-; RUN: opt -mtriple=linx64v5 -passes='function(linx-v5-scalar-shareability),default<O2>' -S %s | FileCheck %s
+; RUN: opt -mtriple=linx64v5 -passes='default<O2>' -S %s | FileCheck %s
 ; RUN: llc -mtriple=linx64v5 -mcpu=janus -filetype=obj %s -o %t.o
 ; External/indirect calls need no sharing annotations under the Private ABI.
 declare void @external(ptr)
@@ -23,14 +23,4 @@ define void @calls(ptr %p, ptr %callback) {
   call void @external(ptr %p)
   call void %callback(ptr %p)
   ret void
-}
-; CHECK-LABEL: define i32 @explicit_private(
-; CHECK-NOT: @llvm.linx.scalar
-; CHECK: store i32 42
-; CHECK-NOT: load i32
-; CHECK: ret i32 42
-define i32 @explicit_private(ptr %p) "linx-scalar-shareability"="private" {
-  store i32 42, ptr %p
-  %r = load i32, ptr %p
-  ret i32 %r
 }

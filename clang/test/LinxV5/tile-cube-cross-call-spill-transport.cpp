@@ -31,7 +31,7 @@ static inline TileV fake_cvt(const TileV &src) {
   return out;
 }
 
-extern "C" __attribute__((linx_scalar_shareability("intra"))) void opaque(void);
+extern "C" void opaque(void);
 
 extern "C" void kernel(void) {
   TileV src;

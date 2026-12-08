@@ -34,36 +34,23 @@ replaced with unscoped memory accesses. Their effects include normal GM
 aliasing; scopes are not separate address spaces. Raw builtin access widths
 must be naturally aligned; TileOp byte helpers cover arbitrary alignment.
 
-Native Scalar code now uses automatic conservative alias handling. Ordinary
-accesses to parameters (including `noalias`), globals, integer-derived addresses,
-and escaping stack objects become IntraCore requests. Only complete stack
-objects proved nonescaping and unused by Tile memory operations retain Private
-accesses. GEP/PHI/select do not establish privacy. This object-based policy also
-covers buffers reused by other functions; it deliberately trades code size and
-optimization opportunities for safety rather than relying on byte-range AA.
+Ordinary Scalar loads, stores and memory copies use Private scope and retain
+normal LLVM memory semantics and optimization. Parameters, globals, pointer
+escape and calls do not infer sharing. Shared accesses select IntraCore or
+InterCore on each load/store/atomic builtin or library view operation. There
+is no function-level scope attribute or scope propagation across calls.
+Shared copies and initialization must use explicit scoped operations throughout
+the implementation, including runtime library boundaries. The legacy
+`-mlinx-runtime-intra-abi` flag is accepted as a compatibility no-op.
 
-The pass runs before generic optimization and atomic expansion, then again
-before instruction selection. It expands memset/memcpy/memmove and supported
-atomic fallbacks while retaining scope through DSE, vectorization and libc
-formation. Native vector carriers of at least 128 bytes retain their existing
-fixed-IntraCore Tile lowering.
-SIMT function bodies and DMA/bridge target requests keep their own semantics.
-Inline assembly owns its encoded requests; passing a stack address to it makes
-that object potentially shared.
-
-`__attribute__((linx_scalar_shareability("intra")))` sets an explicit function
-default (also `private`/`inter`), kept out of line. Explicit scoped builtins keep
-their own selectors; a Private default is a programmer contract. Memory callees
-with visible native definitions receive automatic lowering. External memory
-callees need a matching shareability contract, and indirect memory calls are
-rejected. Such a declaration asserts that the separately compiled implementation
-honors the contract; it does not rewrite a prebuilt library. Unknown generic
-memory intrinsics, aggregate/scalable accesses, non-GM address spaces, and
-unaligned or wider-than-64-bit shared atomics fail with a diagnostic rather than
-silently emitting Private requests or an unknown-scope runtime call.
+Native Tile carriers retain their fixed IntraCore lowering, including Tile
+transport and spills; ordinary Scalar spills remain Private. SIMT bodies and
+DMA/bridge requests keep their own semantics. Inline assembly owns its encoded
+requests and must describe memory effects accurately.
 
 Shareability does not imply memory order or a cache policy. Scalar/Tile data
-exchange requires matching IntraCore in one Core; InterCore cannot substitute.
+exchange must follow ISA scope and domain identity rules; if Scalar IntraCore is
+required, select it explicitly on every participating Scalar access.
 The target model must implement scoped decoding, request provenance and
 reservation rules before these binaries can be executed there.
 
@@ -84,9 +71,9 @@ TLOAD/TSTORE syntax). These are outside the scoped Scalar regression set;
 the run reports 110 passed and one expected failure. See the workspace log
 `build/issue416-mc-regression.log` for the exact diagnostics.
 
-Automatic-alias validation additionally covers unannotated O0/O2/O3 C code,
-escaping and merged stack objects, integer addresses, globals, memory copies,
-small vectors, native Tile carriers, opaque-call diagnostics, and Scalar /
-explicit indexed Tile interoperation. These are historical validation counts;
-the element-region fixtures have been retired by issue #195. Current language
-and instruction boundaries are documented in `llvm/docs/PTOElementFor.rst`.
+Private-default validation covers unannotated O0/O2/O3 C code, escaping and
+merged stack objects, integer addresses, globals, ordinary memory copies,
+small vectors, native Tile carriers and external/indirect calls. Explicit
+scoped tests cover IntraCore/InterCore loads, stores, copies and atomics.
+The element-region fixtures were retired by issue #195; current language and
+instruction boundaries are documented in `llvm/docs/PTOElementFor.rst`.
