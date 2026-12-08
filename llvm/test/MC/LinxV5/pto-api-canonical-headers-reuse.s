@@ -10,15 +10,15 @@
 # RUN: llvm-mc -triple=linx64v5 -show-encoding %t/reuse.s | FileCheck %s
 
 # Reuse encodes Func=5/S0R=0 for one source and Func=4 for two sources.
-# CHECK: encoding: [0x13,0x5e,0x00,0x00]
-# CHECK: encoding: [0x13,0xde,0x08,0x00]
-# CHECK: encoding: [0x13,0x4e,0x00,0x40]
-# CHECK: encoding: [0x93,0xce,0x08,0x40]
+# CHECK: encoding: [0x13,0x50,0x00,0x00]
+# CHECK: encoding: [0x13,0xd0,0x08,0x00]
+# CHECK: encoding: [0x13,0x40,0x00,0x40]
+# CHECK: encoding: [0x93,0xc0,0x08,0x40]
 #--- reuse.s
-B.IOT t#1.reuse, mask=1111
-B.IOT t#1.reuse, mask=1111, last, ->t<128B>
-B.IOT t#1.reuse, u#1.reuse, mask=1111
-B.IOT t#1.reuse, u#1.reuse, mask=1111, last, ->u<128B>
+B.IOT t#1.reuse
+B.IOT t#1.reuse, last, ->t<128B>
+B.IOT t#1.reuse, u#1.reuse
+B.IOT t#1.reuse, u#1.reuse, last, ->u<128B>
 #--- canonical.s
 BSTART.TLOAD U32
 BSTART.TSTORE U32
@@ -63,12 +63,12 @@ BSTART.TLSU TMOV.L2S.INSERT, U32
 BSTART.TLSU TMOV.L2S.PUBLISH, U32
 BSTART.TLSU TMOV.S2L.BROADCAST, U32
 BSTART.TLSU TMOV.S2L.EXTRACT, U32
-B.IOT t#1.reuse, mask=1111
-B.IOT t#2.reuse, mask=0010, last, ->n<512B>
-B.IOT m#3.reuse, n#4.reuse, mask=1111
-B.IOT u#4.reuse, t#2.reuse, mask=1111, last, ->m<2KB>
-B.IOS S0.reuse, mask=1111
-B.IOS S63.reuse, mask=0010
+B.IOT t#1.reuse
+B.IOT t#2.reuse, last, ->n<512B>
+B.IOT m#3.reuse, n#4.reuse
+B.IOT u#4.reuse, t#2.reuse, last, ->m<2KB>
+B.IOS S0.reuse
+B.IOS S63.reuse
 #--- legacy.s
 BSTART.TLSU 0, U32
 BSTART.TLSU 1, U32
@@ -113,9 +113,9 @@ BSTART.TLSU 2, U32
 BSTART.TLSU 2, U32
 BSTART.TLSU 2, U32
 BSTART.TLSU 2, U32
-B.IOT t#1.reuse, mask=1111
-B.IOT t#2.reuse, mask=0010, last, ->n<512B>
-B.IOT m#3.reuse, n#4.reuse, mask=1111
-B.IOT u#4.reuse, t#2.reuse, mask=1111, last, ->m<2KB>
-B.IOS S0.reuse, mask=1111
-B.IOS S63.reuse, mask=0010
+B.IOT t#1.reuse
+B.IOT t#2.reuse, last, ->n<512B>
+B.IOT m#3.reuse, n#4.reuse
+B.IOT u#4.reuse, t#2.reuse, last, ->m<2KB>
+B.IOS S0.reuse
+B.IOS S63.reuse

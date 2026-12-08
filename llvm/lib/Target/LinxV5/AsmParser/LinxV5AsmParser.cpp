@@ -2687,6 +2687,11 @@ LinxV5AsmParser::parseSharedTID(OperandVector &Operands) {
                                              getParser().getContext());
   Operands.push_back(LinxV5Operand::createImm(Val, S, E));
   getLexer().Lex();  // consume 'S17'
+  if (Reuse && getLexer().getTok().is(AsmToken::Less)) {
+    getParser().Error(
+        S, "Shared source lifetime suffix cannot carry a destination size");
+    return MatchOperand_ParseFail;
+  }
   return MatchOperand_Success;
 }
 

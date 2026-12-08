@@ -11,20 +11,20 @@
 # disassembler.
 
 # CHECK: BSTART.TMOV DTYPE_NONE
-# CHECK-NEXT: B.IOT t#1, mask=1111, last, ->t<128B>
+# CHECK-NEXT: B.IOT t#1, ->t<128B>, last
 TCOPY T#1, ->T<128B>
 
 # CHECK: BSTART.TMOV DTYPE_NONE
-# CHECK-NEXT: B.IOT t#1.reuse, mask=1111, last, ->t<128B>
+# CHECK-NEXT: B.IOT t#1.reuse, ->t<128B>, last
 # CHECK-NEXT: BSTOP
 BSTART.TLSU TMOV, DTYPE_NONE
-B.IOT t#1.reuse, mask=1111, last, ->t<128B>
+B.IOT t#1.reuse, last, ->t<128B>
 BSTOP
 
 # A concrete dtype keeps its explicit carrier (source-level TMOV form).
 # CHECK: BSTART.TMOV FP32
-# CHECK-NEXT: B.IOT t#1.reuse, mask=1111, last, ->t<512B>
+# CHECK-NEXT: B.IOT t#1.reuse, ->t<512B>, last
 # CHECK-NEXT: BSTOP
 BSTART.TLSU TMOV, FP32
-B.IOT t#1.reuse, mask=1111, last, ->t<512B>
+B.IOT t#1.reuse, last, ->t<512B>
 BSTOP

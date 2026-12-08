@@ -4,11 +4,11 @@
 # PTO-ISA ADR-0097: SharedTileID is six bits (S0..S63). Bit 26 carries
 # source last-use state and is not part of the SharedTileID.
 
-B.IOS S64.reuse, mask=1111
-B.IOS S255.reuse, mask=1111
+B.IOS S64.reuse
+B.IOS S255.reuse
 
 # ASM: SharedTileID must be in the range S0..S63
 # ASM: SharedTileID must be in the range S0..S63
 
-# RAW: B.IOS{{.*}}S0.reuse, mask=1111
-# RAW: B.IOS{{.*}}S0, mask=1111
+# RAW: B.IOS{{.*}}S0.reuse
+# RAW: B.IOS{{.*}}S0

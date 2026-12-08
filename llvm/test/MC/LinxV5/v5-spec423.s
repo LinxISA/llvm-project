@@ -14,31 +14,31 @@ BSTART.TMOV DTYPE_NONE
 B.DATR ND2M32, DTYPE_NONE, Zero
 B.DIM zero, 3, ->lb0
 B.DIM zero, 19, ->lb1
-B.IOS S0, mask=1000
-B.IOT mask=1000, last, ->t<128B>
+B.IOS S0
+B.IOT last, ->t<128B>
 
 BSTART.TLSU TMOV, DTYPE_NONE
 B.DATR ND2M16, DTYPE_NONE, Zero
 B.DIM a0, 0, ->lb0
 B.DIM a1, 0, ->lb1
-B.IOS S63, mask=1111
+B.IOS S63
 B.SUBVIEW 0, a2, 0, 1
-B.IOT mask=1111, last, ->t<128B>
+B.IOT last, ->t<128B>
 
 BSTART.TLSU 2, DTYPE_NONE
 B.DATR 21, DTYPE_NONE, Zero
 B.DIM zero, 4, ->lb0
 B.DIM zero, 32, ->lb1
-B.IOS S1, mask=1111
+B.IOS S1
 B.SUBVIEW 0, zero, 2, 1
-B.IOT mask=1111, last, ->t<128B>
+B.IOT last, ->t<128B>
 
 BSTART.TMOV DTYPE_NONE
 B.DATR 22, DTYPE_NONE, Zero
 B.DIM zero, 4, ->lb0
 B.DIM zero, 16, ->lb1
-B.IOS S2, mask=1111
-B.IOT mask=1111, last, ->t<128B>
+B.IOS S2
+B.IOT last, ->t<128B>
 
 # Existing forward TMOV remains legal for both selector spellings.
 BSTART.TMOV U8
@@ -46,26 +46,26 @@ B.DATR M322ND, DTYPE_NONE, Zero
 BSTART.TLSU 2, U16
 B.DATR 25, DTYPE_NONE, Zero
 
-# ENC: B.DATR{{.*}}ND2M32.normal, Zero{{.*}}encoding: [0xa3,0x1a,0xf0,0x01]
-# ENC: B.DATR{{.*}}ND2M16.normal, Zero{{.*}}encoding: [0x23,0x1b,0xf0,0x01]
-# ENC: B.DATR{{.*}}ND2M32.normal, Zero{{.*}}encoding: [0xa3,0x1a,0xf0,0x01]
-# ENC: B.DATR{{.*}}ND2M16.normal, Zero{{.*}}encoding: [0x23,0x1b,0xf0,0x01]
+# ENC: B.DATR{{.*}}ND2M32.normal, Zero{{.*}}encoding: [0xa3,0x10,0xf0,0x01]
+# ENC: B.DATR{{.*}}ND2M16.normal, Zero{{.*}}encoding: [0x23,0x11,0xf0,0x01]
+# ENC: B.DATR{{.*}}ND2M32.normal, Zero{{.*}}encoding: [0xa3,0x10,0xf0,0x01]
+# ENC: B.DATR{{.*}}ND2M16.normal, Zero{{.*}}encoding: [0x23,0x11,0xf0,0x01]
 # CHECK: BSTART.TMOV{{.*}}DTYPE_NONE
 # CHECK-NEXT: {{.*}}B.DATR{{.*}}ND2M32.normal, Zero
 # CHECK: ->lb0
 # CHECK: ->lb1
 # CHECK-NOT: ->lb2
-# CHECK: B.IOS{{.*}}S0, mask=1000
-# CHECK-NEXT: {{.*}}B.IOT{{.*}}mask=1000, last, ->t<128B>
+# CHECK: B.IOS{{.*}}S0
+# CHECK-NEXT: {{.*}}B.IOT{{.*}}->t<128B>, last
 # CHECK: BSTART.TMOV{{.*}}DTYPE_NONE
 # CHECK-NEXT: {{.*}}B.DATR{{.*}}ND2M16.normal, Zero
-# CHECK: B.IOS{{.*}}S63, mask=1111
+# CHECK: B.IOS{{.*}}S63
 # CHECK-NEXT: {{.*}}B.SUBVIEW{{.*}}0, a2, 0, 1
-# CHECK-NEXT: {{.*}}B.IOT{{.*}}mask=1111, last, ->t<128B>
+# CHECK-NEXT: {{.*}}B.IOT{{.*}}->t<128B>, last
 # CHECK: B.DATR{{.*}}ND2M32.normal, Zero
-# CHECK: B.IOS{{.*}}S1, mask=1111
+# CHECK: B.IOS{{.*}}S1
 # CHECK-NEXT: {{.*}}B.SUBVIEW{{.*}}0, zero, 2, 1
 # CHECK: B.DATR{{.*}}ND2M16.normal, Zero
-# CHECK: B.IOS{{.*}}S2, mask=1111
+# CHECK: B.IOS{{.*}}S2
 # CHECK: B.DATR{{.*}}M322ND.normal, Zero
 # CHECK: B.DATR{{.*}}M162ND.normal, Zero

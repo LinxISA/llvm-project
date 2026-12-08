@@ -8,13 +8,13 @@
 
 # tmov-split
 BSTART.TLSU TMOV, FP32
-B.IOT t#1, mask=1111
-B.IOT mask=1111, last, ->u<8KB>
+B.IOT t#1
+B.IOT last, ->u<8KB>
 # CHECK: TMOV{{ +}}<FP32>
 
 # tmov-combined
 BSTART.TLSU TMOV, FP32
-B.IOT t#1, mask=1111, last, ->u<8KB>
+B.IOT t#1, last, ->u<8KB>
 # CHECK: TMOV{{ +}}<Encoding=E1, FP32>
 
 # tmov-case-0138-original
@@ -23,19 +23,19 @@ B.DATR	CUBE_M32.normal, Zero
 C.B.DIMI	64, 	->lb0
 C.B.DIMI	32, 	->lb1
 C.B.DIMI	64, 	->lb2
-B.IOT	t#1.reuse, mask=1111, last, 	->u<8KB>
+B.IOT	t#1.reuse, last, 	->u<8KB>
 # CHECK: TMOV{{ +}}<Encoding=E1, FP32, CUBE_M32, Col=64
 
 # mgather-combined
 BSTART.TLSU MGATHER, FP32
 B.IOR [a0], []
-B.IOT t#1, mask=1111, last, ->t<512B>
+B.IOT t#1, last, ->t<512B>
 # CHECK: MGATHER{{ +}}<Encoding=E1,
 
 # mscatter-combined
 BSTART.TLSU MSCATTER, FP32
 B.IOR [a0], []
-B.IOT u#1, t#1, mask=1111, last
+B.IOT u#1, t#1, last
 # CHECK: MSCATTER{{ +}}<Encoding=E1,
 
 # mgather-mask-case-0573-original
@@ -44,7 +44,7 @@ B.DATR	NORM.normal, Null
 C.B.DIMI	16, 	->lb0
 C.B.DIMI	16, 	->lb1
 C.B.DIMI	16, 	->lb2
-B.IOT	t#1.reuse, u#1.reuse, mask=1111, last, 	->t<512B>
+B.IOT	t#1.reuse, u#1.reuse, last, 	->t<512B>
 B.IOR	[a0], []
 # CHECK: MGATHER_MASK{{ +}}<Encoding=E1,
 
@@ -54,7 +54,7 @@ B.DATR	CUBE_M32.normal, Zero
 C.B.DIMI	1, 	->lb0
 C.B.DIMI	32, 	->lb1
 C.B.DIMI	1, 	->lb2
-B.IOT	u#3.reuse, t#6.reuse, mask=1111, last, 	->t<128B>
+B.IOT	u#3.reuse, t#6.reuse, last, 	->t<128B>
 B.IOR	[a2], []
 # CHECK: TSEL{{ +}}<Encoding=E3,
 
@@ -65,8 +65,8 @@ B.FPATR	PreQuantMode=NoQuant, ReluMode=None, GroupN=0, RowMaxEn=0, GroupMaxEn=0,
 B.DIM	a1, 0, 	->lb0
 C.B.DIMI	32, 	->lb1
 C.B.DIMI	32, 	->lb2
-B.IOT	t#1, m#1, mask=1111
-B.IOT	u#1, mask=1111, last, 	->n<2KB>
+B.IOT	t#1, m#1
+B.IOT	u#1, last, 	->n<2KB>
 # CHECK: TGEMV_MX{{ +}}<Encoding=E2, M=a1,
 
 # tmatmul-case-0472-original
@@ -76,9 +76,9 @@ B.FPATR	PreQuantMode=VREQ8, ReluMode=None, GroupN=0, RowMaxEn=0, GroupMaxEn=0, R
 B.DIM	a4, 0, 	->lb0
 C.B.DIMI	32, 	->lb1
 C.B.DIMI	32, 	->lb2
-B.IOT	t#1, u#1, mask=1111
-B.IOT	m#1, mask=1111
-B.IOT	mask=1111, last, 	->n<1KB>
+B.IOT	t#1, u#1
+B.IOT	m#1
+B.IOT	last, 	->n<1KB>
 # CHECK: TMATMUL{{ +}}<Encoding=E4, M=a4,
 
 # tmatmul-acc-case-0562-original
@@ -88,9 +88,9 @@ B.FPATR	PreQuantMode=NoQuant, ReluMode=None, GroupN=0, RowMaxEn=0, GroupMaxEn=0,
 B.DIM	a0, 0, 	->lb0
 C.B.DIMI	32, 	->lb1
 C.B.DIMI	32, 	->lb2
-B.IOS	S0.reuse, mask=1111
-B.IOS	S1.reuse, mask=1111
-B.IOT	u#1, u#2, mask=1111, last, 	->t<4KB>
+B.IOS	S0.reuse
+B.IOS	S1.reuse
+B.IOT	u#1, u#2, last, 	->t<4KB>
 # CHECK: TMATMUL_ACC{{ +}}<Encoding=E9, M=a0,
 
 # Regression: the explicit emitted-tail encoding names the packed transport
@@ -101,9 +101,9 @@ B.FPATR	PreQuantMode=NoQuant, ReluMode=None, GroupN=0, RowMaxEn=0, GroupMaxEn=0,
 C.B.DIMI	32, 	->lb0
 C.B.DIMI	32, 	->lb1
 C.B.DIMI	32, 	->lb2
-B.IOT	u#1, t#2, mask=1111
-B.IOT	m#1, u#3, mask=1111
-B.IOT	n#1, mask=1111, last, 	->t<4KB>
+B.IOT	u#1, t#2
+B.IOT	m#1, u#3
+B.IOT	n#1, last, 	->t<4KB>
 # CHECK: TMATMUL_MX_ACC{{ +}}<Encoding=E10, M=32, N=32, K=32, e4m3, CCTRL=None>, N#1, U#1, T#2, M#1, U#3, ->T<4KB>
 
 # The same emitted-tail grouping with scalar prequantization.
@@ -113,8 +113,8 @@ B.FPATR	PreQuantMode=QF322B8_PRE, ReluMode=None, GroupN=0, RowMaxEn=0, GroupMaxE
 C.B.DIMI	32, 	->lb0
 C.B.DIMI	32, 	->lb1
 C.B.DIMI	32, 	->lb2
-B.IOT	u#1, t#2, mask=1111
-B.IOT	m#1, u#3, mask=1111
-B.IOT	n#1, mask=1111, last, 	->t<1KB>
+B.IOT	u#1, t#2
+B.IOT	m#1, u#3
+B.IOT	n#1, last, 	->t<1KB>
 B.IOR	[a1], []
 # CHECK: TMATMUL_MX_ACC{{ +}}<Encoding=E10, M=32, N=32, K=32, e4m3, RNE, PreMode=24, CCTRL=None>, N#1, U#1, T#2, M#1, U#3, a1, ->T<1KB>

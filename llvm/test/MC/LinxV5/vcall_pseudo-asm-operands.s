@@ -1,7 +1,7 @@
 // RUN: llvm-mc %s -arch=linx64v5 | FileCheck %s --dump-input always -vv
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT  t#1, u#2, mask=1111, last, ->t<64KB>
+// CHECK: B.IOT  t#1, u#2, ->t<64KB>, last
 // CHECK: B.IOR [a1, a2, a3], []
 // CHECK: B.IOR [a7], []
 // CHECK: B.DIM   a0, 12,         ->lb0
@@ -11,8 +11,8 @@
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2, [a1, a2, a3, a7], ->T<64KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT  t#1, u#2, mask=1111, ->t<64KB>
-// CHECK: B.IOT  t#3, mask=1111, last
+// CHECK: B.IOT  t#1, u#2, ->t<64KB>
+// CHECK: B.IOT  t#3, last
 // CHECK: B.IOR [a1, a2, a3], []
 // CHECK: B.IOR [a7], []
 // CHECK: B.DIM   a0, 12,         ->lb0
@@ -22,8 +22,8 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2, [a1, a2, a3, a7], ->T<64KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2, T#3, [a1, a2, a3, a7], ->T<64KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT  t#1, u#2, mask=1111, ->t<64KB>
-// CHECK: B.IOT  t#3, mask=1111, last
+// CHECK: B.IOT  t#1, u#2, ->t<64KB>
+// CHECK: B.IOT  t#3, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI   13,       ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -31,7 +31,7 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2, T#3, [a1, a2, a3, a7], ->T<64
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2, T#3, ->T<64KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT   t#1, u#2, mask=1111, last
+// CHECK: B.IOT   t#1, u#2, last
 // CHECK: B.IOR [a1, a2, a3], []
 // CHECK: B.IOR [a7], []
 // CHECK: B.DIM   a0, 12,         ->lb0
@@ -41,7 +41,7 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2, T#3, ->T<64KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2, [a1, a2, a3, a7]
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT   t#1, u#2, mask=1111, last
+// CHECK: B.IOT   t#1, u#2, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI  13,       ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -49,7 +49,7 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2, [a1, a2, a3, a7]
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT  t#1, u#2, mask=1111, last, ->t<64KB>
+// CHECK: B.IOT  t#1, u#2, ->t<64KB>, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI   13,       ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -57,7 +57,7 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2, ->T<64KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT   t#1, mask=1111, last
+// CHECK: B.IOT   t#1, last
 // CHECK: B.IOR [a1, a2, a3], []
 // CHECK: B.IOR [a7], []
 // CHECK: B.DIM   a0, 12,         ->lb0
@@ -67,7 +67,7 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, U#2, ->T<64KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, [a1, a2, a3, a7]
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT  t#1, mask=1111, last, ->t<64KB>
+// CHECK: B.IOT  t#1, ->t<64KB>, last
 // CHECK: B.IOR [a1, a2, a3], []
 // CHECK: B.IOR [a7], []
 // CHECK: B.DIM   a0, 12,         ->lb0
@@ -77,7 +77,7 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, [a1, a2, a3, a7]
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, [a1, a2, a3, a7], ->T<64KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT   t#1, mask=1111, last
+// CHECK: B.IOT   t#1, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI    13,       ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -85,7 +85,7 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, [a1, a2, a3, a7], ->T<64KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT  t#1, mask=1111, last, ->t<64KB>
+// CHECK: B.IOT  t#1, ->t<64KB>, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI    13,       ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -93,7 +93,7 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, ->T<64KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT  mask=1111, last, ->t<64KB>
+// CHECK: B.IOT  ->t<64KB>, last
 // CHECK: B.IOR [a0], []
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI    13,       ->lb1
@@ -102,7 +102,7 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, ->T<64KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> [a0], ->T<64KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT  mask=1111, last, ->t<64KB>
+// CHECK: B.IOT  ->t<64KB>, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI    13,       ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -110,8 +110,8 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> [a0], ->T<64KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> ->T<64KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT   t#1, t#2, mask=1111, ->t<64KB>
-// CHECK: B.IOT   u#2, mask=1111, last, ->u<32KB>
+// CHECK: B.IOT   t#1, t#2, ->t<64KB>
+// CHECK: B.IOT   u#2, ->u<32KB>, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI        13,     ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -119,8 +119,8 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> ->T<64KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, T#2, U#2, ->T<64KB>, U<32KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT   t#1, t#2, mask=1111, ->t<64KB>
-// CHECK: B.IOT   mask=1111, last, ->u<32KB>
+// CHECK: B.IOT   t#1, t#2, ->t<64KB>
+// CHECK: B.IOT   ->u<32KB>, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI        13,     ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -128,8 +128,8 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, T#2, U#2, ->T<64KB>, U<32KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, T#2, ->T<64KB>, U<32KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT   t#1, mask=1111, ->t<64KB>
-// CHECK: B.IOT   mask=1111, last, ->u<32KB>
+// CHECK: B.IOT   t#1, ->t<64KB>
+// CHECK: B.IOT   ->u<32KB>, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI        13,     ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -137,8 +137,8 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, T#2, ->T<64KB>, U<32KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, ->T<64KB>, U<32KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT   mask=1111, ->t<64KB>
-// CHECK: B.IOT   mask=1111, last, ->u<32KB>
+// CHECK: B.IOT   ->t<64KB>
+// CHECK: B.IOT   ->u<32KB>, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI        13,     ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -146,10 +146,10 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, ->T<64KB>, U<32KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> ->T<64KB>, U<32KB>
 
 // CHECK: BSTART.VPAR      VS16
-// CHECK: B.IOT  t#1, t#2, mask=1111, ->t<64KB>
-// CHECK: B.IOT  t#3, t#4, mask=1111, ->u<64KB>
-// CHECK: B.IOT  u#1, u#2, mask=1111, ->m<64KB>
-// CHECK: B.IOT  u#3, u#4, mask=1111, last, ->n<64KB>
+// CHECK: B.IOT  t#1, t#2, ->t<64KB>
+// CHECK: B.IOT  t#3, t#4, ->u<64KB>
+// CHECK: B.IOT  u#1, u#2, ->m<64KB>
+// CHECK: B.IOT  u#3, u#4, ->n<64KB>, last
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI        13,     ->lb1
 // CHECK: B.DIM sp, 0, ->lb2
@@ -157,8 +157,8 @@ VPAR label, <M: R2+12, N: 13, K: R1, MR> ->T<64KB>, U<32KB>
 VPAR label, <M: R2+12, N: 13, K: R1, MR> T#1, T#2, T#3, T#4, U#1, U#2, U#3, U#4,->T<64KB>, U<64KB>, M<64KB>, N<64KB>
 
 // CHECK: BSTART.MPAR      VS16
-// CHECK: B.IOT   mask=1111, ->s<8KB>
-// CHECK: B.IOT   t#1, u#2, mask=1111, last
+// CHECK: B.IOT   ->s<8KB>
+// CHECK: B.IOT   t#1, u#2, last
 // CHECK: B.IOR [a0], []
 // CHECK: B.DIM   a0, 12,         ->lb0
 // CHECK: C.B.DIMI        13,     ->lb1

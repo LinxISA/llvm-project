@@ -6,8 +6,8 @@
 # TGEMV 16) and the TLSU functions remain. PTO v0.58 reissue: the retired
 # 16-bit C.B.IOS is replaced by the 32-bit B.IOS (source form, TSize=0).
 
-B.IOS S0, mask=1111
-B.IOS S63, mask=1111
+B.IOS S0
+B.IOS S63
 BSTART.CUBE TMATMUL, FP32
 B.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 BSTART.CUBE TGEMV, FP32
@@ -22,8 +22,8 @@ BSTART.TLSU 12, FP32
 BSTART.GMOV FP32
 BSTART.TLSU MGATHER.INC, FP32
 
-# CHECK: B.IOS{{.*}}S0, mask=1111
-# CHECK: B.IOS{{.*}}S63, mask=1111
+# CHECK: B.IOS{{.*}}S0
+# CHECK: B.IOS{{.*}}S63
 # CHECK: BSTART.{{(CUBE )?}}TMATMUL
 # CHECK: B.FPATR{{.*}}PreQuantMode=NoQuant, ReluMode=None, GroupN=0, RowMaxEn=0, GroupMaxEn=0, RowMaxInit=0, MaxAbsEn=0
 # CHECK: BSTART.{{(CUBE )?}}TGEMV
@@ -36,8 +36,8 @@ BSTART.TLSU MGATHER.INC, FP32
 # CHECK: BSTART.GMOV{{.*}}encoding:
 # CHECK: BSTART.{{(TLSU )?}}MGATHER.INC{{,?}} FP32{{.*}}encoding: [0x81,0x11,0xe1,0x08]
 
-# DIS: B.IOS{{.*}}S0, mask=1111
-# DIS: B.IOS{{.*}}S63, mask=1111
+# DIS: B.IOS{{.*}}S0
+# DIS: B.IOS{{.*}}S63
 # DIS: BSTART.{{(CUBE )?}}TMATMUL
 # DIS: BSTART.{{(TLSU )?}}TPREFETCH
 # DIS: BSTART.{{(TLSU )?}}MGATHER.CAS{{,?}}

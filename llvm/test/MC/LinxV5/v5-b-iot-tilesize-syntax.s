@@ -7,22 +7,22 @@
 # form. objdump prints only the bracket form.
 
 # All 7 legal per-PE sizes (128B..8KB) round-trip (NoSrc-Dst form).
-B.IOT mask=1111, last, ->t<128B>
-B.IOT mask=1111, last, ->t<256B>
-B.IOT mask=1111, last, ->t<512B>
-B.IOT mask=1111, last, ->t<1KB>
-B.IOT mask=1111, last, ->t<2KB>
-B.IOT mask=1111, last, ->t<4KB>
-B.IOT mask=1111, last, ->t<8KB>
+B.IOT last, ->t<128B>
+B.IOT last, ->t<256B>
+B.IOT last, ->t<512B>
+B.IOT last, ->t<1KB>
+B.IOT last, ->t<2KB>
+B.IOT last, ->t<4KB>
+B.IOT last, ->t<8KB>
 
 # One-source + destination.
-B.IOT t#1, mask=1111, last, ->u<8KB>
+B.IOT t#1, last, ->u<8KB>
 # Two-source + destination.
-B.IOT t#1, u#2, mask=1111, last, ->m<2KB>
+B.IOT t#1, u#2, last, ->m<2KB>
 
 # Legacy "TSize=N" input must still assemble and canonicalize to bracket form.
 # TSize=5 is the PE-granularity 2KB code.
-B.IOT mask=1111, TSize=5, last, ->n
+B.IOT TSize=5, last, ->n
 
 # ENC: B.IOT{{.*}}->t<128B>
 # ENC: B.IOT{{.*}}->t<256B>

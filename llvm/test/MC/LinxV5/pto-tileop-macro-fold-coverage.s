@@ -20,7 +20,7 @@ B.DATR CUBE_M32.normal, Null
 C.B.DIMI 1, ->lb0
 C.B.DIMI 32, ->lb1
 C.B.DIMI 2, ->lb2
-B.IOT t#1.reuse, u#1.reuse, mask=1111, last, ->u<1>
+B.IOT t#1.reuse, u#1.reuse, last, ->u<1>
 B.SUBVIEW 1, zero, 0, 1
 BSTOP
 
@@ -32,7 +32,7 @@ B.DATR CUBE_M32.normal, Null
 C.B.DIMI 32, ->lb0
 C.B.DIMI 32, ->lb1
 C.B.DIMI 32, ->lb2
-B.IOT u#3.reuse, mask=1111, last, ->t<5>
+B.IOT u#3.reuse, last, ->t<5>
 B.SUBVIEW 0, zero, 0, 5
 BSTOP
 
@@ -43,7 +43,7 @@ BSTART.TEPL 0x5b, BF16
 C.B.DIMI 32, ->lb0
 C.B.DIMI 32, ->lb1
 C.B.DIMI 2, ->lb2
-B.IOT u#3.reuse, t#1.reuse, mask=1111, last, ->t<1>
+B.IOT u#3.reuse, t#1.reuse, last, ->t<1>
 B.SUBVIEW 0, zero, 0, 5
 B.DATR CUBE_M32.normal, Null
 BSTOP
@@ -57,7 +57,7 @@ B.DATR CUBE_M32.normal, Zero
 C.B.DIMI 4, ->lb0
 C.B.DIMI 32, ->lb1
 C.B.DIMI 4, ->lb2
-B.IOT u#1, t#1, mask=1111, last, ->t<4>
+B.IOT u#1, t#1, last, ->t<4>
 BSTOP
 
 # CHECK: TMUL <Row=32, Col=4, U64, Zero, CUBE_M32>, U#1, T#1, ->T<1KB>
@@ -67,7 +67,7 @@ B.DATR CUBE_M32.normal, Zero
 C.B.DIMI 4, ->lb0
 C.B.DIMI 32, ->lb1
 C.B.DIMI 4, ->lb2
-B.IOT u#2, u#5, mask=1111, last, ->t<1>
+B.IOT u#2, u#5, last, ->t<1>
 BSTOP
 
 # CHECK: TXOR <Row=32, Col=4, U8, Zero, CUBE_M32>, U#2, U#5, ->T<128B>
@@ -78,7 +78,7 @@ BSTART.TLSU MGATHER.MASK, U64
 B.DATR CUBE_M32.normal, Zero
 C.B.DIMI 4, ->lb0
 C.B.DIMI 32, ->lb1
-B.IOT t#2, t#10, mask=1111, last, ->t<4>
+B.IOT t#2, t#10, last, ->t<4>
 B.IOR [a0], []
 BSTOP
 
@@ -88,8 +88,8 @@ BSTOP
 
 # A split TMOV uses the unencoded two-command catalog form.
 BSTART.TLSU TMOV, FP32
-B.IOT t#1, mask=1111
-B.IOT mask=1111, last, ->u<8KB>
+B.IOT t#1
+B.IOT last, ->u<8KB>
 BSTOP
 
 # CHECK: TMOV <{{(Encoding=E1, )?}}FP32>, T#1, ->U<8KB>
@@ -97,7 +97,7 @@ BSTOP
 # A compact TMOV uses the separately encoded combined catalog form. It must not
 # also match the split form after compatibility compaction.
 BSTART.TLSU TMOV, FP32
-B.IOT t#1, mask=1111, last, ->u<8KB>
+B.IOT t#1, last, ->u<8KB>
 BSTOP
 
 # CHECK: TMOV <{{(Encoding=E1, )?}}FP32>, T#1, ->U<8KB>
