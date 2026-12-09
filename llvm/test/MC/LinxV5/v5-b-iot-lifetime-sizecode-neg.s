@@ -9,7 +9,7 @@
 # SIZE: error:
 
 #--- one-source.s
-B.IOT t#1.reuse, mask=1111, TSize=11, last, ->u
+B.IOT t#1.reuse, TSize=11, last, ->u
 
 #--- two-source.s
-B.IOT t#1.reuse, u#1.reuse, mask=1111, TSize=11, last, ->u
+B.IOT t#1.reuse, u#1.reuse, TSize=11, last, ->u

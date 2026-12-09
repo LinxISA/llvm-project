@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory() as temp:
                       f'B.DATR {layout}, Zero\n'
                       f'B.DIM zero, {actual_columns}, ->lb0\n'
                       f'B.DIM zero, {actual_rows}, ->lb1\n'
-                      'B.IOT t#1, mask=1111, last, ->t<256B>\n'
+                      'B.IOT t#1, last, ->t<256B>\n'
                       'B.IOR [a0, a1, a2], []\n'
                       f'B.IOR [a3, {"a4" if words == 2 else "zero"}, zero], ExecMaskPresent\n')
             assemble(source, path)

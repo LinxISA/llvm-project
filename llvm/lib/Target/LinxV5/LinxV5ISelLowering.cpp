@@ -1340,17 +1340,14 @@ static uint64_t getV5ConstantOperand(SDValue Op, StringRef Name,
 static SDValue lowerV5GMOV(SDValue Op, SelectionDAG &DAG) {
   SDLoc DL(Op);
   uint64_t DataType = getV5ConstantOperand(Op.getOperand(2), "data type", 31);
-  uint64_t PEMask =
-      getV5ConstantOperand(Op.getOperand(3), "PE mask", 15, false);
-  if (const auto *PeerTID = dyn_cast<ConstantSDNode>(Op.getOperand(4)))
+  if (const auto *PeerTID = dyn_cast<ConstantSDNode>(Op.getOperand(3)))
     if (PeerTID->getZExtValue() > 3)
       report_fatal_error("invalid LinxV5 GMOV peer thread ID");
   SDValue Ops[] = {
       Op.getOperand(0),
       DAG.getTargetConstant(DataType, DL, MVT::i64),
-      DAG.getTargetConstant(PEMask, DL, MVT::i64),
       DAG.getTargetConstant(calculateVCallSizeMask(Op.getValueType()), DL, MVT::i64),
-      Op.getOperand(4), Op.getOperand(5)};
+      Op.getOperand(3), Op.getOperand(4)};
   return DAG.getNode(LinxV5ISD::V5_GMOV, DL, Op->getVTList(), Ops);
 }
 
@@ -1358,14 +1355,11 @@ static SDValue lowerV5SharedS2L(SDValue Op, SelectionDAG &DAG,
                                 unsigned Function) {
   SDLoc DL(Op);
   uint64_t DataType = getV5ConstantOperand(Op.getOperand(3), "data type", 31);
-  uint64_t PEMask =
-      getV5ConstantOperand(Op.getOperand(4), "PE mask", 15, false);
   SDValue Ops[] = {
       Op.getOperand(0),
       DAG.getTargetConstant(Function, DL, MVT::i64),
       DAG.getTargetConstant(DataType, DL, MVT::i64),
       Op.getOperand(2),
-      DAG.getTargetConstant(PEMask, DL, MVT::i64),
       DAG.getTargetConstant(calculateVCallSizeMask(Op.getValueType()), DL, MVT::i64)};
   return DAG.getNode(LinxV5ISD::V5_SHARED_S2L, DL, Op->getVTList(), Ops);
 }
@@ -1374,14 +1368,11 @@ static SDValue lowerV5SharedL2S(SDValue Op, SelectionDAG &DAG,
                                 unsigned Function) {
   SDLoc DL(Op);
   uint64_t DataType = getV5ConstantOperand(Op.getOperand(2), "data type", 31);
-  uint64_t PEMask =
-      getV5ConstantOperand(Op.getOperand(3), "PE mask", 15, false);
-  SDValue SrcTile = Op.getOperand(4);
+  SDValue SrcTile = Op.getOperand(3);
   SDValue Ops[] = {
       Op.getOperand(0),
       DAG.getTargetConstant(Function, DL, MVT::i64),
       DAG.getTargetConstant(DataType, DL, MVT::i64),
-      DAG.getTargetConstant(PEMask, DL, MVT::i64),
       DAG.getTargetConstant(calculateVCallSizeMask(SrcTile.getValueType()), DL,
                             MVT::i64),
       SrcTile};

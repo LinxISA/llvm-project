@@ -597,7 +597,7 @@ bool LinxV5TileFixup::AnnotateTileSpillDescriptors(MachineFunction &MF) {
           continue;
         const LinxV5::TileDescriptor &D = *MaybeD;
         uint64_t Bytes = CapacityBytes(D);
-        if (D.PEMask != 0b1111)
+        if (D.ActivePECount != 4)
           LinxV5::reportTileDescriptorError(
               MBB, "cannot spill a partially published cooperative tile");
         int FI = MI.getOperand(1).getIndex();

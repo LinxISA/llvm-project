@@ -93,7 +93,6 @@ public:
   void emitFunctionBodyEnd() override;
 
   void EmitToStreamer(MCStreamer &S, const MCInst &Inst);
-  void emitTileQueuePadding(MCRegister Hand, unsigned Mask);
   MCRegister getTilePEScratch();
   void emitTilePEGuard(MCSymbol *Skip, unsigned Compare, unsigned PE,
                        bool ReadPE);
@@ -161,28 +160,6 @@ void LinxV5AsmPrinter::emitTilePEGuard(MCSymbol *Skip, unsigned Compare,
                  MCInstBuilder(Compare).addReg(Scratch).addImm(PE));
 }
 
-void LinxV5AsmPrinter::emitTileQueuePadding(MCRegister Hand, unsigned Mask) {
-  EmitToStreamer(*OutStreamer,
-                 MCInstBuilder(LinxV5::BSTART_TEPL_NoMode)
-                     .addImm(LinxV5Op::DataType::U32).addImm(59));
-  EmitToStreamer(*OutStreamer,
-                 MCInstBuilder(LinxV5::BDATR)
-                     .addImm(LinxV5Op::ArgFormat::NORM)
-                     .addImm(LinxV5Op::Canon::NORMAL_CANON)
-                     .addImm(LinxV5Op::DataType::EMPTY_DataType)
-                     .addImm(LinxV5Op::PadValue::Null)
-                     .addImm(LinxV5Op::CmpMode::EQ)
-                     .addImm(LinxV5Op::RMode::RNONE)
-                     .addImm(LinxV5Op::Sat::NOSAT)
-                     .addImm(LinxV5Op::ByteID::BYTE0));
-  for (unsigned Dimension = 0; Dimension != 3; ++Dimension)
-    EmitToStreamer(*OutStreamer, MCInstBuilder(LinxV5::B_DIM)
-                                     .addImm(Dimension).addReg(LinxV5::R0)
-                                     .addImm(1));
-  EmitToStreamer(*OutStreamer, MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
-                                   .addReg(Hand).addImm(Mask).addImm(1).addImm(1));
-}
-
 void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
   if (MI->getOpcode() == LinxV5::PseudoLABEL) {
     OutStreamer->emitLabel(MI->getOperand(0).getMCSymbol());
@@ -196,16 +173,6 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
   LowerLinxV5MachineInstrToMCInst(MI, TmpInst, *this);
   if (TmpInst.getOpcode() == LinxV5::PseudoTEXPANDS_SizeI ||
       TmpInst.getOpcode() == LinxV5::PseudoTEXPANDS_Row_SizeI) {
-    if (TmpInst.getNumOperands() > 10) {
-      unsigned Mask = TmpInst.getOperand(10).getImm();
-      MCSymbol *Done = OutContext.createTempSymbol();
-      emitTilePEGuard(Done, LinxV5::SETC_NEI, 3 - Log2_32(Mask), true);
-      emitTileQueuePadding(TmpInst.getOperand(0).getReg(), Mask);
-      OutStreamer->emitLabel(Done);
-      EmitToStreamer(*OutStreamer,
-                     MCInstBuilder(LinxV5::BSTART_STD_WITHOUT_TARGET_32_FALL));
-      return;
-    }
     EmitToStreamer(*OutStreamer,
                    MCInstBuilder(LinxV5::BSTART_TEPL_NoMode)
                        .addOperand(TmpInst.getOperand(5))
@@ -238,7 +205,6 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer,
                    MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                        .addOperand(TmpInst.getOperand(0))
-                       .addImm(0b1111)
                        .addOperand(TmpInst.getOperand(7))
                        .addImm(1));
     if (TmpInst.getOperand(8).getReg() != LinxV5::R0)
@@ -280,7 +246,6 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Commands.push_back(
         MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
             .addOperand(TmpInst.getOperand(0))
-            .addOperand(MCOperand::createImm(0b1111))
             .addOperand(TmpInst.getOperand(8))
             .addOperand(MCOperand::createImm(1))
             .addOperand(TmpInst.getOperand(9)));
@@ -319,7 +284,6 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer,
                    MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                        .addOperand(TmpInst.getOperand(0))
-                       .addOperand(MCOperand::createImm(0b1111))
                        .addOperand(TmpInst.getOperand(8))
                        .addOperand(MCOperand::createImm(1)));
     SmallVector<unsigned> AddressRegisters;
@@ -332,7 +296,7 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
   }
   if ((TmpInst.getOpcode() == LinxV5::PseudoTCOPYDesc ||
        TmpInst.getOpcode() == LinxV5::PseudoPCOPYDesc)) {
-    unsigned PEMask = LinxV5::getTileCopyPEMask(*MI);
+    unsigned ActivePECount = LinxV5::getTileCopyActivePECount(*MI);
     // PseudoTCOPYDesc operands:
     //   Dst, SizeCode, Src, ValidCol, ValidRow, PhysicalCol, DType, Layout.
     // Emit the physical TMOV bundle here. Sending a synthetic PseudoTMOV to
@@ -366,31 +330,19 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Commands.push_back(
         MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
             .addOperand(TmpInst.getOperand(0))
-            .addImm(PEMask)
             .addOperand(TmpInst.getOperand(1))
             .addOperand(MCOperand::createImm(1))
             .addOperand(TmpInst.getOperand(2)));
-    if (PEMask == 0b1111) {
+    if (ActivePECount == 4) {
       for (const MCInst &Command : Commands)
         EmitToStreamer(*OutStreamer, Command);
       return;
     }
     MCSymbol *Inactive = OutContext.createTempSymbol();
-    MCSymbol *Done = OutContext.createTempSymbol();
-    emitTilePEGuard(Inactive, LinxV5::SETC_GEUI, countPopulation(PEMask), true);
+    emitTilePEGuard(Inactive, LinxV5::SETC_GEUI, ActivePECount, true);
     for (const MCInst &Command : Commands)
       EmitToStreamer(*OutStreamer, Command);
-    EmitToStreamer(*OutStreamer,
-                   MCInstBuilder(LinxV5::BSTART_STD_WITH_TARGET_17_DIRECT)
-                       .addExpr(MCSymbolRefExpr::create(Done, OutContext)));
     OutStreamer->emitLabel(Inactive);
-    for (unsigned PE = countPopulation(PEMask); PE != 4; ++PE) {
-      MCSymbol *Next = OutContext.createTempSymbol();
-      emitTilePEGuard(Next, LinxV5::SETC_NEI, PE, false);
-      emitTileQueuePadding(TmpInst.getOperand(0).getReg(), 0b1000 >> PE);
-      OutStreamer->emitLabel(Next);
-    }
-    OutStreamer->emitLabel(Done);
     EmitToStreamer(*OutStreamer,
                    MCInstBuilder(LinxV5::BSTART_STD_WITHOUT_TARGET_32_FALL));
     return;

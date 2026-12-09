@@ -13,54 +13,54 @@
 # PTO f0a876e B.IOT: dual-source Func=2/3/4/7 is last/last,
 # reuse/last, reuse/reuse, last/reuse. Single-source last-use sets bit26.
 # B.IOS source last-use also sets bit26; a destination reserves that bit.
-B.IOT t#1.reuse, mask=1111, last
-# ENC: encoding: [0x13,0x5e,0x08,0x00]
-# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}mask=1111,{{[ \t]*}}last
-B.IOT t#1, mask=1111, last
-# ENC: encoding: [0x13,0x5e,0x08,0x04]
-# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}mask=1111,{{[ \t]*}}last
-B.IOT t#1, u#1, mask=1111, last
-# ENC: encoding: [0x13,0x2e,0x08,0x40]
-# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}u#1,{{[ \t]*}}mask=1111,{{[ \t]*}}last
-B.IOT t#1.reuse, u#1, mask=1111, last
-# ENC: encoding: [0x13,0x3e,0x08,0x40]
-# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}u#1,{{[ \t]*}}mask=1111,{{[ \t]*}}last
-B.IOT t#1.reuse, u#1.reuse, mask=1111, last
-# ENC: encoding: [0x13,0x4e,0x08,0x40]
-# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}u#1.reuse,{{[ \t]*}}mask=1111,{{[ \t]*}}last
-B.IOT t#1, u#1.reuse, mask=1111, last
-# ENC: encoding: [0x13,0x7e,0x08,0x40]
-# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}u#1.reuse,{{[ \t]*}}mask=1111,{{[ \t]*}}last
-B.IOT t#1.reuse, mask=1111, last, ->t<128B>
-# ENC: encoding: [0x13,0xde,0x08,0x00]
-# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}mask=1111,{{[ \t]*}}last,{{[ \t]*}}->t<128B>
-B.IOT t#1, mask=1111, last, ->t<128B>
-# ENC: encoding: [0x13,0xde,0x08,0x04]
-# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}mask=1111,{{[ \t]*}}last,{{[ \t]*}}->t<128B>
-B.IOT t#1, u#1, mask=1111, last, ->t<128B>
-# ENC: encoding: [0x13,0xae,0x08,0x40]
-# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}u#1,{{[ \t]*}}mask=1111,{{[ \t]*}}last,{{[ \t]*}}->t<128B>
-B.IOT t#1.reuse, u#1, mask=1111, last, ->t<128B>
-# ENC: encoding: [0x13,0xbe,0x08,0x40]
-# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}u#1,{{[ \t]*}}mask=1111,{{[ \t]*}}last,{{[ \t]*}}->t<128B>
-B.IOT t#1.reuse, u#1.reuse, mask=1111, last, ->t<128B>
-# ENC: encoding: [0x13,0xce,0x08,0x40]
-# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}u#1.reuse,{{[ \t]*}}mask=1111,{{[ \t]*}}last,{{[ \t]*}}->t<128B>
-B.IOT t#1, u#1.reuse, mask=1111, last, ->t<128B>
-# ENC: encoding: [0x13,0xfe,0x08,0x40]
-# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}u#1.reuse,{{[ \t]*}}mask=1111,{{[ \t]*}}last,{{[ \t]*}}->t<128B>
-B.IOS S3.reuse, mask=1111
-# ENC: encoding: [0x13,0x1e,0x30,0x00]
-# DIS: B.IOS{{[ \t]+}}S3.reuse,{{[ \t]*}}mask=1111
-B.IOS S3, mask=1111
-# ENC: encoding: [0x13,0x1e,0x30,0x04]
-# DIS: B.IOS{{[ \t]+}}S3,{{[ \t]*}}mask=1111
-B.IOS mask=1111, ->S3<128B>
-# ENC: encoding: [0x13,0x9e,0x30,0x00]
-# DIS: B.IOS{{[ \t]+}}mask=1111,{{[ \t]*}}->S3<128B>
-B.IOT mask=1111, last, ->t<64KB>
-# ENC: encoding: [0x13,0x6e,0x0d,0x00]
+B.IOT t#1.reuse, last
+# ENC: encoding: [0x13,0x50,0x08,0x00]
+# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}{{[ \t]*}}last
+B.IOT t#1, last
+# ENC: encoding: [0x13,0x50,0x08,0x04]
+# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}{{[ \t]*}}last
+B.IOT t#1, u#1, last
+# ENC: encoding: [0x13,0x20,0x08,0x40]
+# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}u#1,{{[ \t]*}}{{[ \t]*}}last
+B.IOT t#1.reuse, u#1, last
+# ENC: encoding: [0x13,0x30,0x08,0x40]
+# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}u#1,{{[ \t]*}}{{[ \t]*}}last
+B.IOT t#1.reuse, u#1.reuse, last
+# ENC: encoding: [0x13,0x40,0x08,0x40]
+# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}u#1.reuse,{{[ \t]*}}{{[ \t]*}}last
+B.IOT t#1, u#1.reuse, last
+# ENC: encoding: [0x13,0x70,0x08,0x40]
+# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}u#1.reuse,{{[ \t]*}}{{[ \t]*}}last
+B.IOT t#1.reuse, last, ->t<128B>
+# ENC: encoding: [0x13,0xd0,0x08,0x00]
+# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}->t<128B>,{{[ \t]*}}last
+B.IOT t#1, last, ->t<128B>
+# ENC: encoding: [0x13,0xd0,0x08,0x04]
+# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}->t<128B>,{{[ \t]*}}last
+B.IOT t#1, u#1, last, ->t<128B>
+# ENC: encoding: [0x13,0xa0,0x08,0x40]
+# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}u#1,{{[ \t]*}}->t<128B>,{{[ \t]*}}last
+B.IOT t#1.reuse, u#1, last, ->t<128B>
+# ENC: encoding: [0x13,0xb0,0x08,0x40]
+# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}u#1,{{[ \t]*}}->t<128B>,{{[ \t]*}}last
+B.IOT t#1.reuse, u#1.reuse, last, ->t<128B>
+# ENC: encoding: [0x13,0xc0,0x08,0x40]
+# DIS: B.IOT{{[ \t]+}}t#1.reuse,{{[ \t]*}}u#1.reuse,{{[ \t]*}}->t<128B>,{{[ \t]*}}last
+B.IOT t#1, u#1.reuse, last, ->t<128B>
+# ENC: encoding: [0x13,0xf0,0x08,0x40]
+# DIS: B.IOT{{[ \t]+}}t#1,{{[ \t]*}}u#1.reuse,{{[ \t]*}}->t<128B>,{{[ \t]*}}last
+B.IOS S3.reuse
+# ENC: encoding: [0x13,0x10,0x30,0x00]
+# DIS: B.IOS{{[ \t]+}}S3.reuse
+B.IOS S3
+# ENC: encoding: [0x13,0x10,0x30,0x04]
+# DIS: B.IOS{{[ \t]+}}S3
+B.IOS ->S3<128B>
+# ENC: encoding: [0x13,0x90,0x30,0x00]
+# DIS: B.IOS{{[ \t]+}}{{[ \t]*}}->S3<128B>
+B.IOT last, ->t<64KB>
+# ENC: encoding: [0x13,0x60,0x0d,0x00]
 # DIS: B.IOT{{.*}}->t<64KB>
-B.IOS mask=1111, ->S3<256KB>
-# ENC: encoding: [0x13,0x1e,0x36,0x00]
+B.IOS ->S3<256KB>
+# ENC: encoding: [0x13,0x10,0x36,0x00]
 # DIS: B.IOS{{.*}}->S3<256KB>

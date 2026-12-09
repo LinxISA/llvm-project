@@ -20,50 +20,50 @@
 
 .text
 # --- B.SUBVIEW over a B.IOT destination binder (RegSrc boundaries) ---
-B.IOT mask=1111, ->t<1KB>
+B.IOT ->t<1KB>
 B.SUBVIEW 0, zero, 0, 1
 B.SUBVIEW 1, a0, 2047, 12
 B.SUBVIEW 0, a1, 100, 5
 
 # --- B.SUBVIEW over a B.IOT binder, RegSrc=23 boundary ---
-B.IOT mask=1111, ->t<1KB>
+B.IOT ->t<1KB>
 B.SUBVIEW 0, r23, 100, 5
 
 # --- B.ASSEMBLE: INIT/INIT_LAST forms over a B.IOT destination binder ---
-B.IOT mask=1111, last, ->t<1KB>
+B.IOT last, ->t<1KB>
 B.ASSEMBLE 1, 0, zero, 0, 1
 B.ASSEMBLE 1, 1, a0, 2047, 12
 B.ASSEMBLE 1, 0, a1, 1, 1
 
 # --- B.ASSEMBLE: MIDDLE/LAST forms carry nonzero WriterSizeCode (#265) ---
-B.IOT mask=1111, last, ->t<1KB>
+B.IOT last, ->t<1KB>
 B.ASSEMBLE 0, 0, r23, 1, 5
 B.ASSEMBLE 0, 1, a1, 100, 5
 
-# ENC: B.IOT{{.*}}mask=1111,{{.*}}->t<1KB>
+# ENC: B.IOT{{.*}}{{.*}}->t<1KB>
 # ENC: B.SUBVIEW{{.*}}0, zero, 0, 1
 # ENC: B.SUBVIEW{{.*}}1, a0, 2047, 12
 # ENC: B.SUBVIEW{{.*}}0, a1, 100, 5
-# ENC: B.IOT{{.*}}mask=1111,{{.*}}->t<1KB>
+# ENC: B.IOT{{.*}}{{.*}}->t<1KB>
 # ENC: B.SUBVIEW{{.*}}0, x3, 100, 5
-# ENC: B.IOT{{.*}}mask=1111, last,{{.*}}->t<1KB>
+# ENC: B.IOT{{.*}}{{.*}}->t<1KB>, last
 # ENC: B.ASSEMBLE{{.*}}1, 0, zero, 0, 1
 # ENC: B.ASSEMBLE{{.*}}1, 1, a0, 2047, 12
 # ENC: B.ASSEMBLE{{.*}}1, 0, a1, 1, 1
-# ENC: B.IOT{{.*}}mask=1111, last,{{.*}}->t<1KB>
+# ENC: B.IOT{{.*}}{{.*}}->t<1KB>, last
 # ENC: B.ASSEMBLE{{.*}}0, 0, x3, 1, 5
 # ENC: B.ASSEMBLE{{.*}}0, 1, a1, 100, 5
 
-# DIS: B.IOT{{.*}}mask=1111,{{.*}}->t<1KB>
+# DIS: B.IOT{{.*}}{{.*}}->t<1KB>
 # DIS: B.SUBVIEW{{.*}}0, zero, 0, 1
 # DIS: B.SUBVIEW{{.*}}1, a0, 2047, 12
 # DIS: B.SUBVIEW{{.*}}0, a1, 100, 5
-# DIS: B.IOT{{.*}}mask=1111,{{.*}}->t<1KB>
+# DIS: B.IOT{{.*}}{{.*}}->t<1KB>
 # DIS: B.SUBVIEW{{.*}}0, x3, 100, 5
-# DIS: B.IOT{{.*}}mask=1111, last,{{.*}}->t<1KB>
+# DIS: B.IOT{{.*}}{{.*}}->t<1KB>, last
 # DIS: B.ASSEMBLE{{.*}}1, 0, zero, 0, 1
 # DIS: B.ASSEMBLE{{.*}}1, 1, a0, 2047, 12
 # DIS: B.ASSEMBLE{{.*}}1, 0, a1, 1, 1
-# DIS: B.IOT{{.*}}mask=1111, last,{{.*}}->t<1KB>
+# DIS: B.IOT{{.*}}{{.*}}->t<1KB>, last
 # DIS: B.ASSEMBLE{{.*}}0, 0, x3, 1, 5
 # DIS: B.ASSEMBLE{{.*}}0, 1, a1, 100, 5

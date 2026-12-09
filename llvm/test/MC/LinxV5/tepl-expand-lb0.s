@@ -15,7 +15,7 @@
 # CHECK: C.B.DIMI 1, ->lb0
 # CHECK: C.B.DIMI 32, ->lb1
 # CHECK-NOT: C.B.DIMI
-# CHECK: B.IOT t#1, mask=1111, last, ->t<128B>
+# CHECK: B.IOT t#1, ->t<128B>, last
 # CHECK: BSTOP
 
 	.text
@@ -25,6 +25,6 @@ tcolexpand_lb0_1:
 	BSTART.TEPL	TCOLEXPAND, FP32
 	C.B.DIMI	1, 	->lb0
 	C.B.DIMI	32, 	->lb1
-	B.IOT	t#1, mask=1111, last, 	->t<128B>
+	B.IOT	t#1, last, 	->t<128B>
 	//NO_APP
 	BSTOP

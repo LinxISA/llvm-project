@@ -117,9 +117,6 @@ public:
                                  SmallVectorImpl<MCFixup> &Fixups,
                                  const MCSubtargetInfo &STI) const;
 
-  unsigned getImmOpValuePE_MASK(const MCInst &MI, unsigned OpNo,
-                                SmallVectorImpl<MCFixup> &Fixups,
-                                const MCSubtargetInfo &STI) const;
 
   unsigned getImmOpValueTSize(const MCInst &MI, unsigned OpNo,
                               SmallVectorImpl<MCFixup> &Fixups,
@@ -360,7 +357,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
                 STI, Ctx), Dummy);
         writeBinaryCodes(OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
-                 .addOperand(MI.getOperand(0)).addImm(0b1111)
                  .addOperand(MI.getOperand(7)).addImm(1)
                  .addOperand(MI.getOperand(8)).addOperand(MI.getOperand(9))},
             Dummy);
@@ -408,7 +404,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
                  .addReg(LinxV5::R0)}, Dummy);
         writeBinaryCodes(OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
-                 .addOperand(MI.getOperand(0)).addImm(0b1111)
                  .addOperand(MI.getOperand(7)).addImm(1)}, Dummy);
         return;
       }
@@ -434,7 +429,7 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
                          compressMCInstVec(Dimensions, STI, Ctx), Dummy);
         writeBinaryCodes(OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
-                 .addImm(0b1111).addImm(1).addOperand(MI.getOperand(7))}, Dummy);
+                 .addImm(1).addOperand(MI.getOperand(7))}, Dummy);
         writeBinaryCodes(OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IO).addOperand(MI.getOperand(0))
                  .addOperand(MI.getOperand(8)).addReg(LinxV5::R0)
@@ -458,7 +453,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
                 STI, Ctx), Dummy);
         writeBinaryCodes(OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                 .addImm(0b1111).addImm(1)
                  .addOperand(MI.getOperand(7)).addOperand(MI.getOperand(8))},
             Dummy);
         writeBinaryCodes(OS, Fixups, STI,
@@ -483,7 +477,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
                 STI, Ctx), Dummy);
         writeBinaryCodes(OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
-                 .addOperand(MI.getOperand(0)).addImm(0b1111)
                  .addOperand(MI.getOperand(7)).addImm(1)
                  .addOperand(MI.getOperand(8))}, Dummy);
         writeBinaryCodes(OS, Fixups, STI,
@@ -537,7 +530,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
             OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                  .addOperand(MI.getOperand(0))
-                 .addOperand(MCOperand::createImm(0b1111))
                  .addOperand(MI.getOperand(7))
                  .addOperand(MCOperand::createImm(1))
                  .addOperand(MI.getOperand(8))
@@ -569,7 +561,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
         writeBinaryCodes(
             OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                 .addOperand(MCOperand::createImm(0b1111))
                  .addOperand(MCOperand::createImm(0))
                  .addOperand(MI.getOperand(8))
                  .addOperand(MI.getOperand(9))},
@@ -578,7 +569,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
             OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                  .addOperand(MI.getOperand(0))
-                 .addOperand(MCOperand::createImm(0b1111))
                  .addOperand(MI.getOperand(7))
                  .addOperand(MCOperand::createImm(1))
                  .addOperand(MI.getOperand(10))},
@@ -601,7 +591,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
                 STI, Ctx), Dummy);
         writeBinaryCodes(OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
-                 .addOperand(MI.getOperand(0)).addImm(0b1111)
                  .addOperand(MI.getOperand(7)).addImm(1)
                  .addOperand(MI.getOperand(8)).addOperand(MI.getOperand(9))},
             Dummy);
@@ -655,7 +644,6 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
             OS, Fixups, STI,
             {MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                  .addOperand(MI.getOperand(0))
-                 .addOperand(MCOperand::createImm(0b1111))
                  .addOperand(MI.getOperand(7))
                  .addOperand(MCOperand::createImm(1))},
             Dummy);
@@ -699,14 +687,12 @@ void LinxV5MCCodeEmitter::encodeInstruction(const MCInst &MI, raw_ostream &OS,
                          Dummy);
         writeBinaryCodes(OS, Fixups, STI,
                          {MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                              .addOperand(MCOperand::createImm(0b1111))
                               .addOperand(MCOperand::createImm(0))
                               .addOperand(MI.getOperand(8))
                               .addOperand(MI.getOperand(9))}, Dummy);
         writeBinaryCodes(OS, Fixups, STI,
                          {MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                               .addOperand(MI.getOperand(0))
-                              .addOperand(MCOperand::createImm(0b1111))
                               .addOperand(MI.getOperand(7))
                               .addOperand(MCOperand::createImm(1))
                               .addOperand(MI.getOperand(10))}, Dummy);
@@ -1050,7 +1036,6 @@ void LinxV5MCCodeEmitter::expandPseudoTLoadStore(const MCInst &MI, raw_ostream &
     if (MI.getOpcode() == LinxV5::PseudoMGATHER_GPR_Masked_SizeI) {
       writeBinaryCodes(OS, Fixups, STI,
           {MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
-               .addOperand(MI.getOperand(0)).addImm(0b1111)
                .addOperand(MI.getOperand(8)).addImm(1)
                .addOperand(MI.getOperand(9))}, Dummy);
       writeBinaryCodes(OS, Fixups, STI,
@@ -1060,7 +1045,6 @@ void LinxV5MCCodeEmitter::expandPseudoTLoadStore(const MCInst &MI, raw_ostream &
     } else {
       writeBinaryCodes(OS, Fixups, STI,
           {MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-               .addImm(0b1111).addImm(1)
                .addOperand(MI.getOperand(0)).addOperand(MI.getOperand(8))},
           Dummy);
       writeBinaryCodes(OS, Fixups, STI,
@@ -1086,7 +1070,6 @@ void LinxV5MCCodeEmitter::expandPseudoTLoadStore(const MCInst &MI, raw_ostream &
             STI, Ctx), Dummy);
     writeBinaryCodes(OS, Fixups, STI,
         {MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
-             .addOperand(MI.getOperand(0)).addImm(0b1111)
              .addOperand(MI.getOperand(8)).addImm(1)
              .addOperand(MI.getOperand(9)).addOperand(MI.getOperand(10))},
         Dummy);
@@ -1182,7 +1165,6 @@ void LinxV5MCCodeEmitter::expandPseudoCCall(const MCInst &MI, raw_ostream &OS,
         OS, Fixups, STI,
         {MCInstBuilder(LinxV5::B_IOS)
              .addOperand(MCOperand::createImm(SharedID)) // SharedTID+lifetime
-             .addOperand(MCOperand::createImm(0b1111))   // PE_MASK
              .addOperand(MCOperand::createImm(0))},      // TSize=0
         Dummy);
   }
@@ -1231,28 +1213,6 @@ LinxV5MCCodeEmitter::getImmOpValueTileSize(const MCInst &MI, unsigned OpNo,
     return static_cast<unsigned>(MO.getImm());
 
   return getImmOpValue(MI, OpNo, Fixups, STI);
-}
-
-unsigned
-LinxV5MCCodeEmitter::getImmOpValuePE_MASK(const MCInst &MI, unsigned OpNo,
-                                           SmallVectorImpl<MCFixup> &Fixups,
-                                           const MCSubtargetInfo &STI) const {
-  // PTO-ISA ADR 0069: the operand holds a 4-bit PE mask; [11:9] carries the
-  // 3-bit PEMode. Convert the mask to its PEMode via the table; a mask with
-  // no PEMode must not reach the encoder (the AsmParser rejects it).
-  const MCOperand &MO = MI.getOperand(OpNo);
-  unsigned Mask;
-  if (MO.isReg())
-    Mask = Ctx.getRegisterInfo()->getEncodingValue(MO.getReg());
-  else if (MO.isImm())
-    Mask = static_cast<unsigned>(MO.getImm());
-  else
-    return getImmOpValue(MI, OpNo, Fixups, STI);
-
-  Optional<unsigned> Mode = LinxV5PEMode::modeForMask(Mask);
-  if (!Mode)
-    report_fatal_error("PE mask has no PEMode encoding");
-  return *Mode;
 }
 
 unsigned

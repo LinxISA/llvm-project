@@ -39,7 +39,6 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
     const TileMacroFormDesc *Form = nullptr;
     std::vector<ConfigValue> Configs;
     std::vector<BoundValue> Members;
-    unsigned PEMask = 0xf;
     unsigned HeaderType = DataType::EMPTY_DataType;
   };
 
@@ -76,18 +75,6 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
         .Case("U8", DataType::U8)
         .Case("U4X2", DataType::U4x2)
         .Case("DTYPE_NONE", DataType::EMPTY_DataType)
-        .Default(32u);
-  };
-  auto parseMaskName = [&](StringRef Name) {
-    return StringSwitch<unsigned>(Name.upper())
-        .Case("NOPE", 0x0U)
-        .Case("PE0", 0x8U)
-        .Case("PE1", 0x4U)
-        .Case("PE2", 0x2U)
-        .Case("PE3", 0x1U)
-        .Case("PE0_1", 0xcU)
-        .Case("PE0_1_2", 0xeU)
-        .Case("ALLPE", 0xfU)
         .Default(32u);
   };
   auto parsePadName = [&](StringRef Name) {
@@ -284,8 +271,6 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
     else if (Field == "DTYPE_NONE")
       ParsedValue =
           Name.equals_insensitive("DTYPE_NONE") ? DataType::EMPTY_DataType : 32;
-    else if (Field == "PEMask")
-      ParsedValue = parseMaskName(Name);
     else if (Field == "PadValue")
       ParsedValue = parsePadName(Name);
     else if (Field == "PadValueOrByteId") {
@@ -468,6 +453,11 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
       Matched = (Prefix == 'T' || Prefix == 'U' || Prefix == 'M' ||
                  Prefix == 'N') &&
                 matchTileRegisterNameHelper(Reg, Name);
+      // U/M spellings explicitly select the predicate-tile/predicate-cell
+      // PTO forms.  T/N can arise when replaying a physical binder whose
+      // architectural hand does not distinguish those two logical schemas.
+      if (Prefix == 'M')
+        Matched = false;
       if (Binding.Kind == TileMacroBindingKind::PredicateTileDestination)
         Matched = Matched &&
                   (Reg == LinxV5::Tile_T || Reg == LinxV5::Tile_U ||
@@ -479,6 +469,8 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
       Matched = (Prefix == 'T' || Prefix == 'U' || Prefix == 'M' ||
                  Prefix == 'N') &&
                 matchTileRegisterNameHelper(Reg, Name);
+      if (Prefix == 'U')
+        Matched = false;
       if (Binding.Kind == TileMacroBindingKind::PredicateCellDestination)
         Matched = Matched &&
                   (Reg == LinxV5::Tile_T || Reg == LinxV5::Tile_U ||
@@ -676,13 +668,8 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
           const auto &Target = TileMacroConfigTargets[Desc.FirstTarget + T];
           if (Target.Kind == TileMacroTargetKind::Header)
             P.HeaderType = Value.Imm;
-          if (Target.Slot == TileMacroTargetSlot::PEMask)
-            P.PEMask = Value.Imm;
         }
       }
-      if (Desc.Constraint && StringRef(Desc.Constraint) == "AllPE" &&
-          Value.HasValue && Value.Imm != 0xf)
-        return false;
       if (Desc.Constraint && Desc.IsDimension) {
         if (StringRef(Desc.Constraint) == "NonUnitM" &&
             (!Value.HasValue || (Value.Dim.Reg == LinxV5::R0 &&
@@ -1065,325 +1052,374 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
     if (tryForm(Form, Candidate))
       Matches.push_back(std::move(Candidate));
   }
-  if (Matches.size() != 1)
-    return Error(IDLoc, Matches.empty()
-                            ? "TileOp operands/configuration do not match any "
-                              "exact PTO 0.59 form"
-                            : "TileOp line matches multiple PTO 0.59 forms");
-  Plan &P = Matches.front();
-  const auto &Form = *P.Form;
-  const auto &Operation = TileMacroOperations[Form.Operation];
+  if (Matches.empty())
+    return Error(IDLoc, "TileOp operands/configuration do not match any "
+                        "exact PTO 0.59 form");
 
-  switch (Operation.HeaderKind) {
-  case TileMacroHeaderKind::TEPL:
-    emitToStreamer(Out, MCInstBuilder(LinxV5::BSTART_TEPL_NoMode)
-                            .addImm(P.HeaderType)
-                            .addImm(Operation.Selector));
-    break;
-  case TileMacroHeaderKind::TLSU:
-    emitToStreamer(Out, MCInstBuilder(LinxV5::BSTART_TMA)
-                            .addImm(P.HeaderType)
-                            .addImm(Operation.Selector));
-    break;
-  case TileMacroHeaderKind::CUBE:
-    emitToStreamer(Out, MCInstBuilder(LinxV5::BSTART_CUBE)
-                            .addImm(P.HeaderType)
-                            .addImm(Operation.Selector));
-    break;
-  case TileMacroHeaderKind::GMOV:
-    emitToStreamer(Out,
-                   MCInstBuilder(LinxV5::BSTART_GMOV).addImm(P.HeaderType));
-    break;
-  }
+  // Use the same lowering for emission and for checking ambiguous spellings.
+  auto expand = [&](Plan &P, function_ref<void(const MCInst &)> Emit) {
+    const auto &Form = *P.Form;
+    const auto &Operation = TileMacroOperations[Form.Operation];
 
-  unsigned Layout = ArgFormat::NORM, CanonMode = Canon::NORMAL_CANON;
-  unsigned DstType = DataType::EMPTY_DataType;
-  unsigned Pad =
-      Operation.HeaderKind == TileMacroHeaderKind::CUBE ? 0 : PadValue::Null;
-  unsigned CompareMode = CmpMode::EQ, RoundMode = RMode::RNONE;
-  unsigned Saturate = Sat::NOSAT, Byte = ByteID::BYTE0;
-  bool HasDATR = StringRef(Form.Spelling).startswith("TSTORE.ATOMIC_"),
-       HasFPATR = false;
-  unsigned FPAttrValues[10] = {};
-  DimExpr Dims[3];
-  auto fpAttrIndex = [](TileMacroTargetSlot Slot) -> int {
-    switch (Slot) {
-    case TileMacroTargetSlot::PreQuantMode:
-      return 0;
-    case TileMacroTargetSlot::ReluMode:
-      return 1;
-    case TileMacroTargetSlot::GroupNCode:
-      return 2;
-    case TileMacroTargetSlot::RowMaxEn:
-      return 3;
-    case TileMacroTargetSlot::GroupMaxEn:
-      return 4;
-    case TileMacroTargetSlot::RowMaxInit:
-      return 5;
-    case TileMacroTargetSlot::MaxAbsEn:
-      return 6;
-    case TileMacroTargetSlot::TransA:
-      return 7;
-    case TileMacroTargetSlot::TransB:
-      return 8;
-    case TileMacroTargetSlot::CScaleEn:
-      return 9;
-    default:
-      return -1;
+    switch (Operation.HeaderKind) {
+    case TileMacroHeaderKind::TEPL:
+      Emit(MCInstBuilder(LinxV5::BSTART_TEPL_NoMode)
+                              .addImm(P.HeaderType)
+                              .addImm(Operation.Selector));
+      break;
+    case TileMacroHeaderKind::TLSU:
+      Emit(MCInstBuilder(LinxV5::BSTART_TMA)
+                              .addImm(P.HeaderType)
+                              .addImm(Operation.Selector));
+      break;
+    case TileMacroHeaderKind::CUBE:
+      Emit(MCInstBuilder(LinxV5::BSTART_CUBE)
+                              .addImm(P.HeaderType)
+                              .addImm(Operation.Selector));
+      break;
+    case TileMacroHeaderKind::GMOV:
+      Emit(MCInstBuilder(LinxV5::BSTART_GMOV).addImm(P.HeaderType));
+      break;
     }
-  };
 
-  for (unsigned I = 0; I != Form.NumConfigs; ++I) {
-    const auto &Desc = TileMacroConfigs[Form.FirstConfig + I];
-    const ConfigValue &Value = P.Configs[I];
-    for (unsigned T = 0; T != Desc.NumTargets; ++T) {
-      const auto &Target = TileMacroConfigTargets[Desc.FirstTarget + T];
-      if (Target.Kind == TileMacroTargetKind::DATR && Value.HasValue) {
-        HasDATR |= Value.Explicit || !Desc.Optional;
-        switch (Target.Slot) {
-        case TileMacroTargetSlot::Layout:
-          Layout = Value.Imm;
-          break;
-        case TileMacroTargetSlot::Canonicalize:
-          CanonMode = Value.Imm;
-          break;
-        case TileMacroTargetSlot::DataType:
-          DstType = Value.Imm;
-          break;
-        case TileMacroTargetSlot::PadValueOrByteId:
-          if (StringRef(Desc.Field) == "CCTRL")
-            Pad = Value.Imm;
-          else if (StringRef(Desc.Field) == "PadValueOrByteId" &&
-              Value.Imm <= ByteID::BYTE3)
-            Byte = Value.Imm;
+    unsigned Layout = ArgFormat::NORM, CanonMode = Canon::NORMAL_CANON;
+    unsigned DstType = DataType::EMPTY_DataType;
+    unsigned Pad =
+        Operation.HeaderKind == TileMacroHeaderKind::CUBE ? 0 : PadValue::Null;
+    unsigned CompareMode = CmpMode::EQ, RoundMode = RMode::RNONE;
+    unsigned Saturate = Sat::NOSAT, Byte = ByteID::BYTE0;
+    bool HasDATR = StringRef(Form.Spelling).startswith("TSTORE.ATOMIC_"),
+         HasFPATR = false;
+    unsigned FPAttrValues[10] = {};
+    DimExpr Dims[3];
+    auto fpAttrIndex = [](TileMacroTargetSlot Slot) -> int {
+      switch (Slot) {
+      case TileMacroTargetSlot::PreQuantMode:
+        return 0;
+      case TileMacroTargetSlot::ReluMode:
+        return 1;
+      case TileMacroTargetSlot::GroupNCode:
+        return 2;
+      case TileMacroTargetSlot::RowMaxEn:
+        return 3;
+      case TileMacroTargetSlot::GroupMaxEn:
+        return 4;
+      case TileMacroTargetSlot::RowMaxInit:
+        return 5;
+      case TileMacroTargetSlot::MaxAbsEn:
+        return 6;
+      case TileMacroTargetSlot::TransA:
+        return 7;
+      case TileMacroTargetSlot::TransB:
+        return 8;
+      case TileMacroTargetSlot::CScaleEn:
+        return 9;
+      default:
+        return -1;
+      }
+    };
+
+    for (unsigned I = 0; I != Form.NumConfigs; ++I) {
+      const auto &Desc = TileMacroConfigs[Form.FirstConfig + I];
+      const ConfigValue &Value = P.Configs[I];
+      for (unsigned T = 0; T != Desc.NumTargets; ++T) {
+        const auto &Target = TileMacroConfigTargets[Desc.FirstTarget + T];
+        if (Target.Kind == TileMacroTargetKind::DATR && Value.HasValue) {
+          HasDATR |= Value.Explicit || !Desc.Optional;
+          switch (Target.Slot) {
+          case TileMacroTargetSlot::Layout:
+            Layout = Value.Imm;
+            break;
+          case TileMacroTargetSlot::Canonicalize:
+            CanonMode = Value.Imm;
+            break;
+          case TileMacroTargetSlot::DataType:
+            DstType = Value.Imm;
+            break;
+          case TileMacroTargetSlot::PadValueOrByteId:
+            if (StringRef(Desc.Field) == "CCTRL")
+              Pad = Value.Imm;
+            else if (StringRef(Desc.Field) == "PadValueOrByteId" &&
+                Value.Imm <= ByteID::BYTE3)
+              Byte = Value.Imm;
+            else
+              Pad = Value.Imm;
+            break;
+          case TileMacroTargetSlot::CMode:
+            CompareMode = Value.Imm;
+            break;
+          case TileMacroTargetSlot::RMode:
+            RoundMode = Value.Imm;
+            break;
+          case TileMacroTargetSlot::Sat:
+            Saturate = Value.Imm;
+            break;
+          default:
+            break;
+          }
+        } else if (Target.Kind == TileMacroTargetKind::FPATR && Value.HasValue) {
+          int Index = fpAttrIndex(Target.Slot);
+          if (Index >= 0) {
+            HasFPATR = true;
+            FPAttrValues[Index] = Value.Imm;
+          }
+        } else if (Target.Kind == TileMacroTargetKind::DIM && Value.HasValue) {
+          unsigned Slot = Target.Slot == TileMacroTargetSlot::LB0   ? 0
+                          : Target.Slot == TileMacroTargetSlot::LB1 ? 1
+                                                                    : 2;
+          bool RuntimeDefault = !Value.Explicit && Desc.Default &&
+                                (StringRef(Desc.Default).contains("Source") ||
+                                 StringRef(Desc.Default) == "DestinationLayout" ||
+                                 StringRef(Desc.Default) == "CubeLayout");
+          bool PhysicalOne = Value.Dim.Reg == LinxV5::R0 &&
+                             Value.Dim.Imm == 1;
+          if (!RuntimeDefault && !PhysicalOne)
+            Dims[Slot] = Value.Dim;
+        }
+      }
+    }
+    if (ConfigValue *BType = findConfig(P, "BType"))
+      if (!BType->HasValue)
+        DstType = P.HeaderType;
+
+    // An explicit ordinary/shared TSTORE DATR must encode zero padding.
+    // CUBE conversion forms own their optional PadValue and retain it here.
+    if (StringRef(Operation.Mnemonic) == "TSTORE" &&
+        !LinxV5Op::isCubeStoreConversion(Layout))
+      Pad = PadValue::Zero;
+
+    bool ExecutionMask = findConfig(P, "PredInv") != nullptr;
+    if (HasDATR) {
+      MCInstBuilder Builder(ExecutionMask ? LinxV5::BDATR_EXEC_MASK : LinxV5::BDATR);
+      Builder
+                              .addImm(Layout)
+                              .addImm(CanonMode)
+                              .addImm(DstType)
+                              .addImm(Pad)
+                              .addImm(CompareMode)
+                              .addImm(RoundMode)
+                              .addImm(Saturate)
+                              .addImm(Byte);
+      if (ExecutionMask)
+        Builder.addImm(configImm(P, "PredInv", 0))
+            .addImm(configImm(P, "ZeroMask", 0));
+      Emit(Builder);
+    }
+    if (HasFPATR) {
+      MCInstBuilder Builder(LinxV5::B_FPATR);
+      for (unsigned Value : FPAttrValues)
+        Builder.addImm(Value);
+      Emit(Builder);
+    }
+    for (unsigned I = 0; I != 3; ++I)
+      if (Dims[I].HasValue)
+        Emit(MCInstBuilder(LinxV5::B_DIM)
+                                .addImm(I)
+                                .addReg(Dims[I].Reg)
+                                .addImm(Dims[I].Imm));
+
+    SmallVector<unsigned, 16> ActiveCommands, ActiveIOTs;
+    for (unsigned I = 0; I != Form.NumCommands; ++I) {
+      const auto &Command = TileMacroCommands[Form.FirstCommand + I];
+      bool Active = false;
+      for (unsigned M = 0; M != Command.NumMembers; ++M)
+        Active |= P.Members[TileMacroCommandMembers[Command.FirstMember + M]
+                                .BindingMember]
+                      .Present;
+      if (Active) {
+        ActiveCommands.push_back(I);
+        if (Command.Kind == TileMacroCommandKind::IOT)
+          ActiveIOTs.push_back(I);
+      }
+    }
+
+    auto emitRangeModifiers = [&](unsigned Member) {
+      const BoundValue &Value = P.Members[Member];
+      const auto &Desc = TileMacroBindingMembers[Member];
+      if (Value.Subview.Present) {
+        unsigned SourceSelect = Desc.Slot == TileMacroMemberSlot::Role1 ? 1 : 0;
+        Emit(MCInstBuilder(LinxV5::B_SUBVIEW)
+                                .addImm(SourceSelect)
+                                .addReg(Value.Subview.Base)
+                                .addImm(Value.Subview.Offset)
+                                .addImm(Value.Subview.SizeCode));
+      }
+      if (Value.Assemble.Present)
+        Emit(MCInstBuilder(LinxV5::B_ASSEMBLE)
+                                .addImm(Value.Assemble.Init)
+                                .addImm(Value.Assemble.Last)
+                                .addReg(Value.Assemble.Base)
+                                .addImm(Value.Assemble.Offset)
+                                .addImm(Value.Assemble.WriterSize));
+    };
+
+    for (unsigned I : ActiveCommands) {
+      const auto &Command = TileMacroCommands[Form.FirstCommand + I];
+      if (Command.Kind == TileMacroCommandKind::IOT) {
+        SmallVector<MCRegister, 2> Sources;
+        MCRegister Destination = LinxV5::NoRegister;
+        unsigned DestinationSize = 0;
+        for (unsigned M = 0; M != Command.NumMembers; ++M) {
+          unsigned Member =
+              TileMacroCommandMembers[Command.FirstMember + M].BindingMember;
+          if (!P.Members[Member].Present)
+            continue;
+          const auto *Binding = bindingForMember(Form, Member);
+          bool IsDestination =
+              Binding &&
+              (Binding->Kind == TileMacroBindingKind::LocalDestination ||
+               Binding->Kind == TileMacroBindingKind::PredicateTileDestination ||
+               Binding->Kind == TileMacroBindingKind::PredicateCellDestination);
+          if (IsDestination) {
+            Destination = P.Members[Member].Reg;
+            DestinationSize = P.Members[Member].SizeCode;
+          } else
+            Sources.push_back(P.Members[Member].Reg);
+        }
+        bool Last = !ActiveIOTs.empty() && I == ActiveIOTs.back();
+        if (Destination != LinxV5::NoRegister) {
+          if (Sources.empty())
+            Emit(MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
+                                    .addReg(Destination)
+                                    .addImm(DestinationSize)
+                                    .addImm(Last));
+          else if (Sources.size() == 1)
+            Emit(MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
+                                    .addReg(Destination)
+                                    .addImm(DestinationSize)
+                                    .addImm(Last)
+                                    .addReg(Sources[0]));
           else
-            Pad = Value.Imm;
-          break;
-        case TileMacroTargetSlot::CMode:
-          CompareMode = Value.Imm;
-          break;
-        case TileMacroTargetSlot::RMode:
-          RoundMode = Value.Imm;
-          break;
-        case TileMacroTargetSlot::Sat:
-          Saturate = Value.Imm;
-          break;
-        default:
-          break;
-        }
-      } else if (Target.Kind == TileMacroTargetKind::FPATR && Value.HasValue) {
-        int Index = fpAttrIndex(Target.Slot);
-        if (Index >= 0) {
-          HasFPATR = true;
-          FPAttrValues[Index] = Value.Imm;
-        }
-      } else if (Target.Kind == TileMacroTargetKind::DIM && Value.HasValue) {
-        unsigned Slot = Target.Slot == TileMacroTargetSlot::LB0   ? 0
-                        : Target.Slot == TileMacroTargetSlot::LB1 ? 1
-                                                                  : 2;
-        bool RuntimeDefault = !Value.Explicit && Desc.Default &&
-                              (StringRef(Desc.Default).contains("Source") ||
-                               StringRef(Desc.Default) == "DestinationLayout" ||
-                               StringRef(Desc.Default) == "CubeLayout");
-        bool PhysicalOne = Value.Dim.Reg == LinxV5::R0 &&
-                           Value.Dim.Imm == 1;
-        if (!RuntimeDefault && !PhysicalOne)
-          Dims[Slot] = Value.Dim;
-      }
-    }
-  }
-  if (ConfigValue *BType = findConfig(P, "BType"))
-    if (!BType->HasValue)
-      DstType = P.HeaderType;
-
-  // An explicit ordinary/shared TSTORE DATR must encode zero padding.
-  // CUBE conversion forms own their optional PadValue and retain it here.
-  if (StringRef(Operation.Mnemonic) == "TSTORE" &&
-      !LinxV5Op::isCubeStoreConversion(Layout))
-    Pad = PadValue::Zero;
-
-  bool ExecutionMask = findConfig(P, "PredInv") != nullptr;
-  if (HasDATR) {
-    MCInstBuilder Builder(ExecutionMask ? LinxV5::BDATR_EXEC_MASK : LinxV5::BDATR);
-    Builder
-                            .addImm(Layout)
-                            .addImm(CanonMode)
-                            .addImm(DstType)
-                            .addImm(Pad)
-                            .addImm(CompareMode)
-                            .addImm(RoundMode)
-                            .addImm(Saturate)
-                            .addImm(Byte);
-    if (ExecutionMask)
-      Builder.addImm(configImm(P, "PredInv", 0))
-          .addImm(configImm(P, "ZeroMask", 0));
-    emitToStreamer(Out, Builder);
-  }
-  if (HasFPATR) {
-    MCInstBuilder Builder(LinxV5::B_FPATR);
-    for (unsigned Value : FPAttrValues)
-      Builder.addImm(Value);
-    emitToStreamer(Out, Builder);
-  }
-  for (unsigned I = 0; I != 3; ++I)
-    if (Dims[I].HasValue)
-      emitToStreamer(Out, MCInstBuilder(LinxV5::B_DIM)
-                              .addImm(I)
-                              .addReg(Dims[I].Reg)
-                              .addImm(Dims[I].Imm));
-
-  SmallVector<unsigned, 16> ActiveCommands, ActiveIOTs;
-  for (unsigned I = 0; I != Form.NumCommands; ++I) {
-    const auto &Command = TileMacroCommands[Form.FirstCommand + I];
-    bool Active = false;
-    for (unsigned M = 0; M != Command.NumMembers; ++M)
-      Active |= P.Members[TileMacroCommandMembers[Command.FirstMember + M]
-                              .BindingMember]
-                    .Present;
-    if (Active) {
-      ActiveCommands.push_back(I);
-      if (Command.Kind == TileMacroCommandKind::IOT)
-        ActiveIOTs.push_back(I);
-    }
-  }
-
-  auto emitRangeModifiers = [&](unsigned Member) {
-    const BoundValue &Value = P.Members[Member];
-    const auto &Desc = TileMacroBindingMembers[Member];
-    if (Value.Subview.Present) {
-      unsigned SourceSelect = Desc.Slot == TileMacroMemberSlot::Role1 ? 1 : 0;
-      emitToStreamer(Out, MCInstBuilder(LinxV5::B_SUBVIEW)
-                              .addImm(SourceSelect)
-                              .addReg(Value.Subview.Base)
-                              .addImm(Value.Subview.Offset)
-                              .addImm(Value.Subview.SizeCode));
-    }
-    if (Value.Assemble.Present)
-      emitToStreamer(Out, MCInstBuilder(LinxV5::B_ASSEMBLE)
-                              .addImm(Value.Assemble.Init)
-                              .addImm(Value.Assemble.Last)
-                              .addReg(Value.Assemble.Base)
-                              .addImm(Value.Assemble.Offset)
-                              .addImm(Value.Assemble.WriterSize));
-  };
-
-  for (unsigned I : ActiveCommands) {
-    const auto &Command = TileMacroCommands[Form.FirstCommand + I];
-    if (Command.Kind == TileMacroCommandKind::IOT) {
-      SmallVector<MCRegister, 2> Sources;
-      MCRegister Destination = LinxV5::NoRegister;
-      unsigned DestinationSize = 0;
-      for (unsigned M = 0; M != Command.NumMembers; ++M) {
-        unsigned Member =
-            TileMacroCommandMembers[Command.FirstMember + M].BindingMember;
-        if (!P.Members[Member].Present)
-          continue;
-        const auto *Binding = bindingForMember(Form, Member);
-        bool IsDestination =
-            Binding &&
-            (Binding->Kind == TileMacroBindingKind::LocalDestination ||
-             Binding->Kind == TileMacroBindingKind::PredicateTileDestination ||
-             Binding->Kind == TileMacroBindingKind::PredicateCellDestination);
-        if (IsDestination) {
-          Destination = P.Members[Member].Reg;
-          DestinationSize = P.Members[Member].SizeCode;
-        } else
-          Sources.push_back(P.Members[Member].Reg);
-      }
-      bool Last = !ActiveIOTs.empty() && I == ActiveIOTs.back();
-      if (Destination != LinxV5::NoRegister) {
-        if (Sources.empty())
-          emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
-                                  .addReg(Destination)
-                                  .addImm(P.PEMask)
-                                  .addImm(DestinationSize)
-                                  .addImm(Last));
-        else if (Sources.size() == 1)
-          emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
-                                  .addReg(Destination)
-                                  .addImm(P.PEMask)
-                                  .addImm(DestinationSize)
+            Emit(MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
+                                    .addReg(Destination)
+                                    .addImm(DestinationSize)
+                                    .addImm(Last)
+                                    .addReg(Sources[0])
+                                    .addReg(Sources[1]));
+        } else if (Sources.size() == 1)
+          Emit(MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
                                   .addImm(Last)
                                   .addReg(Sources[0]));
-        else
-          emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
-                                  .addReg(Destination)
-                                  .addImm(P.PEMask)
-                                  .addImm(DestinationSize)
+        else if (Sources.size() == 2)
+          Emit(MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
                                   .addImm(Last)
                                   .addReg(Sources[0])
                                   .addReg(Sources[1]));
-      } else if (Sources.size() == 1)
-        emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
-                                .addImm(P.PEMask)
-                                .addImm(Last)
-                                .addReg(Sources[0]));
-      else if (Sources.size() == 2)
-        emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                                .addImm(P.PEMask)
-                                .addImm(Last)
-                                .addReg(Sources[0])
-                                .addReg(Sources[1]));
-      for (unsigned M = 0; M != Command.NumMembers; ++M) {
-        unsigned Member =
-            TileMacroCommandMembers[Command.FirstMember + M].BindingMember;
-        if (P.Members[Member].Present)
-          emitRangeModifiers(Member);
-      }
-    } else if (Command.Kind == TileMacroCommandKind::IOS) {
-      for (unsigned M = 0; M != Command.NumMembers; ++M) {
-        unsigned Member =
-            TileMacroCommandMembers[Command.FirstMember + M].BindingMember;
-        if (!P.Members[Member].Present)
-          continue;
-        const auto *Binding = bindingForMember(Form, Member);
-        bool IsDestination =
-            Binding && Binding->Kind == TileMacroBindingKind::SharedDestination;
-        emitToStreamer(
-            Out, MCInstBuilder(LinxV5::B_IOS)
-                     .addImm(P.Members[Member].SharedID |
-                             (!IsDestination &&
-                                      !P.Members[Member].SharedReuse
-                                  ? 0x40
-                                  : 0))
-                     .addImm(P.PEMask)
-                     .addImm(IsDestination ? P.Members[Member].SizeCode : 0));
-        emitRangeModifiers(Member);
-      }
-    } else {
-      MCRegister Dst = LinxV5::R0;
-      MCRegister Sources[4] = {LinxV5::R0, LinxV5::R0, LinxV5::R0, LinxV5::R0};
-      for (unsigned M = 0; M != Command.NumMembers; ++M) {
-        unsigned Member =
-            TileMacroCommandMembers[Command.FirstMember + M].BindingMember;
-        if (!P.Members[Member].Present)
-          continue;
-        const auto &MemberDesc = TileMacroBindingMembers[Member];
-        if (MemberDesc.Slot == TileMacroMemberSlot::RegDst)
-          Dst = P.Members[Member].Reg;
-        else {
-          unsigned Slot = MemberDesc.Slot == TileMacroMemberSlot::RegSrc0   ? 0
-                          : MemberDesc.Slot == TileMacroMemberSlot::RegSrc1 ? 1
-                          : MemberDesc.Slot == TileMacroMemberSlot::RegSrc2 ? 2
-                                                                            : 3;
-          Sources[Slot] = P.Members[Member].Reg;
+        for (unsigned M = 0; M != Command.NumMembers; ++M) {
+          unsigned Member =
+              TileMacroCommandMembers[Command.FirstMember + M].BindingMember;
+          if (P.Members[Member].Present)
+            emitRangeModifiers(Member);
         }
+      } else if (Command.Kind == TileMacroCommandKind::IOS) {
+        for (unsigned M = 0; M != Command.NumMembers; ++M) {
+          unsigned Member =
+              TileMacroCommandMembers[Command.FirstMember + M].BindingMember;
+          if (!P.Members[Member].Present)
+            continue;
+          const auto *Binding = bindingForMember(Form, Member);
+          bool IsDestination =
+              Binding && Binding->Kind == TileMacroBindingKind::SharedDestination;
+          Emit(MCInstBuilder(LinxV5::B_IOS)
+                       .addImm(P.Members[Member].SharedID |
+                               (!IsDestination &&
+                                        !P.Members[Member].SharedReuse
+                                    ? 0x40
+                                    : 0))
+                       .addImm(IsDestination ? P.Members[Member].SizeCode : 0));
+          emitRangeModifiers(Member);
+        }
+      } else {
+        MCRegister Dst = LinxV5::R0;
+        MCRegister Sources[4] = {LinxV5::R0, LinxV5::R0, LinxV5::R0, LinxV5::R0};
+        for (unsigned M = 0; M != Command.NumMembers; ++M) {
+          unsigned Member =
+              TileMacroCommandMembers[Command.FirstMember + M].BindingMember;
+          if (!P.Members[Member].Present)
+            continue;
+          const auto &MemberDesc = TileMacroBindingMembers[Member];
+          if (MemberDesc.Slot == TileMacroMemberSlot::RegDst)
+            Dst = P.Members[Member].Reg;
+          else {
+            unsigned Slot = MemberDesc.Slot == TileMacroMemberSlot::RegSrc0   ? 0
+                            : MemberDesc.Slot == TileMacroMemberSlot::RegSrc1 ? 1
+                            : MemberDesc.Slot == TileMacroMemberSlot::RegSrc2 ? 2
+                                                                              : 3;
+            Sources[Slot] = P.Members[Member].Reg;
+          }
+        }
+        MCInstBuilder Builder(Command.Kind == TileMacroCommandKind::ExecMask
+                                  ? (Dst == LinxV5::R0 ? LinxV5::B_IOR_EXEC_MASK
+                                                      : LinxV5::B_IOR_EXEC_MASK_DST)
+                                  : LinxV5::B_IO);
+        if (Command.Kind != TileMacroCommandKind::ExecMask || Dst != LinxV5::R0)
+          Builder.addReg(Dst);
+        Builder.addReg(Sources[0]).addReg(Sources[1]).addReg(Sources[2]);
+        Emit(Builder);
+        if (Sources[3] != LinxV5::R0)
+          Emit(MCInstBuilder(LinxV5::B_IO)
+                                  .addReg(LinxV5::R0)
+                                  .addReg(Sources[3])
+                                  .addReg(LinxV5::R0)
+                                  .addReg(LinxV5::R0));
       }
-      MCInstBuilder Builder(Command.Kind == TileMacroCommandKind::ExecMask
-                                ? (Dst == LinxV5::R0 ? LinxV5::B_IOR_EXEC_MASK
-                                                    : LinxV5::B_IOR_EXEC_MASK_DST)
-                                : LinxV5::B_IO);
-      if (Command.Kind != TileMacroCommandKind::ExecMask || Dst != LinxV5::R0)
-        Builder.addReg(Dst);
-      Builder.addReg(Sources[0]).addReg(Sources[1]).addReg(Sources[2]);
-      emitToStreamer(Out, Builder);
-      if (Sources[3] != LinxV5::R0)
-        emitToStreamer(Out, MCInstBuilder(LinxV5::B_IO)
-                                .addReg(LinxV5::R0)
-                                .addReg(Sources[3])
-                                .addReg(LinxV5::R0)
-                                .addReg(LinxV5::R0));
+    }
+  };
+  if (Matches.size() == 1) {
+    expand(Matches.front(), [&](const MCInst &MI) { emitToStreamer(Out, MI); });
+    return false;
+  }
+
+  // A physical T/N binder can match both predicate representations. Accept
+  // replay only for corresponding tile/cell operands with one canonical form,
+  // and only if both complete expansions produce identical MC instructions.
+  auto isPredicatePair = [](const TileMacroFormDesc &A,
+                            const TileMacroFormDesc &B) {
+    if (A.CanonicalWithoutRuntimeState == B.CanonicalWithoutRuntimeState ||
+        A.NumBindings != B.NumBindings || A.ShapeKind != B.ShapeKind)
+      return false;
+    using Kind = TileMacroBindingKind;
+    bool HasPair = false;
+    for (unsigned I = 0; I < A.NumBindings; ++I) {
+      auto L = TileMacroBindings[A.FirstBinding + I].Kind;
+      auto R = TileMacroBindings[B.FirstBinding + I].Kind;
+      if (L == R)
+        continue;
+      if (!((L == Kind::PredicateCellSource && R == Kind::PredicateTileSource) ||
+            (R == Kind::PredicateCellSource && L == Kind::PredicateTileSource) ||
+            (L == Kind::PredicateCellDestination && R == Kind::PredicateTileDestination) ||
+            (R == Kind::PredicateCellDestination && L == Kind::PredicateTileDestination)))
+        return false;
+      HasPair = true;
+    }
+    return HasPair;
+  };
+  if (Matches.size() == 2 &&
+      isPredicatePair(*Matches[0].Form, *Matches[1].Form)) {
+    SmallVector<MCInst, 16> First, Second;
+    expand(Matches[0], [&](const MCInst &MI) { First.push_back(MI); });
+    expand(Matches[1], [&](const MCInst &MI) { Second.push_back(MI); });
+    auto sameInstruction = [](const MCInst &A, const MCInst &B) {
+      if (A.getOpcode() != B.getOpcode() ||
+          A.getNumOperands() != B.getNumOperands())
+        return false;
+      for (unsigned I = 0; I < A.getNumOperands(); ++I) {
+        const auto &X = A.getOperand(I);
+        const auto &Y = B.getOperand(I);
+        if (X.isReg() && Y.isReg() && X.getReg() == Y.getReg())
+          continue;
+        if (X.isImm() && Y.isImm() && X.getImm() == Y.getImm())
+          continue;
+        return false;
+      }
+      return true;
+    };
+    if (First.size() == Second.size() &&
+        std::equal(First.begin(), First.end(), Second.begin(), sameInstruction)) {
+      for (const MCInst &MI : First)
+        emitToStreamer(Out, MI);
+      return false;
     }
   }
-  return false;
+  return Error(IDLoc, "TileOp line matches multiple PTO 0.59 forms");
 }

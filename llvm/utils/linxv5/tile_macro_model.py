@@ -99,6 +99,10 @@ def align_normative_catalog(model):
             imported = deepcopy(form)
             imported["canonical"] = True
             imported["encoding"] = "E" + str(len(actual["forms"]))
+            imported["format"] = imported["format"].replace(", PEMask=AllPE", "")
+            imported["configs"] = [
+                entry for entry in imported["configs"] if entry[0] != "PEMask"
+            ]
             for entry in imported["configs"]:
                 if entry[0] == "CMode":
                     entry[3] = "Atomic" + entry[2]
@@ -175,8 +179,6 @@ def add_indexed_tlsu_range_forms(model):
             iots = [i for i, c in enumerate(f["commands"]) if c[0] == "IOT"]
             ordinal = max(f["commands"][i][1] for i in iots) + 1
             f["commands"].insert(iots[-1] + 1, ["IOT", ordinal, [[index, 0]]])
-            next(c for c in f["configs"] if c[0] == "PEMask")[8].append(
-                ["IOT", "PEMask", ordinal])
             op["forms"].append(f)
         if op["name"] == "MGATHER_MASK":
             # The intrinsic emitter binds index+destination, then predicate.
@@ -471,7 +473,6 @@ def add_address_forms(model):
         config("DataType", "Header", "DataType", optional=False),
         config("Layout", "DATR", "Layout"),
         config("PadValue", "DATR", "PadValueOrByteId", "Null"),
-        config("PEMask", "IOT", "PEMask", "AllPE"),
     ]
     dims = [
         config("Col", "DIM", "LB2", "1", True),
@@ -518,9 +519,6 @@ def add_address_forms(model):
     shared["bindings"][2][0] = "DstShared"
     shared["bindings"][2][2] = "SharedDestination"
     shared["commands"][-1][0] = "IOS"
-    for c in shared["configs"]:
-        if c[0] == "PEMask":
-            c[8][0][0] = "IOS"
     model["operations"][-1]["forms"].append(shared)
 
 

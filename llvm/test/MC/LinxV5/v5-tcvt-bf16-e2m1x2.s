@@ -14,5 +14,5 @@ B.DATR e2m1x2, byte0, Null, RNONE, NOSAT
 C.B.DIMI 32, ->lb0
 C.B.DIMI 1, ->lb1
 C.B.DIMI 1, ->lb2
-B.IOT T#1, mask=1111, last, ->T<128B>
+B.IOT T#1, last, ->T<128B>
 BSTOP

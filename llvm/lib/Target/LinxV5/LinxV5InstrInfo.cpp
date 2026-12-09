@@ -1225,11 +1225,11 @@ void LinxV5::addTileCopyDimensions(
   AddDimension(2, Descriptor.PhysicalCol, Descriptor.PhysicalColReg);
 }
 
-unsigned LinxV5::getTileCopyPEMask(const MachineInstr &MI) {
+unsigned LinxV5::getTileCopyActivePECount(const MachineInstr &MI) {
   return MI.getOpcode() == LinxV5::PseudoTCOPYDesc &&
                  MI.getNumExplicitOperands() > 8
              ? MI.getOperand(8).getImm()
-             : 0b1111;
+             : 4;
 }
 
 static bool hasInlineAsmDimension(StringRef Text, unsigned Dimension) {
@@ -1572,7 +1572,7 @@ LinxV5::TileDescriptor LinxV5::getTileSpillDescriptor(const MachineInstr &MI) {
                    static_cast<unsigned>(MI.getOperand(7).getImm())};
   if (MI.getNumExplicitOperands() > 8) {
     D.PredicateBasisType = MI.getOperand(8).getImm();
-    D.PEMask = MI.getOperand(9).getImm();
+    D.ActivePECount = MI.getOperand(9).getImm();
   }
   return D;
 }
@@ -1582,7 +1582,7 @@ void LinxV5::addTileSpillDescriptor(MachineInstrBuilder &MI,
   MI.addImm(D.ValidCol).addImm(D.ValidRow).addImm(D.PhysicalCol)
       .addImm(D.DataType).addImm(D.Layout).addImm(D.SizeCode);
   if (D.getStorageKind() == TileStorageKind::PredicateCell)
-    MI.addImm(D.PredicateBasisType).addImm(D.PEMask);
+    MI.addImm(D.PredicateBasisType).addImm(D.ActivePECount);
 }
 
 LinxV5::TileDescriptor
@@ -1591,7 +1591,7 @@ LinxV5::getPredicateSpillCarrier(const TileDescriptor &D) {
   // numeric carrier owns its own capacity; a PredicateCell's U8 allocation
   // cannot be reused as the allocation size of its 16/32-bit representation.
   if (D.PackedPredicate || D.HasRuntimeDimensions || D.ValidRowReg ||
-      D.ValidColReg || D.PhysicalColReg || D.PEMask != 15 ||
+      D.ValidColReg || D.PhysicalColReg || D.ActivePECount != 4 ||
       (D.Layout != LinxV5Op::ArgFormat::CUBE_M16 &&
        D.Layout != LinxV5Op::ArgFormat::CUBE_M32) ||
       (D.PredicateBasisType != LinxV5Op::DataType::S16 &&
@@ -1946,7 +1946,7 @@ getMatrixInlineAsmAttributes(MachineInstr &MI, StringRef Text) {
 
 struct MatrixInlineAsmSources {
   SmallVector<MachineOperand *, 6> Local;
-  SmallVector<MachineOperand *, 4> Shared;
+  unsigned SharedCount = 0;
 };
 
 // Constraint slots can include unused CScale/scale carriers and need not be in
@@ -1962,6 +1962,24 @@ getMatrixInlineAsmSources(MachineInstr &MI, StringRef Text) {
     if (!Shared && !Line.consume_front("B.IOT "))
       continue;
     Line = Line.ltrim();
+    // Fixed SharedTileSlot inputs use S${n:c}, not a Shared register
+    // constraint. Count the source only after resolving its six-bit ID.
+    if (Shared && Line.consume_front_insensitive("S")) {
+      Line.consume_back_insensitive(".reuse");
+      unsigned Slot;
+      if (Line.consume_front("${")) {
+        unsigned Index;
+        if (!Line.consume_back(":c}") || Line.getAsInteger(10, Index))
+          return None;
+        MachineOperand *Operand = getAsmOperand(&MI, Index);
+        if (!Operand || !Operand->isImm() || !isUInt<6>(Operand->getImm()))
+          return None;
+      } else if (Line.getAsInteger(10, Slot) || !isUInt<6>(Slot)) {
+        return None;
+      }
+      ++Result.SharedCount;
+      continue;
+    }
     unsigned Count = 0;
     while (Line.startswith("$")) {
       MachineOperand *Source = nullptr;
@@ -1972,7 +1990,7 @@ getMatrixInlineAsmSources(MachineInstr &MI, StringRef Text) {
           ++Count > (Shared ? 1u : 2u))
         return None;
       if (Shared)
-        Result.Shared.push_back(Source);
+        ++Result.SharedCount;
       else
         Result.Local.push_back(Source);
       Line = Line.drop_front(After - Line.data()).ltrim();
@@ -2015,7 +2033,7 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
   Optional<InlineAsmDimension> PhysicalColDim =
       getInlineAsmDimensionOperand(MI, Text, 2);
   bool HasPhysicalCol = hasInlineAsmDimension(Text, 2);
-  unsigned PEMask = 0b1111;
+  unsigned ActivePECount = 4;
   if (!ValidColDim || !ValidRowDim || !PhysicalColDim)
     return None;
   if (!HasPhysicalCol)
@@ -2083,7 +2101,7 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
     auto GroupSize = [IsMX](unsigned Type) {
       return 1u + (IsMX && LinxV5Op::matrixMXTypeNeedsScale(Type));
     };
-    unsigned SharedCount = Sources->Shared.size();
+    unsigned SharedCount = Sources->SharedCount;
     unsigned RightGroup = GroupSize(*MatrixRightType);
     bool SharedLeft = SharedCount == GroupSize(*MatrixLeftType) + RightGroup;
     if (SharedCount && !SharedLeft && SharedCount != RightGroup)
@@ -2105,7 +2123,7 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
       if (GroupM == 16 || GroupM == 32 || GroupM == 48 || GroupM == 64 ||
           GroupM == 96 || GroupM == 128) {
         unsigned Rows = GroupM <= 64 ? 16 : 32;
-        PEMask = 0b1111 & (0b1111 << (4 - GroupM / Rows));
+        ActivePECount = (GroupM + Rows - 1) / Rows;
         return true;
       }
       if (GroupM > 0 && GroupM <= 128)
@@ -2282,9 +2300,9 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
   }
   LinxV5::TileDescriptor Descriptor{
       *DataType, *Layout, ValidRow, ValidCol, PhysicalCol, *SizeCode};
-  Descriptor.PEMask = PEMask;
+  Descriptor.ActivePECount = ActivePECount;
   if (HasRuntimeDimensions) {
-    if (PEMask != 0b1111)
+    if (ActivePECount != 4)
       return None;
     Descriptor.DimensionRegs = {ValidColDim->Reg, ValidRowDim->Reg,
                                 PhysicalColDim->Reg};
@@ -2530,17 +2548,6 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
         LinxV5Op::DataType::U8, *Layout, *ValidRow, *ValidCol, *PhysicalCol,
         *SizeCode};
     Descriptor.PredicateBasisType = *DataType;
-    size_t Binding = Text.rfind("B.IOT");
-    if (Binding != StringRef::npos) {
-      StringRef Line = Text.drop_front(Binding).split('\n').first;
-      size_t Mask = Line.find("mask=");
-      unsigned Value;
-      if (Mask == StringRef::npos ||
-          Line.drop_front(Mask + 5).split(',').first.trim()
-              .getAsInteger(2, Value) || Value > 15)
-        return None;
-      Descriptor.PEMask = Value;
-    }
     return checkedTileDescriptor(WithDimensions(Descriptor));
   }
   bool IsLogical = Text.startswith("BSTART.TEPL TAND,") ||
@@ -2692,7 +2699,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
     Result.DataType = MI.getOperand(6).getImm();
     Result.Layout = MI.getOperand(7).getImm();
     Result.SizeCode = MI.getOperand(1).getImm();
-    Result.PEMask = LinxV5::getTileCopyPEMask(MI);
+    Result.ActivePECount = LinxV5::getTileCopyActivePECount(MI);
     Result.PackedPredicate = MI.getOpcode() == LinxV5::PseudoPCOPYDesc;
     Result.ValidCol = Dimension(3, Result.ValidColReg, Result.ValidColDef,
                                 Result.ValidColMerge);
@@ -3348,8 +3355,8 @@ void LinxV5InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
         .addReg(SrcReg, getKillRegState(KillSrc));
     LinxV5::addTileCopyDimensions(Copy, Descriptor);
     Copy.addImm(Descriptor.DataType).addImm(Descriptor.Layout);
-    if (Descriptor.PEMask != 0b1111)
-      Copy.addImm(Descriptor.PEMask);
+    if (Descriptor.ActivePECount != 4)
+      Copy.addImm(Descriptor.ActivePECount);
   } else {
     BuildMI(MBB, MBBI, DL, get(LinxV5::ORI), DstReg)
         .addReg(SrcReg, getKillRegState(KillSrc))

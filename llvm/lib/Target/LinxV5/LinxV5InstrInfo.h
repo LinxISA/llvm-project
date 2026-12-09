@@ -164,7 +164,7 @@ struct TileDescriptor {
   std::array<int64_t, 3> DimensionImms = {1, 1, 1};
   bool HasRuntimeDimensions = false;
   MachineInstr *RuntimeDimensionProducer = nullptr;
-  unsigned PEMask = 0b1111;
+  unsigned ActivePECount = 4;
 
   // Existing producer encodings are canonical: retain the predicate basis
   // rather than duplicating a mutable storage-kind flag that can go stale.
@@ -191,7 +191,7 @@ struct TileDescriptor {
            DimensionImms == Other.DimensionImms &&
            HasRuntimeDimensions == Other.HasRuntimeDimensions &&
            RuntimeDimensionProducer == Other.RuntimeDimensionProducer &&
-           PEMask == Other.PEMask;
+           ActivePECount == Other.ActivePECount;
   }
 };
 
@@ -204,7 +204,7 @@ void addTileCopyDimensions(
     MachineInstrBuilder &Copy, const TileDescriptor &Descriptor,
     const MachineInstr *LocalQueuePublication = nullptr,
     function_ref<bool(const MachineInstr &)> IsQueueCopy = nullptr);
-unsigned getTileCopyPEMask(const MachineInstr &MI);
+unsigned getTileCopyActivePECount(const MachineInstr &MI);
 
 struct LocalTileABIInfo {
   unsigned ArgumentIndex = 0;

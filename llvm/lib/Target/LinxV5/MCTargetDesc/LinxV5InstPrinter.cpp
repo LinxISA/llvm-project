@@ -554,16 +554,6 @@ void LinxV5InstPrinter::printTileSizeWithBracket(
     O << "<" << TileSizes[Imm] << ">";
 }
 
-void LinxV5InstPrinter::printPE_MASK(const MCInst *MI, unsigned OpNo,
-                    const MCSubtargetInfo &STI, raw_ostream &O) {
-  // v5 PE_MASK: 4-bit {PE0,PE1,PE2,PE3}, 1000=PE0..1111=all. Print as
-  // "mask=NNNN" binary for readability.
-  if (MI->getOperand(OpNo).isImm()) {
-    unsigned Imm = MI->getOperand(OpNo).getImm();
-    O << "mask=" << ((Imm >> 3) & 1) << ((Imm >> 2) & 1) << ((Imm >> 1) & 1) << (Imm & 1);
-  }
-}
-
 void LinxV5InstPrinter::printSharedTID(const MCInst *MI, unsigned OpNo,
                     const MCSubtargetInfo &STI, raw_ostream &O) {
   // PTO v0.58 reissue: Shared architectural ID prints as "S" followed by the
@@ -617,27 +607,19 @@ void LinxV5InstPrinter::printB_IOR(const MCInst *MI,
   }
 }
 
-// PTO v0.58 reissue: print a complete B.IOS binder. TSize=0 selects the
-// source form ("B.IOS S17, mask=1111"); a nonzero TSize selects the
-// destination form ("B.IOS mask=0011, ->S12<128B>"). Operands:
-// 0=SharedTID, 1=PE_MASK, 2=TSize.
+// B.IOS operands are the Shared ID/lifetime and optional capacity.
 void LinxV5InstPrinter::printB_IOS(const MCInst *MI, const MCSubtargetInfo &STI,
                                    raw_ostream &O) {
-  unsigned TSize = MI->getOperand(2).getImm();
+  unsigned TSize = MI->getOperand(1).getImm();
   O << "\tB.IOS\t";
   if (TSize == 0) {
-    // source form
     printSharedTID(MI, 0, STI, O);
     if ((MI->getOperand(0).getImm() & 0x40) == 0)
       O << ".reuse";
-    O << ", ";
-    printPE_MASK(MI, 1, STI, O);
   } else {
-    // destination form
-    printPE_MASK(MI, 1, STI, O);
-    O << ", ->";
+    O << "->";
     printSharedTID(MI, 0, STI, O);
-    printTileSizeWithBracket(MI, 2, STI, O);
+    printTileSizeWithBracket(MI, 1, STI, O);
   }
 }
 
@@ -1272,28 +1254,7 @@ static const std::unordered_map<unsigned, const char *> TileOpMap = {
     {0b1110100, "TPARTMIN"},
 };
 
-static StringRef getCanonicalPEMaskName(unsigned Mask) {
-  switch (Mask) {
-  case 0x0:
-    return "NoPE";
-  case 0x8:
-    return "PE0";
-  case 0x4:
-    return "PE1";
-  case 0x2:
-    return "PE2";
-  case 0x1:
-    return "PE3";
-  case 0xc:
-    return "PE0_1";
-  case 0xe:
-    return "PE0_1_2";
-  case 0xf:
-    return "AllPE";
-  default:
-    return "";
-  }
-}
+
 
 static unsigned getTileMacroTypeBits(unsigned DataType) {
   switch (DataType) {

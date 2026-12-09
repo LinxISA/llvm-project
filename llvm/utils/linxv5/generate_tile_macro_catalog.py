@@ -129,7 +129,6 @@ def target_slot(slot: str) -> str:
         "LB0": "LB0",
         "LB1": "LB1",
         "LB2": "LB2",
-        "PE_MASK": "PEMask",
     }
     try:
         return slots[slot]
@@ -301,7 +300,7 @@ def enrich_tcvt_assemble_variants(catalog: dict) -> None:
             expansion["macro_format"] = (
                 "TCVT <Row=Derived, Col, ValidRow=Row, ValidCol=Col, "
                 "SrcDataType, DstDataType?, RMode?, Sat?, Canonicalize?, "
-                "Layout?, PadValue?, PEMask=AllPE>, SrcTile0, "
+                "Layout?, PadValue?>, SrcTile0, "
                 f"[parent=ParentRef, offset=0, assemble={phase.lower()}, "
                 "writer=WriterSize]"
             )
@@ -679,7 +678,7 @@ def enrich_mx_emitted_order_variants(catalog: dict) -> None:
                 "TMATMUL_MX_ACC <M=1, N=1, K=1, AType, BType?, RMode?, Sat?, "
                 "PreMode=0, PostMode=0, PostScale=0, RowMax=0, GroupMax=0, "
                 "RowMaxInit=0, FlushToZero=0, TransposeA=0, TransposeB=0, "
-                "CScale=0, PEMask=AllPE, CCTRL=InternalAccHint>, AccTile, SharedB, ScaleB, LocalA, "
+                "CScale=0, CCTRL=InternalAccHint>, AccTile, SharedB, ScaleB, LocalA, "
                 "ScaleA, CScaleTile{if CScale}, ->DstTile<Size>"
             )
             form["macro_format"] = expansion["macro_format"]
@@ -904,7 +903,7 @@ enum class TileMacroTargetKind : uint8_t {{ Header, DATR, FPATR, DIM, IOT, IOS }
 enum class TileMacroTargetSlot : uint8_t {{
   DataType, Layout, Canonicalize, PadValueOrByteId, CMode, RMode, Sat, PredInv, ZeroMask,
   PreQuantMode, ReluMode, GroupNCode, RowMaxEn, GroupMaxEn, RowMaxInit,
-  MaxAbsEn, TransA, TransB, CScaleEn, LB0, LB1, LB2, PEMask
+  MaxAbsEn, TransA, TransB, CScaleEn, LB0, LB1, LB2
 }};
 
 struct TileMacroOperationDesc {{

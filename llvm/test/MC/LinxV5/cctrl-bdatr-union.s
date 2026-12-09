@@ -9,7 +9,7 @@
 BSTART.CUBE TMATMUL.ACC, FP16
 B.DATR FP32, byte0, Zero, RNONE, NOSAT
 B.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-B.IOT t#1, mask=1111, last
+B.IOT t#1, last
 BSTOP
 
 # CHECK: BSTART.{{(CUBE )?}}TMATMUL.ACC{{,?}} FP16
@@ -17,14 +17,14 @@ BSTOP
 BSTART.CUBE TMATMUL.ACC, FP16
 B.DATR FP32, byte0, Max, RNONE, NOSAT
 B.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-B.IOT t#1, mask=1111, last
+B.IOT t#1, last
 BSTOP
 
 # CHECK: BSTART.{{(CUBE )?}}TGEMV.ACC{{,?}} FP32
 # CHECK-NEXT: B.DATR FP32, byte0, CCTRL.InternalAccHint
 BSTART.CUBE TGEMV.ACC, FP32
 B.DATR FP32, byte0, CCTRL.InternalAccHint, RNONE, NOSAT
-B.IOT t#1, mask=1111, last
+B.IOT t#1, last
 BSTOP
 
 # CHECK: BSTART.{{(CUBE )?}}TMATMUL.ACC{{,?}} FP16
@@ -32,7 +32,7 @@ BSTOP
 BSTART.CUBE TMATMUL.ACC, FP16
 B.DATR FP32, byte0, Null, RNONE, NOSAT
 B.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-B.IOT t#1, mask=1111, last
+B.IOT t#1, last
 BSTOP
 
 # Same raw encoding outside a CUBE Matrix bundle keeps the PadValue name:
@@ -40,5 +40,5 @@ BSTOP
 # CHECK-NEXT: B.DATR FP32, byte0, Max
 BSTART.TLSU TMOV, FP32
 B.DATR FP32, byte0, Max, RNONE, NOSAT
-B.IOT t#1, mask=1111, last
+B.IOT t#1, last
 BSTOP

@@ -179,20 +179,7 @@ enum TOF {
 };
 } // namespace LinxV5II
 
-// B.IOT/B.IOS SizeCode / PEMode helpers (PTO-ISA commit 1e91bf9, ADR 0069).
-//
-// SizeCode  : 4-bit, Inst{18-15}. 0 is the source-only encoding; B.IOT
-//             destination uses 1..12 (128 B..256 KiB per PE), B.IOS
-//             destination uses 1..12 (128 B..256 KiB per core-wide object); 13..15 are
-//             reserved.
-//
-// PEMode    : 3-bit, Inst{11-9}. The common decoder expands it to a fixed
-//             four-PE semantic mask (PE0 sits at bit 3):
-//               0->0000  1->1000(PE0)  2->0100(PE1)  3->0010(PE2)
-//               4->0001(PE3)  5->1100(PE0+PE1)  6->1110(PE0+PE1+PE2)
-//               7->1111(all)
-//             Masks with no PEMode (0011,0101,0110,0111,1001,1010,1011,1101)
-//             are not encodable and must be rejected.
+// B.IOT/B.IOS capacity helpers. Bits [11:9] are reserved zero.
 namespace LinxV5SizeCode {
 constexpr unsigned LocalMaxSizeCode = 12;   // B.IOT destination 1..12
 constexpr unsigned SharedMaxSizeCode = 12;  // B.IOS destination 1..12
@@ -225,25 +212,7 @@ inline StringRef sizeCodeToString(unsigned Code) {
 }
 } // namespace LinxV5SizeCode
 
-namespace LinxV5PEMode {
 
-/// PEMode value -> 4-bit semantic mask (bit 3 is PE0).
-constexpr unsigned MaskForMode[8] = {0, 8, 4, 2, 1, 12, 14, 15};
-
-/// 4-bit semantic mask -> PEMode, or None if the mask has no PEMode.
-inline Optional<unsigned> modeForMask(unsigned Mask) {
-  for (unsigned Mode = 0; Mode < 8; ++Mode)
-    if (MaskForMode[Mode] == Mask)
-      return Mode;
-  return None;
-}
-
-/// PEMode value -> 4-bit semantic mask. Mode must be 0..7.
-inline unsigned maskForMode(unsigned Mode) {
-  assert(Mode < 8 && "PEMode must be 0..7");
-  return MaskForMode[Mode];
-}
-} // namespace LinxV5PEMode
 
 namespace LinxV5TileCall {
 struct TileCallEntry {

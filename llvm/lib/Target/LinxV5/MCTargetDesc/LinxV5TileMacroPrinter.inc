@@ -190,52 +190,44 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
     return false;
   };
 
-  unsigned CommonMask = 0xf;
-  bool HaveMask = false;
-  auto recordMask = [&](unsigned Mask) {
-    if (!HaveMask) {
-      HaveMask = true;
-      CommonMask = Mask;
-    }
-  };
   auto decodeIOTForMacro =
       [&](const MCInst &Inst, SmallVectorImpl<MCRegister> &Sources,
           MCRegister &Destination, unsigned &DestinationSize) {
         switch (Inst.getOpcode()) {
         case LinxV5::B_IOT_NoSrc_Dst:
           Destination = Inst.getOperand(0).getReg();
-          recordMask(Inst.getOperand(1).getImm());
-          DestinationSize = Inst.getOperand(2).getImm();
+
+          DestinationSize = Inst.getOperand(1).getImm();
           return true;
         case LinxV5::B_IOT_OneSrc_Dst:
         case LinxV5::B_IOT_OneSrc_Dst_Reuse:
           Destination = Inst.getOperand(0).getReg();
-          recordMask(Inst.getOperand(1).getImm());
-          DestinationSize = Inst.getOperand(2).getImm();
-          Sources.push_back(Inst.getOperand(4).getReg());
+
+          DestinationSize = Inst.getOperand(1).getImm();
+          Sources.push_back(Inst.getOperand(3).getReg());
           return true;
         case LinxV5::B_IOT_TwoSrc_Dst:
         case LinxV5::B_IOT_TwoSrc_Dst_Reuse0:
         case LinxV5::B_IOT_TwoSrc_Dst_Reuse1:
         case LinxV5::B_IOT_TwoSrc_Dst_ReuseBoth:
           Destination = Inst.getOperand(0).getReg();
-          recordMask(Inst.getOperand(1).getImm());
-          DestinationSize = Inst.getOperand(2).getImm();
+
+          DestinationSize = Inst.getOperand(1).getImm();
+          Sources.push_back(Inst.getOperand(3).getReg());
           Sources.push_back(Inst.getOperand(4).getReg());
-          Sources.push_back(Inst.getOperand(5).getReg());
           return true;
         case LinxV5::B_IOT_OneSrc_NoDst:
         case LinxV5::B_IOT_OneSrc_NoDst_Reuse:
-          recordMask(Inst.getOperand(0).getImm());
-          Sources.push_back(Inst.getOperand(2).getReg());
+
+          Sources.push_back(Inst.getOperand(1).getReg());
           return true;
         case LinxV5::B_IOT_TwoSrc_NoDst:
         case LinxV5::B_IOT_TwoSrc_NoDst_Reuse0:
         case LinxV5::B_IOT_TwoSrc_NoDst_Reuse1:
         case LinxV5::B_IOT_TwoSrc_NoDst_ReuseBoth:
-          recordMask(Inst.getOperand(0).getImm());
+
+          Sources.push_back(Inst.getOperand(1).getReg());
           Sources.push_back(Inst.getOperand(2).getReg());
-          Sources.push_back(Inst.getOperand(3).getReg());
           return true;
         default:
           return false;
@@ -419,7 +411,7 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
         unsigned EncodedSharedID = Commands[Pos].getOperand(0).getImm();
         Members[Member].SharedID = EncodedSharedID & 0x3f;
         Members[Member].SharedReuse = (EncodedSharedID & 0x40) == 0;
-        Members[Member].SizeCode = Commands[Pos].getOperand(2).getImm();
+        Members[Member].SizeCode = Commands[Pos].getOperand(1).getImm();
         bool Destination =
             bindingForMember(Member) &&
             bindingForMember(Member)->Kind ==
@@ -428,7 +420,7 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
                              Members[Member].SizeCode > 12)) ||
             (!Destination && Members[Member].SizeCode != 0))
           return false;
-        recordMask(Commands[Pos].getOperand(1).getImm());
+
         unsigned CommandStart = Pos;
         ++Pos;
         SmallVector<unsigned, 1> RangeSources;
@@ -729,12 +721,7 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
     }
     if (configTarget(Config, TileMacroTargetKind::IOT) ||
         configTarget(Config, TileMacroTargetKind::IOS)) {
-      if (CommonMask == 0xf && Config.Default &&
-          StringRef(Config.Default) == "AllPE")
-        continue;
-      separator();
-      O << getCanonicalPEMaskName(CommonMask);
-      continue;
+      return false;
     }
     const auto *Target = configTarget(Config, TileMacroTargetKind::DATR);
     if (!Target || !DATR)

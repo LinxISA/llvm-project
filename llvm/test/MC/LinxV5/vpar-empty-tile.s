@@ -10,18 +10,18 @@
 
 # CHECK: BSTART.TLOAD U8
 # CHECK-NEXT: C.B.DIMI 1, ->lb0
-# CHECK-NEXT: B.IOT mask=1111, last, ->t<128B>
+# CHECK-NEXT: B.IOT ->t<128B>, last
 # CHECK-NEXT: BSTOP
 BSTART.TLSU TLOAD, U8
 C.B.DIMI 1, ->lb0
-B.IOT mask=1111, last, ->t<128B>
+B.IOT last, ->t<128B>
 BSTOP
 
 # CHECK: BSTART.TLOAD U8
 # CHECK-NEXT: C.B.DIMI 1, ->lb0
-# CHECK-NEXT: B.IOT mask=1111, last, ->u<128B>
+# CHECK-NEXT: B.IOT ->u<128B>, last
 # CHECK-NEXT: BSTOP
 BSTART.TLSU TLOAD, U8
 C.B.DIMI 1, ->lb0
-B.IOT mask=1111, last, ->u<128B>
+B.IOT last, ->u<128B>
 BSTOP

@@ -9,7 +9,7 @@
 BSTART.TEPL TCVT, FP32
 B.DATR FP16, byte0, Null, RNONE, nosat
 C.B.DIMI 32, ->lb1
-B.IOT T#1, mask=1111, last, ->T<128B>
+B.IOT T#1, last, ->T<128B>
 C.B.DIMI 16, ->lb1
 # PHYS: BSTART.TEPL TCVT
 # PHYS: C.B.DIMI 16,
@@ -19,13 +19,13 @@ BSTART.TEPL TADD, FP32
 B.DATR CUBE_M32.normal, Null
 B.DATR CUBE_M32.normal, Null
 C.B.DIMI 32, ->lb1
-B.IOT T#1, U#1, mask=1111, last, ->T<128B>
+B.IOT T#1, U#1, last, ->T<128B>
 # PHYS: BSTART.TEPL TADD
 
 # A named CCTRL must not hide the independent ByteId bits.
 BSTART.CUBE TMATMUL.ACC, FP32
 B.DATR FP32, byte1, CCTRL.RawAccumulatorInternalAccHint, RNONE, nosat
 B.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-B.IOT M#1, mask=1111
-B.IOT T#1, U#1, mask=1111, last, ->N<128B>
+B.IOT M#1
+B.IOT T#1, U#1, last, ->N<128B>
 # PHYS: BSTART.{{(CUBE )?}}TMATMUL.ACC{{,?}}

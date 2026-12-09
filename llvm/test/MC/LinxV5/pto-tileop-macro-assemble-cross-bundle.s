@@ -12,14 +12,14 @@ BSTART.TEPL TADD, FP32
 C.B.DIMI 8, ->lb0
 C.B.DIMI 64, ->lb1
 C.B.DIMI 64, ->lb2
-B.IOT T#1, T#2, mask=1111, last, ->T<2KB>
+B.IOT T#1, T#2, last, ->T<2KB>
 B.ASSEMBLE 1, 0, a0, 0, 5
 
 BSTART.TEPL TADD, FP32
 C.B.DIMI 8, ->lb0
 C.B.DIMI 64, ->lb1
 C.B.DIMI 64, ->lb2
-B.IOT T#1, T#2, mask=1111, last
+B.IOT T#1, T#2, last
 B.ASSEMBLE 0, 1, a0, 4, 5
 BSTOP
 
@@ -30,6 +30,6 @@ BSTOP
 # PHYSICAL-NEXT: B.DIM{{.*}}0
 # PHYSICAL-NEXT: B.DIM{{.*}}1
 # PHYSICAL-NEXT: B.DIM{{.*}}2
-# PHYSICAL-NEXT: B.IOT{{.*}}t#1, t#2, mask=1111, last
+# PHYSICAL-NEXT: B.IOT{{.*}}t#1, t#2, last
 # PHYSICAL-NEXT: B.ASSEMBLE{{.*}}0, 1, a0, 4, 5
 # PHYSICAL-NEXT: BSTOP

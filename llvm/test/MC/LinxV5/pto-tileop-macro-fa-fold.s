@@ -11,9 +11,9 @@ B.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
 B.DIM a5, 0, ->lb0
 C.B.DIMI 128, ->lb1
 C.B.DIMI 128, ->lb2
-B.IOS S0.reuse, mask=1111
-B.IOT N#1.reuse, mask=1111
-B.IOT mask=1111, last, ->M<16KB>
+B.IOS S0.reuse
+B.IOT N#1.reuse
+B.IOT last, ->M<16KB>
 
 # The accumulator form splits three logical local operands over three IOTs
 # and interleaves the shared operand.
@@ -23,10 +23,10 @@ B.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
 B.DIM s2, 0, ->lb0
 C.B.DIMI 128, ->lb1
 C.B.DIMI 128, ->lb2
-B.IOT U#1.reuse, mask=1111
-B.IOS S0.reuse, mask=1111
-B.IOT M#1.reuse, mask=1111
-B.IOT mask=1111, last, ->N<16KB>
+B.IOT U#1.reuse
+B.IOS S0.reuse
+B.IOT M#1.reuse
+B.IOT last, ->N<16KB>
 
 # The CUBE-layout TSTORE derives Row from encoded ValidRow, then omits the equal default
 # ValidRow while preserving the nondefault ValidCol and address pair.
@@ -34,14 +34,14 @@ BSTART.TLSU TSTORE, FP32
 B.DATR M322ND.normal, Null
 C.B.DIMI 128, ->lb0
 C.B.DIMI 32, ->lb1
-B.IOT T#1.reuse, mask=1111, last
+B.IOT T#1.reuse, last
 B.IOR [a0, a4], []
 
 # Missing lb0/lb2 commands retain the Tile block default of 1 and must not
 # prevent the physical block from folding back into a macro instruction.
 BSTART.TEPL TEXPANDS, FP32
 C.B.DIMI 32, ->lb1
-B.IOT mask=1111, last, ->T<128B>
+B.IOT last, ->T<128B>
 B.IOR [a7], []
 addi zero, 0, ->zero
 

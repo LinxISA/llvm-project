@@ -129,7 +129,7 @@ public:
       const auto &D = *Descriptor;
       if (D.PredicateBasisType != 31 ||
           D.PackedPredicate || D.HasRuntimeDimensions || D.ValidRowReg ||
-          D.ValidColReg || D.PhysicalColReg || D.PEMask != 0b1111 ||
+          D.ValidColReg || D.PhysicalColReg || D.ActivePECount != 4 ||
           (D.Layout != LinxV5Op::ArgFormat::NORM &&
            D.Layout != LinxV5Op::ArgFormat::CUBE_M16 &&
            D.Layout != LinxV5Op::ArgFormat::CUBE_M32))

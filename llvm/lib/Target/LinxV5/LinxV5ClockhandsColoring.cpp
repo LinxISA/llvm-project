@@ -533,7 +533,149 @@ static void invalidateParentRangeAliases(ParentRangeEnvironment &Environment,
   }
 }
 
-static Optional<std::pair<Register, bool>> findEquivalentBranchSource(
+static bool areLockstepPhaseCounters(MachineFunction &MF,
+                                     const TargetRegisterInfo &TRI,
+                                     const DenseSet<MachineBasicBlock *> &Scope,
+                                     Register A, Register B) {
+  if (!A.isPhysical() || !B.isPhysical() || A == B)
+    return false;
+  MachineBasicBlock *SeedBlock = nullptr;
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 2> DefsA;
+    SmallVector<MachineInstr *, 2> DefsB;
+    for (MachineInstr &MI : MBB) {
+      for (const MachineOperand &MO : MI.operands())
+        if (MO.isRegMask() &&
+            (MO.clobbersPhysReg(A) || MO.clobbersPhysReg(B)))
+          return false;
+      if (MI.definesRegister(A, &TRI))
+        DefsA.push_back(&MI);
+      if (MI.definesRegister(B, &TRI))
+        DefsB.push_back(&MI);
+    }
+    bool ReachesScope = Scope.count(&MBB);
+    if (!ReachesScope) {
+      SmallVector<MachineBasicBlock *, 8> Pending(MBB.succ_begin(),
+                                                   MBB.succ_end());
+      DenseSet<MachineBasicBlock *> Visited;
+      while (!Pending.empty() && !ReachesScope) {
+        MachineBasicBlock *Current = Pending.pop_back_val();
+        if (!Visited.insert(Current).second)
+          continue;
+        if (Scope.count(Current)) {
+          ReachesScope = true;
+          break;
+        }
+        Pending.append(Current->succ_begin(), Current->succ_end());
+      }
+    }
+    if (!ReachesScope)
+      continue;
+    if (DefsA.size() != DefsB.size() || DefsA.size() > 1)
+      return false;
+    if (DefsA.empty())
+      continue;
+    MachineInstr &DefA = *DefsA.front();
+    MachineInstr &DefB = *DefsB.front();
+    bool SameZeroSeed = DefA.getNumOperands() > 1 &&
+                        DefB.getNumOperands() > 1 &&
+                        DefA.getOperand(1).isReg() &&
+                        DefB.getOperand(1).isReg() &&
+                        DefA.getOperand(1).getReg() == LinxV5::R0 &&
+                        DefB.getOperand(1).getReg() == LinxV5::R0;
+    if (SameZeroSeed)
+      for (MachineInstr &MI : MBB) {
+        if (&MI == &DefA)
+          break;
+        if (MI.isTerminator())
+          return false;
+        for (const MachineOperand &MO : MI.operands())
+          if (MO.isReg() && MO.isUse() &&
+              (MO.getReg() == A || MO.getReg() == B))
+            return false;
+      }
+    if (DefA.getOpcode() != DefB.getOpcode() ||
+        DefA.getNumOperands() != DefB.getNumOperands() ||
+        (DefA.getOpcode() != TargetOpcode::COPY &&
+         DefA.getOpcode() != LinxV5::ADDI &&
+         DefA.getOpcode() != LinxV5::SUBI &&
+         DefA.getOpcode() != LinxV5::ORI))
+      return false;
+    auto NextA = std::next(DefA.getIterator());
+    while (NextA != MBB.end() && NextA->isDebugInstr())
+      ++NextA;
+    if (NextA == MBB.end() || &*NextA != &DefB)
+      return false;
+    for (unsigned I = 1; I < DefA.getNumOperands(); ++I) {
+      const MachineOperand &OA = DefA.getOperand(I);
+      const MachineOperand &OB = DefB.getOperand(I);
+      if (OA.getType() != OB.getType())
+        return false;
+      if (OA.isReg()) {
+        Register RA = OA.getReg();
+        Register RB = OB.getReg();
+        if (SameZeroSeed && I == 1 && RA == LinxV5::R0 &&
+            RB == LinxV5::R0) {
+          if (SeedBlock && SeedBlock != &MBB)
+            return false;
+          SeedBlock = &MBB;
+          continue;
+        }
+        if (I == 1 && RA == A && RB == B)
+          continue;
+        if (RA != RB)
+          return false;
+      } else if (OA.isImm()) {
+        if (OA.getImm() != OB.getImm())
+          return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  if (!SeedBlock)
+    return false;
+  auto Dominates = [&](MachineBasicBlock *Target) {
+    if (Target == SeedBlock || SeedBlock == &MF.front())
+      return true;
+    SmallVector<MachineBasicBlock *, 16> Pending{&MF.front()};
+    DenseSet<MachineBasicBlock *> Visited;
+    while (!Pending.empty()) {
+      MachineBasicBlock *Current = Pending.pop_back_val();
+      if (Current == SeedBlock || !Visited.insert(Current).second)
+        continue;
+      if (Current == Target)
+        return false;
+      Pending.append(Current->succ_begin(), Current->succ_end());
+    }
+    return true;
+  };
+  for (MachineBasicBlock &MBB : MF) {
+    if (&MBB == SeedBlock || !Scope.count(&MBB))
+      continue;
+    bool UsesCounter = false;
+    for (MachineInstr &MI : MBB)
+      for (const MachineOperand &MO : MI.operands())
+        UsesCounter |= MO.isReg() && (MO.getReg() == A || MO.getReg() == B);
+    if (UsesCounter && !Dominates(&MBB))
+      return false;
+  }
+  return true;
+}
+
+enum class EquivalentBranchRequirement {
+  None,
+  CanonicalSignedWord,
+  ClearedHighBitsAlreadyZero,
+};
+
+struct EquivalentBranchSource {
+  Register Source;
+  EquivalentBranchRequirement Requirement = EquivalentBranchRequirement::None;
+  unsigned PreservedLowBits = 0;
+};
+
+static Optional<EquivalentBranchSource> findEquivalentBranchSource(
     MachineInstr &Branch, Register Condition, const TargetRegisterInfo &TRI) {
   SmallVector<Register, 8> LaterDefs;
   SmallVector<const MachineOperand *, 2> LaterRegMasks;
@@ -552,7 +694,7 @@ static Optional<std::pair<Register, bool>> findEquivalentBranchSource(
 
       if (MI.definesRegister(Condition, &TRI)) {
         Register Source;
-        bool NeedsCanonicalSignedWord = false;
+        EquivalentBranchSource Equivalent;
         if (MI.getOpcode() == TargetOpcode::COPY &&
             MI.getNumOperands() >= 2 && MI.getOperand(1).isReg()) {
           Source = MI.getOperand(1).getReg();
@@ -570,7 +712,20 @@ static Optional<std::pair<Register, bool>> findEquivalentBranchSource(
           Register RHS = MI.getOperand(2).getReg();
           Source = LHS == LinxV5::R0 ? RHS :
                    RHS == LinxV5::R0 ? LHS : Register();
-          NeedsCanonicalSignedWord = true;
+          Equivalent.Requirement =
+              EquivalentBranchRequirement::CanonicalSignedWord;
+        } else if (MI.getOpcode() == LinxV5::BIC &&
+                   MI.getNumOperands() >= 4 && MI.getOperand(1).isReg() &&
+                   MI.getOperand(2).isImm() && MI.getOperand(3).isImm()) {
+          unsigned FirstCleared = MI.getOperand(2).getImm();
+          unsigned ClearWidth = MI.getOperand(3).getImm();
+          if (FirstCleared == 0 || FirstCleared >= 64 ||
+              ClearWidth != 64 - FirstCleared)
+            return None;
+          Source = MI.getOperand(1).getReg();
+          Equivalent.Requirement =
+              EquivalentBranchRequirement::ClearedHighBitsAlreadyZero;
+          Equivalent.PreservedLowBits = FirstCleared;
         }
         if (!Source)
           return None;
@@ -581,7 +736,8 @@ static Optional<std::pair<Register, bool>> findEquivalentBranchSource(
         for (const MachineOperand *Mask : LaterRegMasks)
           if (Source.isPhysical() && Mask->clobbersPhysReg(Source))
             return None;
-        return std::make_pair(Source, NeedsCanonicalSignedWord);
+        Equivalent.Source = Source;
+        return Equivalent;
       }
 
       for (const MachineOperand &MO : MI.operands()) {
@@ -728,6 +884,7 @@ static ParentPhaseResult analyzeAssembleParentPhasesWithLoopScope(
            MI.getOpcode() == LinxV5::ADDI ||
            MI.getOpcode() == LinxV5::SUBI ||
            MI.getOpcode() == LinxV5::ORI ||
+           MI.getOpcode() == LinxV5::BIC ||
            MI.getOpcode() == LinxV5::OR_SW);
       Optional<ParentSpillAccess> Load =
           MI.getNumOperands() && MI.getOperand(0).isReg()
@@ -764,7 +921,13 @@ static ParentPhaseResult analyzeAssembleParentPhasesWithLoopScope(
              MI.getOpcode() == LinxV5::ORI) &&
             MI.getNumOperands() >= 3 && MI.getOperand(2).isImm() &&
             (MI.getOpcode() != LinxV5::ORI || MI.getOperand(2).getImm() == 0);
-        if (Copy || Immediate)
+        bool ClearsHighBits =
+            MI.getOpcode() == LinxV5::BIC && MI.getNumOperands() >= 4 &&
+            MI.getOperand(2).isImm() && MI.getOperand(3).isImm() &&
+            MI.getOperand(2).getImm() > 0 &&
+            MI.getOperand(2).getImm() < 64 &&
+            MI.getOperand(3).getImm() == 64 - MI.getOperand(2).getImm();
+        if (Copy || Immediate || ClearsHighBits)
           ScalarDependencies[MI.getOperand(0).getReg().id()].push_back(
               MI.getOperand(1).getReg().id());
         else if (MI.getOpcode() == LinxV5::OR_SW &&
@@ -853,7 +1016,8 @@ static ParentPhaseResult analyzeAssembleParentPhasesWithLoopScope(
       if ((MI.getOpcode() == TargetOpcode::COPY ||
              MI.getOpcode() == LinxV5::ORI ||
              MI.getOpcode() == LinxV5::ADDI ||
-             MI.getOpcode() == LinxV5::SUBI) &&
+             MI.getOpcode() == LinxV5::SUBI ||
+             MI.getOpcode() == LinxV5::BIC) &&
             MI.getOperand(1).isReg()) {
           unsigned SrcReg = MI.getOperand(1).getReg().id();
           RelevantChanged |= RelevantLocations.insert(SrcReg).second;
@@ -862,6 +1026,13 @@ static ParentPhaseResult analyzeAssembleParentPhasesWithLoopScope(
           if (MI.getOpcode() == LinxV5::ORI && MI.getNumOperands() >= 3 &&
               MI.getOperand(2).isImm())
             Propagate = MI.getOperand(2).getImm() == 0;
+          else if (MI.getOpcode() == LinxV5::BIC &&
+                   MI.getNumOperands() >= 4 && MI.getOperand(2).isImm() &&
+                   MI.getOperand(3).isImm())
+            Propagate = MI.getOperand(2).getImm() > 0 &&
+                        MI.getOperand(2).getImm() < 64 &&
+                        MI.getOperand(3).getImm() ==
+                            64 - MI.getOperand(2).getImm();
           else if ((MI.getOpcode() == LinxV5::ADDI ||
                     MI.getOpcode() == LinxV5::SUBI) &&
                    MI.getNumOperands() >= 3 && MI.getOperand(2).isImm()) {
@@ -928,6 +1099,34 @@ static ParentPhaseResult analyzeAssembleParentPhasesWithLoopScope(
 
   SmallVector<ParentPhaseStateKey, 32> Worklist;
   std::map<ParentPhaseStateKey, ParentRangeEnvironment> EntryStates;
+  SmallVector<std::pair<Register, Register>, 4> LockstepCounters;
+  SmallVector<Register, 8> RelevantRegisters;
+  for (ParentRangeLocation Location : RelevantLocations)
+    if (Location < FirstParentSpillLocation) {
+      Register Reg(static_cast<unsigned>(Location));
+      if (Reg.isPhysical())
+        RelevantRegisters.push_back(Reg);
+    }
+  for (unsigned I = 0; I < RelevantRegisters.size(); ++I)
+    for (unsigned J = I + 1; J < RelevantRegisters.size(); ++J) {
+      bool Lockstep = areLockstepPhaseCounters(
+          MF, TRI, RangeProofBlocks, RelevantRegisters[I],
+          RelevantRegisters[J]);
+      if (Lockstep)
+        LockstepCounters.emplace_back(RelevantRegisters[I],
+                                      RelevantRegisters[J]);
+    }
+  auto setRangeWithLockstepAliases = [&](ParentRangeEnvironment &Environment,
+                                         Register Reg,
+                                         const ConstantRange &Range) {
+    setParentRange(Environment, Reg, Range);
+    for (const auto &Pair : LockstepCounters) {
+      if (Pair.first == Reg)
+        setParentRange(Environment, Pair.second, Range);
+      else if (Pair.second == Reg)
+        setParentRange(Environment, Pair.first, Range);
+    }
+  };
   ParentPhaseStateKey Entry{&MF.front(), 0};
   EntryStates.emplace(Entry, ParentRangeEnvironment());
   Worklist.push_back(Entry);
@@ -1001,6 +1200,20 @@ static ParentPhaseResult analyzeAssembleParentPhasesWithLoopScope(
                 : MI.getOpcode() == LinxV5::ADDI ? Src.add(Imm)
                                                  : Src.sub(Imm);
         KnownDef = std::make_pair(MI.getOperand(0).getReg(), Value);
+      } else if (MI.getOpcode() == LinxV5::BIC &&
+                 MI.getNumOperands() >= 4 && MI.getOperand(0).isReg() &&
+                 MI.getOperand(1).isReg() && MI.getOperand(2).isImm() &&
+                 MI.getOperand(3).isImm()) {
+        unsigned FirstCleared = MI.getOperand(2).getImm();
+        unsigned ClearWidth = MI.getOperand(3).getImm();
+        if (FirstCleared < 64 && ClearWidth <= 64 - FirstCleared) {
+          ConstantRange Src =
+              getParentRange(Environment, MI.getOperand(1).getReg());
+          APInt Mask = ~APInt::getBitsSet(
+              64, FirstCleared, FirstCleared + ClearWidth);
+          KnownDef = std::make_pair(
+              MI.getOperand(0).getReg(), Src.binaryAnd(ConstantRange(Mask)));
+        }
       } else if (MI.getOpcode() == LinxV5::OR_SW &&
                  MI.getNumOperands() >= 4 && MI.getOperand(0).isReg() &&
                  MI.getOperand(1).isReg() &&
@@ -1074,15 +1287,26 @@ static ParentPhaseResult analyzeAssembleParentPhasesWithLoopScope(
           MI.getOperand(1).isImm() && MI.getOperand(2).isMBB()) {
         ConditionalOpcode = MI.getOpcode();
         ConditionalReg = MI.getOperand(0).getReg();
-        Optional<std::pair<Register, bool>> Equivalent =
+        Optional<EquivalentBranchSource> Equivalent =
             findEquivalentBranchSource(MI, ConditionalReg, TRI);
         if (Equivalent) {
-          Register Source = Equivalent->first;
+          Register Source = Equivalent->Source;
           ConstantRange SourceRange = getParentRange(Environment, Source);
-          bool CanonicalSignedWord =
-              SourceRange.isAllNonNegative() &&
-              SourceRange.getUnsignedMax().ult(APInt(64, uint64_t(1) << 31));
-          if (!Equivalent->second || CanonicalSignedWord)
+          bool RequirementMet =
+              Equivalent->Requirement == EquivalentBranchRequirement::None;
+          if (Equivalent->Requirement ==
+              EquivalentBranchRequirement::CanonicalSignedWord)
+            RequirementMet =
+                SourceRange.isAllNonNegative() &&
+                SourceRange.getUnsignedMax().ult(
+                    APInt(64, uint64_t(1) << 31));
+          else if (Equivalent->Requirement ==
+                   EquivalentBranchRequirement::ClearedHighBitsAlreadyZero)
+            RequirementMet =
+                SourceRange.isAllNonNegative() &&
+                SourceRange.getUnsignedMax().ult(
+                    APInt(64, uint64_t(1) << Equivalent->PreservedLowBits));
+          if (RequirementMet)
             ConditionalEquivalentReg = Source;
         }
         ConditionalValue =
@@ -1131,7 +1355,8 @@ static ParentPhaseResult analyzeAssembleParentPhasesWithLoopScope(
         // Removing a point from the middle creates a hole.  Keep the original
         // over-approximation when ConstantRange cannot express it exactly.
         if (Narrowed)
-          setParentRange(SuccessorEnvironment, ConditionalReg, *Narrowed);
+          setRangeWithLockstepAliases(SuccessorEnvironment, ConditionalReg,
+                                      *Narrowed);
         if (Narrowed && ConditionalEquivalentReg) {
           ConstantRange EquivalentCurrent = getParentRange(
               SuccessorEnvironment, ConditionalEquivalentReg);
@@ -1140,8 +1365,9 @@ static ParentPhaseResult analyzeAssembleParentPhasesWithLoopScope(
           if (EquivalentNarrowed && EquivalentNarrowed->isEmptySet())
             continue;
           if (EquivalentNarrowed)
-            setParentRange(SuccessorEnvironment, ConditionalEquivalentReg,
-                           *EquivalentNarrowed);
+            setRangeWithLockstepAliases(SuccessorEnvironment,
+                                        ConditionalEquivalentReg,
+                                        *EquivalentNarrowed);
         }
       }
 

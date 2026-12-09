@@ -494,8 +494,8 @@ void LinxV5RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
            "B.DIM zero, " + Twine(ValidCol) +
            ", ->lb0\nB.DIM zero, " + Twine(ValidRow) +
            ", ->lb1\nB.DIM zero, " + Twine(PhysicalCol) +
-           ", ->lb2\nB.IOT $1, $2, mask=1111\n"
-           "B.IOT $3, mask=1111, last, ->$0<${4:Z}>\n").str();
+           ", ->lb2\nB.IOT $1, $2\n"
+           "B.IOT $3, last, ->$0<${4:Z}>\n").str();
       auto Encode = BuildMI(MBB, II, DL, TII->get(TargetOpcode::INLINEASM))
           .addExternalSymbol(MF.createExternalSymbolName(Select))
           .addImm(InlineAsm::Extra_HasSideEffects);
@@ -587,7 +587,7 @@ void LinxV5RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
            "\nB.DATR Zero, NE\nB.DIM zero, " + Twine(ValidCol) +
            ", ->lb0\nB.DIM zero, " + Twine(ValidRow) +
            ", ->lb1\nB.DIM zero, " + Twine(PhysicalCol) +
-           ", ->lb2\nB.IOT $1, mask=1111, last, ->$0<${2:Z}>\n").str();
+           ", ->lb2\nB.IOT $1, last, ->$0<${2:Z}>\n").str();
       auto Compare = BuildMI(MBB, II, DL, TII->get(TargetOpcode::INLINEASM))
           .addExternalSymbol(MF.createExternalSymbolName(Text))
           .addImm(InlineAsm::Extra_HasSideEffects);

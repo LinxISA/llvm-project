@@ -206,8 +206,7 @@ class LinxV5AsmParser : public MCTargetAsmParser {
   OperandMatchResultTy parseSharedTID(OperandVector &Operands);
   // PTO v0.58 reissue: parse "->S17" destination Shared ID (B.IOS).
   OperandMatchResultTy parseSharedTIDWithArrow(OperandVector &Operands);
-  // v5: parse "mask=N" PE_MASK and "TSize=N" TSize operands.
-  OperandMatchResultTy parsePE_MASK(OperandVector &Operands);
+  // Parse the absolute Shared counter and legacy TSize operands.
   OperandMatchResultTy parseTSize(OperandVector &Operands);
   OperandMatchResultTy parseGPRWithBracket(OperandVector &Operands);
   OperandMatchResultTy parseGPRPlusImm(OperandVector &Operands);
@@ -574,10 +573,9 @@ public:
 
   bool isGroupOp() const { return Kind == KindTy::GroupOp; }
 
-  // v5: SharedTID/PE_MASK/TSize are parsed as immediates.
+  // Shared IDs, SA counters, and TSize are parsed as immediates.
   bool isSharedTID() const { return isImm(); }
   bool isSharedTIDWithArrow() const { return isImm(); }
-  bool isPE_MASK() const { return isImm(); }
   bool isTSize() const { return isImm(); }
 
   // B.SUBVIEW SubviewSizeCode: raw legal range 1..12 (ADR-0098).
@@ -2687,62 +2685,14 @@ LinxV5AsmParser::parseSharedTID(OperandVector &Operands) {
                                              getParser().getContext());
   Operands.push_back(LinxV5Operand::createImm(Val, S, E));
   getLexer().Lex();  // consume 'S17'
+  if (Reuse && getLexer().getTok().is(AsmToken::Less)) {
+    getParser().Error(
+        S, "Shared source lifetime suffix cannot carry a destination size");
+    return MatchOperand_ParseFail;
+  }
   return MatchOperand_Success;
 }
 
-// v5: parse "mask=N" where N is a 4-bit binary spelling (0..15). PTO-ISA
-// ADR 0069: [11:9] carries a 3-bit PEMode; only the masks in the PEMode
-// table (0000,1000,0100,0010,0001,1100,1110,1111) are encodable, so reject
-// any other mask here. A token containing only 0/1 is read as a binary bit
-// pattern ("mask=0011" is the pattern 0011 = 3); any other digit string
-// ("15") is read as an ordinary decimal then validated against the table.
-OperandMatchResultTy
-LinxV5AsmParser::parsePE_MASK(OperandVector &Operands) {
-  SMLoc S = getLoc();
-  SMLoc E = SMLoc::getFromPointer(S.getPointer());
-  StringRef Str = getLexer().getTok().getString();
-  if (!Str.startswith_insensitive("mask"))
-    return MatchOperand_NoMatch;
-  // consume "mask"
-  getLexer().Lex();
-  // expect "="
-  if (getLexer().getTok().getKind() != AsmToken::Equal)
-    return MatchOperand_ParseFail;
-  getLexer().Lex(); // consume "="
-  // expect integer
-  if (getLexer().getTok().getKind() != AsmToken::Integer)
-    return MatchOperand_ParseFail;
-  unsigned Val = 0;
-  StringRef MaskStr = getLexer().getTok().getString();
-  // Strip any leading "0b".
-  if (MaskStr.startswith_insensitive("0b"))
-    MaskStr = MaskStr.substr(2);
-  bool AllBinary = !MaskStr.empty() &&
-                   all_of(MaskStr, [](char C) { return C == '0' || C == '1'; });
-  if (AllBinary) {
-    for (char C : MaskStr) {
-      Val = (Val << 1) | (C - '0');
-      if (Val > 15)
-        return MatchOperand_ParseFail;
-    }
-  } else {
-    if (MaskStr.getAsInteger(10, Val) || Val > 15)
-      return MatchOperand_ParseFail;
-  }
-  // ADR 0069: the 3-bit PEMode field only encodes the 8 masks in the table;
-  // a mask with no PEMode must be rejected (e.g. mask=0110 is not encodable).
-  if (!LinxV5PEMode::modeForMask(Val)) {
-    getParser().Error(S, "PE mask has no PEMode encoding (legal masks: "
-                         "0000,1000,0100,0010,0001,1100,1110,1111)");
-    return MatchOperand_ParseFail;
-  }
-  getLexer().Lex(); // consume integer
-  const MCExpr *Expr = MCConstantExpr::create(Val, getParser().getContext());
-  Operands.push_back(LinxV5Operand::createImm(Expr, S, E));
-  return MatchOperand_Success;
-}
-
-// v5: parse "TSize=N" where N is a 3-bit decimal (0..7).
 OperandMatchResultTy
 LinxV5AsmParser::parseTSize(OperandVector &Operands) {
   SMLoc S = getLoc();
@@ -4327,15 +4277,9 @@ bool LinxV5AsmParser::ParseInstruction(ParseInstructionInfo &Info,
       // the generic parser can't handle as a single operand.
       if (getLexer().getTok().is(AsmToken::Identifier)) {
         StringRef Id = getLexer().getTok().getIdentifier();
-        if (Id.startswith_insensitive("mask")) {
-          OperandMatchResultTy R = parsePE_MASK(Operands);
-          if (R == MatchOperand_Success)
-            continue;
-          // A "mask=..." that parsed but is not encodable (e.g. mask=0110)
-          // is a hard error; do not fall through to the generic parser.
-          if (R == MatchOperand_ParseFail)
-            return false;
-        }
+        if (Id.equals_insensitive("mask") &&
+            (Name.equals_insensitive("B.IOT") || Name.equals_insensitive("B.IOS")))
+          return Error(getLoc(), "PE mask operands have been removed");
         if (Id.startswith_insensitive("tsize")) {
           OperandMatchResultTy R = parseTSize(Operands);
           if (R == MatchOperand_Success)
@@ -4868,15 +4812,11 @@ void LinxV5AsmParser::emitTCOPYIO(MCInst &Inst, MCStreamer &Out,  unsigned MemOp
   emitToStreamer(Out, MCInstBuilder(LinxV5::BSTART_TMA)
                           .addOperand(Inst.getOperand(7))
                           .addOperand(MCOperand::createImm(MemOpc)));
-  // emit b.arg
+  // Match expandPseudoTLoadStore when an object is reassembled from -S.
   emitMcInstVecToStreamer(getBARGFromInst(Inst, MII), Out);
-  // emit b.iot
-  emitMcInstVecToStreamer(getBIOTFromInst(Inst, MII), Out);
-  // emit b.ior
-  emitMcInstVecToStreamer(getBIORFromInst(Inst, MII), Out);
-  // emit b.dim ->lb0
   emitMcInstVecToStreamer(getBDIMFromInst(Inst, MII), Out);
-  // emit b.iod
+  emitMcInstVecToStreamer(getBIOTFromInst(Inst, MII), Out);
+  emitMcInstVecToStreamer(getBIORFromInst(Inst, MII), Out);
   emitMcInstVecToStreamer(getBIODFromInst(Inst, MII), Out);
 }
 
