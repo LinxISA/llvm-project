@@ -1946,7 +1946,7 @@ getMatrixInlineAsmAttributes(MachineInstr &MI, StringRef Text) {
 
 struct MatrixInlineAsmSources {
   SmallVector<MachineOperand *, 6> Local;
-  SmallVector<MachineOperand *, 4> Shared;
+  unsigned SharedCount = 0;
 };
 
 // Constraint slots can include unused CScale/scale carriers and need not be in
@@ -1962,6 +1962,24 @@ getMatrixInlineAsmSources(MachineInstr &MI, StringRef Text) {
     if (!Shared && !Line.consume_front("B.IOT "))
       continue;
     Line = Line.ltrim();
+    // Fixed SharedTileSlot inputs use S${n:c}, not a Shared register
+    // constraint. Count the source only after resolving its six-bit ID.
+    if (Shared && Line.consume_front_insensitive("S")) {
+      Line.consume_back_insensitive(".reuse");
+      unsigned Slot;
+      if (Line.consume_front("${")) {
+        unsigned Index;
+        if (!Line.consume_back(":c}") || Line.getAsInteger(10, Index))
+          return None;
+        MachineOperand *Operand = getAsmOperand(&MI, Index);
+        if (!Operand || !Operand->isImm() || !isUInt<6>(Operand->getImm()))
+          return None;
+      } else if (Line.getAsInteger(10, Slot) || !isUInt<6>(Slot)) {
+        return None;
+      }
+      ++Result.SharedCount;
+      continue;
+    }
     unsigned Count = 0;
     while (Line.startswith("$")) {
       MachineOperand *Source = nullptr;
@@ -1972,7 +1990,7 @@ getMatrixInlineAsmSources(MachineInstr &MI, StringRef Text) {
           ++Count > (Shared ? 1u : 2u))
         return None;
       if (Shared)
-        Result.Shared.push_back(Source);
+        ++Result.SharedCount;
       else
         Result.Local.push_back(Source);
       Line = Line.drop_front(After - Line.data()).ltrim();
@@ -2083,7 +2101,7 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
     auto GroupSize = [IsMX](unsigned Type) {
       return 1u + (IsMX && LinxV5Op::matrixMXTypeNeedsScale(Type));
     };
-    unsigned SharedCount = Sources->Shared.size();
+    unsigned SharedCount = Sources->SharedCount;
     unsigned RightGroup = GroupSize(*MatrixRightType);
     bool SharedLeft = SharedCount == GroupSize(*MatrixLeftType) + RightGroup;
     if (SharedCount && !SharedLeft && SharedCount != RightGroup)
