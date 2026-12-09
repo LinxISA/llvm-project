@@ -1660,6 +1660,19 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
     };
     for (unsigned I = 0; I != Form.NumConfigs; ++I) {
       const auto &Config = TileMacroConfigs[Form.FirstConfig + I];
+      // A constrained zero FPATR field must agree with the encoded value,
+      // just as it does in macro assembly. An omitted FPATR defaults to zero.
+      if (Config.Constraint && StringRef(Config.Constraint) == "0") {
+        for (unsigned T = 0; T != Config.NumTargets; ++T) {
+          const auto &Target =
+              TileMacroConfigTargets[Config.FirstTarget + T];
+          if (Target.Kind == TileMacroTargetKind::FPATR && FPATR &&
+              FPATR->getOperand(unsigned(Target.Slot) -
+                                unsigned(TileMacroTargetSlot::PreQuantMode))
+                      .getImm() != 0)
+            return false;
+        }
+      }
       if (Config.Constraint && StringRef(Config.Constraint) == "VectorParameter" &&
           (!FPATR || !LinxV5Op::tileMacroPreQuantVector(
                          FPATR->getOperand(0).getImm())))

@@ -51,6 +51,17 @@ physical binder independently. Repeated legacy operands remain valid shorthand.
 New MX ACC shared/local forms name transport roles because the original matrix
 storage provenance cannot be recovered from an otherwise identical byte stream.
 
+The MX compatibility model also appends four single-scale transport forms for
+`TMATMUL_MX` and `TMATMUL_MX_ACC`: shared matrix plus shared scale, or shared
+matrix plus local scale, with and without an accumulator. These forms preserve
+the physical operand grouping and reuse flags, and constrain the MX operand
+dtype pair and postprocessing attributes to the emitted layout. They describe
+Local A and Shared B operand groups, so TransposeA is constrained to zero.
+TransposeB remains available for the Shared B primary. These checks describe
+macro presentation of existing emitted streams; they do not infer matrix
+storage provenance or establish numeric ISA conformance. Regression coverage
+and replay checks are in `pto-tileop-macro-mx-single-scale.s`.
+
 The benchmark regressions exercise TRACE boundaries, post-binder dimensions,
 combined parent binders, CCTRL, matrix output groups, execution masks, TLEA and
 TIMG2COL. Physical replay checks may canonicalize dimension-one defaults,
