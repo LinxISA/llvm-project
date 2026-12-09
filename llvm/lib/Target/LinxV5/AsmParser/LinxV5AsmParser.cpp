@@ -4812,15 +4812,11 @@ void LinxV5AsmParser::emitTCOPYIO(MCInst &Inst, MCStreamer &Out,  unsigned MemOp
   emitToStreamer(Out, MCInstBuilder(LinxV5::BSTART_TMA)
                           .addOperand(Inst.getOperand(7))
                           .addOperand(MCOperand::createImm(MemOpc)));
-  // emit b.arg
+  // Match expandPseudoTLoadStore when an object is reassembled from -S.
   emitMcInstVecToStreamer(getBARGFromInst(Inst, MII), Out);
-  // emit b.iot
-  emitMcInstVecToStreamer(getBIOTFromInst(Inst, MII), Out);
-  // emit b.ior
-  emitMcInstVecToStreamer(getBIORFromInst(Inst, MII), Out);
-  // emit b.dim ->lb0
   emitMcInstVecToStreamer(getBDIMFromInst(Inst, MII), Out);
-  // emit b.iod
+  emitMcInstVecToStreamer(getBIOTFromInst(Inst, MII), Out);
+  emitMcInstVecToStreamer(getBIORFromInst(Inst, MII), Out);
   emitMcInstVecToStreamer(getBIODFromInst(Inst, MII), Out);
 }
 
