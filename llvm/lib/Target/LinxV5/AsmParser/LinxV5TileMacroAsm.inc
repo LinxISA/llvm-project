@@ -453,6 +453,11 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
       Matched = (Prefix == 'T' || Prefix == 'U' || Prefix == 'M' ||
                  Prefix == 'N') &&
                 matchTileRegisterNameHelper(Reg, Name);
+      // U/M spellings explicitly select the predicate-tile/predicate-cell
+      // PTO forms.  T/N can arise when replaying a physical binder whose
+      // architectural hand does not distinguish those two logical schemas.
+      if (Prefix == 'M')
+        Matched = false;
       if (Binding.Kind == TileMacroBindingKind::PredicateTileDestination)
         Matched = Matched &&
                   (Reg == LinxV5::Tile_T || Reg == LinxV5::Tile_U ||
@@ -464,6 +469,8 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
       Matched = (Prefix == 'T' || Prefix == 'U' || Prefix == 'M' ||
                  Prefix == 'N') &&
                 matchTileRegisterNameHelper(Reg, Name);
+      if (Prefix == 'U')
+        Matched = false;
       if (Binding.Kind == TileMacroBindingKind::PredicateCellDestination)
         Matched = Matched &&
                   (Reg == LinxV5::Tile_T || Reg == LinxV5::Tile_U ||
@@ -1044,6 +1051,49 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
     Plan Candidate;
     if (tryForm(Form, Candidate))
       Matches.push_back(std::move(Candidate));
+  }
+  if (Matches.size() == 2) {
+    // Mask-free binders intentionally make a predicate-tile form and its
+    // predicate-cell companion physically indistinguishable for T/N hands.
+    // The generated catalog marks exactly one such form as the canonical
+    // physical replay spelling.
+    auto PredicateKind = [](const TileMacroFormDesc &Form) {
+      unsigned Kind = 0;
+      for (unsigned I = 0; I != Form.NumBindings; ++I) {
+        switch (TileMacroBindings[Form.FirstBinding + I].Kind) {
+        case TileMacroBindingKind::PredicateTileSource:
+        case TileMacroBindingKind::PredicateTileDestination:
+          Kind |= 1;
+          break;
+        case TileMacroBindingKind::PredicateCellSource:
+        case TileMacroBindingKind::PredicateCellDestination:
+          Kind |= 2;
+          break;
+        default:
+          break;
+        }
+      }
+      return Kind;
+    };
+    const auto &First = *Matches[0].Form;
+    const auto &Second = *Matches[1].Form;
+    bool PredicatePair =
+        First.Operation == Second.Operation &&
+        First.NumConfigs == Second.NumConfigs &&
+        First.NumBindings == Second.NumBindings &&
+        First.NumCommands == Second.NumCommands &&
+        ((PredicateKind(First) == 1 && PredicateKind(Second) == 2) ||
+         (PredicateKind(First) == 2 && PredicateKind(Second) == 1));
+    auto Canonical = llvm::find_if(Matches, [](const Plan &P) {
+      return P.Form->CanonicalWithoutRuntimeState;
+    });
+    if (PredicatePair && Canonical != Matches.end() &&
+        Matches[0].Form->CanonicalWithoutRuntimeState !=
+            Matches[1].Form->CanonicalWithoutRuntimeState) {
+      Plan Selected = std::move(*Canonical);
+      Matches.clear();
+      Matches.push_back(std::move(Selected));
+    }
   }
   if (Matches.size() != 1)
     return Error(IDLoc, Matches.empty()

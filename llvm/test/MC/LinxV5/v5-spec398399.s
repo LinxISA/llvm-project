@@ -1,7 +1,7 @@
 # RUN: llvm-mc -triple=linx64v5 -filetype=obj %s -o %t
 # RUN: llvm-objdump -d --disassembler-options=no-tile-macros %t | FileCheck %s
 # RUN: llvm-mc -triple=linx64v5 -show-encoding %s | llvm-mc -triple=linx64v5 -filetype=obj -o %t.roundtrip
-# RUN: llvm-objdump -d --no-show-raw-insn --disassembler-options=no-tile-macros %t | sed -n 's/^[[:space:]]*[[:xdigit:]]\+:[[:space:]]*//p' | llvm-mc -triple=linx64v5 -filetype=obj -o %t.dis-roundtrip
+# RUN: llvm-objdump -d --no-show-raw-insn --disassembler-options=no-tile-macros %t | sed -n 's/^[[:space:]]*[[:xdigit:]][[:xdigit:]]*:[[:space:]]*//p' | llvm-mc -triple=linx64v5 -filetype=obj -o %t.dis-roundtrip
 # RUN: cmp %t %t.dis-roundtrip
 
 BSTART.TLSU TSTORE, U32

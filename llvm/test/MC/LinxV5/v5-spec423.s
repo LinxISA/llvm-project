@@ -3,7 +3,7 @@
 # RUN: llvm-objdump -d --no-show-raw-insn --disassembler-options=no-tile-macros %t | FileCheck %s
 # RUN: llvm-mc -triple=linx64v5 -show-encoding %s | llvm-mc -triple=linx64v5 -filetype=obj -o %t.asm-roundtrip
 # RUN: cmp %t %t.asm-roundtrip
-# RUN: llvm-objdump -d --no-show-raw-insn --disassembler-options=no-tile-macros %t | sed -n 's/^[[:space:]]*[[:xdigit:]]\+:[[:space:]]*//p' | llvm-mc -triple=linx64v5 -filetype=obj -o %t.dis-roundtrip
+# RUN: llvm-objdump -d --no-show-raw-insn --disassembler-options=no-tile-macros %t | sed -n 's/^[[:space:]]*[[:xdigit:]][[:xdigit:]]*:[[:space:]]*//p' | llvm-mc -triple=linx64v5 -filetype=obj -o %t.dis-roundtrip
 # RUN: cmp %t %t.dis-roundtrip
 
 # PTO-ISA PR #423: Function 2 TMOV Shared ND -> Local CUBE_M32/M16.
@@ -46,10 +46,10 @@ B.DATR M322ND, DTYPE_NONE, Zero
 BSTART.TLSU 2, U16
 B.DATR 25, DTYPE_NONE, Zero
 
-# ENC: B.DATR{{.*}}ND2M32.normal, Zero{{.*}}encoding: [0xa3,0x10,0xf0,0x01]
-# ENC: B.DATR{{.*}}ND2M16.normal, Zero{{.*}}encoding: [0x23,0x11,0xf0,0x01]
-# ENC: B.DATR{{.*}}ND2M32.normal, Zero{{.*}}encoding: [0xa3,0x10,0xf0,0x01]
-# ENC: B.DATR{{.*}}ND2M16.normal, Zero{{.*}}encoding: [0x23,0x11,0xf0,0x01]
+# ENC: B.DATR{{.*}}ND2M32.normal, Zero{{.*}}encoding: [0xa3,0x1a,0xf0,0x01]
+# ENC: B.DATR{{.*}}ND2M16.normal, Zero{{.*}}encoding: [0x23,0x1b,0xf0,0x01]
+# ENC: B.DATR{{.*}}ND2M32.normal, Zero{{.*}}encoding: [0xa3,0x1a,0xf0,0x01]
+# ENC: B.DATR{{.*}}ND2M16.normal, Zero{{.*}}encoding: [0x23,0x1b,0xf0,0x01]
 # CHECK: BSTART.TMOV{{.*}}DTYPE_NONE
 # CHECK-NEXT: {{.*}}B.DATR{{.*}}ND2M32.normal, Zero
 # CHECK: ->lb0
