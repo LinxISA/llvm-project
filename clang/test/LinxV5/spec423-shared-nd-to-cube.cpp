@@ -19,7 +19,14 @@ static __attribute__((always_inline)) unsigned long shared_nd(M32 &input) {
   return shared;
 }
 
-extern "C" void whole_m32(M32 &input) {
+extern "C" void whole_m32() {
+  M32 input;
+  asm volatile("BSTART.TEPL TEXPANDS, U32\n"
+               "B.DATR CUBE_M32, Zero\n"
+               "B.DIM zero, 4, ->lb0\n"
+               "B.DIM zero, 32, ->lb1\n"
+               "B.IOT mask=1111, last, ->%0<%Z1>\n"
+               : "=Tr"(input) : "i"(3) : "memory");
   unsigned long shared = shared_nd(input);
   M32 output;
   asm volatile("BSTART.TMOV DTYPE_NONE\n"
@@ -42,8 +49,15 @@ extern "C" void whole_m32(M32 &input) {
 // CHECK: B.IOS{{.*}}S{{[0-9]+}}{{(.reuse)?}}, mask=1111
 // CHECK-NEXT: {{.*}}B.IOT{{.*}}mask=1111, last, ->t<512B>
 
-extern "C" void subview_m16(M16 &input, unsigned long base,
+extern "C" void subview_m16(unsigned long base,
                              unsigned columns, unsigned rows) {
+  M16 input;
+  asm volatile("BSTART.TEPL TEXPANDS, U16\n"
+               "B.DATR CUBE_M16, Zero\n"
+               "B.DIM zero, 16, ->lb0\n"
+               "B.DIM zero, 16, ->lb1\n"
+               "B.IOT mask=1111, last, ->%0<%Z1>\n"
+               : "=Tr"(input) : "i"(3) : "memory");
   unsigned long shared;
   M16 output;
   asm volatile("BSTART.TMOV U16\n"
@@ -73,7 +87,14 @@ extern "C" void subview_m16(M16 &input, unsigned long base,
 // CHECK-NEXT: {{.*}}B.SUBVIEW{{.*}}0, {{[a-z0-9]+}}, 0, 3
 // CHECK-NEXT: {{.*}}B.IOT{{.*}}mask=1111, last, ->t<512B>
 
-extern "C" void static_subview_m32(M32 &input) {
+extern "C" void static_subview_m32() {
+  M32 input;
+  asm volatile("BSTART.TEPL TEXPANDS, U32\n"
+               "B.DATR CUBE_M32, Zero\n"
+               "B.DIM zero, 4, ->lb0\n"
+               "B.DIM zero, 32, ->lb1\n"
+               "B.IOT mask=1111, last, ->%0<%Z1>\n"
+               : "=Tr"(input) : "i"(3) : "memory");
   unsigned long shared;
   M32 output;
   asm volatile("BSTART.TMOV U32\n"

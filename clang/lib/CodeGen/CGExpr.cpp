@@ -47,16 +47,6 @@
 using namespace clang;
 using namespace CodeGen;
 
-namespace clang {
-namespace CodeGen {
-// Defined near EmitMemberExpr; issue #120 CUBE Tile carrier contracts.
-void recordLinxCubeTileCarrier(CodeGenFunction &CGF, llvm::Value *Pointer,
-                               const std::string &Contract);
-void attachLinxCubeTileMetadata(CodeGenFunction &CGF, llvm::Instruction *I,
-                                llvm::Value *Pointer);
-} // namespace CodeGen
-} // namespace clang
-
 //===--------------------------------------------------------------------===//
 //                        Miscellaneous Helper Methods
 //===--------------------------------------------------------------------===//
@@ -1807,8 +1797,6 @@ llvm::Value *CodeGenFunction::EmitLoadOfScalar(Address Addr, bool Volatile,
   }
 
   CGM.DecorateInstructionWithTBAA(Load, TBAAInfo);
-  // Issue #120: CUBE Tile carrier loads carry their layout contract.
-  attachLinxCubeTileMetadata(*this, Load, Addr.getPointer());
 
   if (EmitScalarRangeCheck(Load, Ty, Loc)) {
     // In order to prevent the optimizer from throwing away the check, don't
@@ -1940,8 +1928,6 @@ void CodeGenFunction::EmitStoreOfScalar(llvm::Value *Value, Address Addr,
   }
 
   CGM.DecorateInstructionWithTBAA(Store, TBAAInfo);
-  // Issue #120: CUBE Tile carrier stores carry their layout contract.
-  attachLinxCubeTileMetadata(*this, Store, Addr.getPointer());
 }
 
 void CodeGenFunction::EmitStoreOfScalar(llvm::Value *value, LValue lvalue,
@@ -4239,259 +4225,6 @@ EmitExtVectorElementExpr(const ExtVectorElementExpr *E) {
                                   Base.getBaseInfo(), TBAAAccessInfo());
 }
 
-// Issue #120: pto::Tile<..., CubeM16/M32/N8, ...> carrier ABI support.
-//
-// A Tile whose object crosses a function boundary must keep its dtype
-// and layout: the backend turns the marked carrier accesses into
-// M322ND/M162ND/N82ND (store) and ND2M32/ND2M16/ND2N8 (load) transports.
-// Clang records a "linx.tile.carrier:v1;..." contract for every
-// data()/data_ carrier lvalue pointer and attaches it as a
-// "linx.tile.transport" metadata node when the load/store through that
-// exact pointer is emitted. Promotable accesses vanish under SROA with
-// their metadata, so the LinxV5TileCarrierTransport pass (OptimizerLast,
-// or PipelineEarlySimplification at -O0) only ever rewrites genuine
-// boundary accesses.
-
-static Optional<unsigned> linxTileDTypeCode(ASTContext &Ctx, QualType T) {
-  // -mlxbc's public __bf16 is a resource-header wrapper, not the builtin
-  // BFloat16 type. Recognize its exact name and storage ABI, never an
-  // arbitrary same-width record (predicates and packed types differ).
-  if (const auto *RT = T->getAs<RecordType>()) {
-    const auto *RD = dyn_cast<CXXRecordDecl>(RT->getDecl());
-    if (RD && RD->getQualifiedNameAsString() == "__blkc_bf16" &&
-        RD->hasDefinition() && RD->isTriviallyCopyable() &&
-        Ctx.getTypeSize(T) == 16)
-      return 5;
-    return None;
-  }
-  const BuiltinType *BT =
-      dyn_cast<BuiltinType>(T.getCanonicalType()->getUnqualifiedDesugaredType());
-  if (!BT || BT->getKind() == BuiltinType::Bool)
-    return None; // Packed predicates and custom fp4/fp8 types need a contract.
-  switch (BT->getKind()) {
-  case BuiltinType::Double:
-    return 0;  // FP64
-  case BuiltinType::Float:
-    return 1;  // FP32
-  case BuiltinType::Half:
-  case BuiltinType::Float16:
-    return 4;  // FP16
-  case BuiltinType::BFloat16:
-    return 5;  // BF16
-  default:
-    break;
-  }
-  if (BT->isInteger()) {
-    switch (Ctx.getTypeSize(T)) {
-    case 8:
-      return BT->isSignedInteger() ? 19 : 27; // S8 : U8
-    case 16:
-      return BT->isSignedInteger() ? 18 : 26; // S16 : U16
-    case 32:
-      return BT->isSignedInteger() ? 17 : 25; // S32 : U32
-    case 64:
-      return BT->isSignedInteger() ? 16 : 24; // S64 : U64
-    default:
-      break;
-    }
-  }
-  return None;
-}
-
-// Build a typed carrier contract for supported Local numeric Tile storage.
-// RowMajor is restricted to ordinary, unboxed Vec storage; packed predicates,
-// compact/element profiles and Shared storage require their own contracts.
-static bool getLinxTileCarrierContract(ASTContext &Ctx, QualType BaseTy,
-                                       std::string &Contract) {
-  if (const auto *Ref = BaseTy->getAs<ReferenceType>())
-    BaseTy = Ref->getPointeeType();
-  else if (BaseTy->isPointerType())
-    BaseTy = BaseTy->getPointeeType();
-  const RecordType *RT = BaseTy->getAs<RecordType>();
-  if (!RT)
-    return false;
-  const auto *Spec =
-      dyn_cast<ClassTemplateSpecializationDecl>(RT->getDecl());
-  if (!Spec ||
-      !StringRef(Spec->getQualifiedNameAsString()).startswith("pto::"))
-    return false;
-
-  const TemplateArgumentList &Args = Spec->getTemplateArgs();
-  // A source range forwards the parent's complete carrier. Its data()
-  // result retains the parent storage contract; B.SUBVIEW applies the range
-  // only after the source has been bound.
-  std::string QualifiedName = Spec->getQualifiedNameAsString();
-  bool IsRegionView = QualifiedName == "pto::region::SubTileView" ||
-                      QualifiedName == "pto::region::ReductionPrefixView";
-  if (IsRegionView || Spec->getName() == "Subview" ||
-      Spec->getName() == "Assemble") {
-    if (Args.size() == 0 || Args[0].getKind() != TemplateArgument::Type ||
-        (IsRegionView &&
-         (Args.size() != 2 || Args[1].getKind() != TemplateArgument::Type)))
-      return false;
-    return getLinxTileCarrierContract(Ctx, Args[0].getAsType(), Contract);
-  }
-  // A reference returned by ReinterpretedTileView::data() is loaded in its
-  // caller. Mark that returned pointer too: annotating only the forwarding
-  // Tile::data() call inside the accessor cannot describe the caller's load.
-  // The view changes dtype, but not storage, pitch, layout or valid shape.
-  if (Spec->getName() == "ReinterpretedTileView") {
-    if (Args.size() != 2 || Args[0].getKind() != TemplateArgument::Type ||
-        Args[1].getKind() != TemplateArgument::Type)
-      return false;
-    const auto *ParentRecord = Args[1].getAsType()->getAs<RecordType>();
-    const auto *Parent = ParentRecord
-        ? dyn_cast<ClassTemplateSpecializationDecl>(ParentRecord->getDecl())
-        : nullptr;
-    if (!Parent || Parent->getName() != "Tile" ||
-        Parent->getTemplateArgs().size() < 2 ||
-        Parent->getTemplateArgs()[1].getKind() != TemplateArgument::Type ||
-        Ctx.getTypeSize(Args[0].getAsType()) !=
-            Ctx.getTypeSize(Parent->getTemplateArgs()[1].getAsType()) ||
-        !getLinxTileCarrierContract(Ctx, Args[1].getAsType(), Contract))
-      return false;
-    Optional<unsigned> DType = linxTileDTypeCode(Ctx, Args[0].getAsType());
-    if (!DType)
-      return false;
-    size_t Begin = Contract.find(";dtype=") + 7;
-    size_t End = Contract.find(';', Begin);
-    Contract.replace(Begin, End - Begin, Twine(*DType).str());
-    return true;
-  }
-  if (Spec->getName() != "Tile")
-    return false;
-  if (Args.size() <= 6 || Args[2].getKind() != TemplateArgument::Integral ||
-      Args[3].getKind() != TemplateArgument::Integral ||
-      Args[4].getKind() != TemplateArgument::Integral ||
-      Args[5].getKind() != TemplateArgument::Integral ||
-      Args[6].getKind() != TemplateArgument::Integral)
-    return false;
-  const llvm::APSInt &Rows = Args[2].getAsIntegral();
-  const llvm::APSInt &Cols = Args[3].getAsIntegral();
-  unsigned Layout = Args[4].getAsIntegral().getZExtValue();
-  int64_t ValidRow = Args[5].getAsIntegral().getSExtValue();
-  int64_t ValidCol = Args[6].getAsIntegral().getSExtValue();
-  // 0 RowMajor / 2 CubeM16 / 3 CubeM32 / 4 CubeN8
-  if (Layout != 0 && (Layout < 2 || Layout > 4))
-    return false;
-  if (Layout == 0) {
-    auto IsZeroArg = [&](unsigned Index) {
-      return Index >= Args.size() ||
-             (Args[Index].getKind() == TemplateArgument::Integral &&
-              Args[Index].getAsIntegral() == 0);
-    };
-    if (!IsZeroArg(0) || !IsZeroArg(7) || !IsZeroArg(10) ||
-        !IsZeroArg(11))
-      return false;
-  }
-  if (!Rows.isStrictlyPositive() || !Cols.isStrictlyPositive())
-    return false;
-  Optional<unsigned> DType = linxTileDTypeCode(Ctx, Args[1].getAsType());
-  if (!DType)
-    return false;
-
-  Contract = ("linx.tile.carrier:v1;layout=" + Twine(Layout) +
-              ";dtype=" + Twine(*DType) +
-              ";rows=" + Twine(Rows.getSExtValue()) +
-              ";cols=" + Twine(Cols.getSExtValue()) +
-              ";vrow=" + Twine(ValidRow) + ";vcol=" + Twine(ValidCol))
-                 .str();
-  return true;
-}
-
-// Record the carrier contract for the lvalue pointer; the metadata is
-// attached when the actual load/store through this exact pointer is emitted
-// (EmitLoadOfScalar / EmitStoreOfScalar). SROA-promotable accesses then
-// simply disappear together with their metadata, so only real boundary
-// accesses survive to the backend rewrite.
-namespace clang {
-namespace CodeGen {
-
-void recordLinxCubeTileCarrier(CodeGenFunction &CGF,
-                               llvm::Value *Pointer,
-                               const std::string &Contract) {
-  CGF.LinxTileCarrierContracts.insert({Pointer, Contract});
-}
-
-void attachLinxCubeTileMetadata(CodeGenFunction &CGF,
-                                llvm::Instruction *I,
-                                llvm::Value *Pointer) {
-  auto It = CGF.LinxTileCarrierContracts.find(Pointer);
-  if (It == CGF.LinxTileCarrierContracts.end())
-    return;
-  llvm::LLVMContext &Ctx = I->getContext();
-  I->setMetadata("linx.tile.transport",
-                 llvm::MDNode::get(Ctx, llvm::MDString::get(Ctx, It->second)));
-}
-
-bool CodeGenFunction::tryEmitLinxTileAggregateCopy(LValue Dest, LValue Src,
-                                                 QualType Ty,
-                                                 bool IsVolatile) {
-  if (getTarget().getTriple().getArch() != llvm::Triple::linx64v5 &&
-      getTarget().getTriple().getArch() != llvm::Triple::linx64v5be)
-    return false;
-  std::string Contract;
-  if (!getLinxTileCarrierContract(getContext(), Ty, Contract) || IsVolatile ||
-      Ty.isVolatileQualified() || Dest.isVolatileQualified() ||
-      Src.isVolatileQualified())
-    return false;
-  const auto *RD = cast<CXXRecordDecl>(Ty->getAs<RecordType>()->getDecl());
-  const auto *Owner = dyn_cast<ClassTemplateSpecializationDecl>(RD);
-  if (!Owner || Owner->getQualifiedNameAsString() != "pto::Tile")
-    return false;
-  // Tile owns its masks and carrier directly. A user record with bases or
-  // special copying semantics must keep the ordinary C++ copy path.
-  if (RD->getNumBases() || !RD->isTriviallyCopyable())
-    return false;
-
-  // Validate before emitting anything. The real API carrier is a one-field
-  // linx_tile_carrier record; lightweight frontend tests use a vector field.
-  for (const FieldDecl *Field : RD->fields()) {
-    QualType FT = Field->getType();
-    if (Field->isBitField() || Field->isZeroSize(getContext()) ||
-        (!FT->isScalarType() && !FT->isVectorType() &&
-         !(Field->getName() == "data_" && FT->isRecordType())))
-      return false;
-    if (FT->isRecordType()) {
-      const auto *Carrier = dyn_cast<CXXRecordDecl>(
-          FT->getAs<RecordType>()->getDecl());
-      if (!Carrier || Carrier->getNumBases() ||
-          !Carrier->isTriviallyCopyable() ||
-          std::distance(Carrier->field_begin(), Carrier->field_end()) != 1 ||
-          !(*Carrier->field_begin())->getType()->isVectorType())
-        return false;
-    }
-  }
-  for (const FieldDecl *Field : RD->fields()) {
-    LValue D = EmitLValueForField(Dest, Field);
-    LValue S = EmitLValueForField(Src, Field);
-    if (Field->getName() != "data_") {
-      // Static Tile masks may be indeterminate. Copy their representation
-      // without introducing typed scalar reads that the original trivial
-      // memcpy did not perform.
-      Builder.CreateMemCpy(D.getAddress(*this), S.getAddress(*this),
-                          getContext().getTypeSizeInChars(Field->getType())
-                              .getQuantity());
-      continue;
-    }
-    if (Field->getType()->isRecordType()) {
-      const auto *Carrier = Field->getType()->getAs<RecordType>()->getDecl();
-      const FieldDecl *Register = *Carrier->field_begin();
-      D = EmitLValueForField(D, Register);
-      S = EmitLValueForField(S, Register);
-    }
-    if (Field->getName() == "data_") {
-      recordLinxCubeTileCarrier(*this, S.getAddress(*this).getPointer(), Contract);
-      recordLinxCubeTileCarrier(*this, D.getAddress(*this).getPointer(), Contract);
-    }
-    EmitStoreThroughLValue(EmitLoadOfLValue(S, SourceLocation()), D);
-  }
-  return true;
-}
-
-} // namespace CodeGen
-} // namespace clang
-
 LValue CodeGenFunction::EmitMemberExpr(const MemberExpr *E) {
   if (DeclRefExpr *DRE = tryToConvertMemberExprToDeclRefExpr(*this, E)) {
     EmitIgnoredExpr(E->getBase());
@@ -4530,16 +4263,6 @@ LValue CodeGenFunction::EmitMemberExpr(const MemberExpr *E) {
            CGM.getOpenMPRuntime().isNontemporalDecl(Field)) ||
           BaseLV.isNontemporal())
         LV.setNontemporal(/*Value=*/true);
-    }
-    // Mark the typed Tile carrier member so the backend can turn boundary
-    // accesses into dtype/layout-preserving transports. See
-    // getLinxTileCarrierContract.
-    if (Field->getName() == "data_") {
-      std::string Contract;
-      if (getLinxTileCarrierContract(getContext(), BaseExpr->getType(),
-                                         Contract))
-        recordLinxCubeTileCarrier(*this, LV.getAddress(*this).getPointer(),
-                                  Contract);
     }
     return LV;
   }
@@ -5483,24 +5206,7 @@ LValue CodeGenFunction::EmitCallExprLValue(const CallExpr *E) {
          "Can't have a scalar return unless the return type is a "
          "reference type!");
 
-  llvm::Value *Pointer = RV.getScalarVal();
-  if (const FunctionDecl *Callee = E->getDirectCallee()) {
-    // pto::Tile<...>::data() returns a reference to the carrier member;
-    // record the contract so boundary accesses keep the dtype and layout (see getLinxTileCarrierContract).
-    if (const auto *Method = dyn_cast<CXXMethodDecl>(Callee)) {
-      std::string Contract;
-      // getName() requires an identifier; reference-returning operators
-      // (operator[]/operator=/conversions) reach here as lvalue callees.
-      if (Method->getDeclName().isIdentifier() && Method->getName() == "data" &&
-          Method->param_empty() &&
-          getLinxTileCarrierContract(
-              getContext(), getContext().getRecordType(Method->getParent()),
-              Contract))
-        recordLinxCubeTileCarrier(*this, Pointer, Contract);
-    }
-  }
-
-  return MakeNaturalAlignPointeeAddrLValue(Pointer, E->getType());
+  return MakeNaturalAlignPointeeAddrLValue(RV.getScalarVal(), E->getType());
 }
 
 LValue CodeGenFunction::EmitVAArgExprLValue(const VAArgExpr *E) {

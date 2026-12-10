@@ -262,18 +262,6 @@ public:
   CodeGenModule &CGM;  // Per-module state.
   const TargetInfo &Target;
 
-  // Issue #120: layout contracts for pto::Tile<..., CUBE, ...> carrier
-  // lvalue pointers, keyed by the pointer Value. Consumed by
-  // EmitLoadOfScalar/EmitStoreOfScalar when the access through that exact
-  // pointer is emitted; the "linx.tile.transport" metadata then drives the
-  // backend's boundary transport rewrite (LinxV5TileCarrierTransport).
-  llvm::DenseMap<llvm::Value *, std::string> LinxTileCarrierContracts;
-
-  // Split an ordinary Tile copy into typed member accesses before memcpy /
-  // SROA can erase the carrier contract. Returns false for other records.
-  bool tryEmitLinxTileAggregateCopy(LValue Dest, LValue Src, QualType Ty,
-                                  bool IsVolatile);
-
   // For EH/SEH outlined funclets, this field points to parent's CGF
   CodeGenFunction *ParentCGF = nullptr;
 

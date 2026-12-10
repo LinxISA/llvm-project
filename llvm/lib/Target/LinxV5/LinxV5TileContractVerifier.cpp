@@ -81,11 +81,12 @@ static void rejectRetiredContracts(Function &F) {
   }
 }
 
-// A vector is not necessarily a Tile. Seed from explicit register/transport
+// A vector is not necessarily a Tile. Seed from explicit register/ABI
 // contracts and propagate only through operations that preserve the carrier.
 // In the all-vector-as-tilereg mode, native fixed vectors of at least 128 B
 // also use Tile registers (the same cutoff as LinxV5TargetLowering).
-static SmallPtrSet<Value *, 32> collectTileCarriers(Function &F) {
+static SmallPtrSet<Value *, 32> collectTileCarriers(Function &F,
+                                                    bool IncludeNativeVectors = true) {
   SmallPtrSet<Value *, 32> Tiles;
   auto Mark = [&](Value *V) {
     if (V && V->getType()->isVectorTy() && !isa<Constant>(V))
@@ -103,6 +104,8 @@ static SmallPtrSet<Value *, 32> collectTileCarriers(Function &F) {
     MarkABIArgument(F, [&](unsigned I) { return F.getArg(I); });
 
   auto NativeTileType = [&](Value *V) {
+    if (!IncludeNativeVectors)
+      return false;
     auto *Ty = dyn_cast<FixedVectorType>(V->getType());
     if (!EnableAllVectorAsTilereg || !Ty ||
         F.getParent()->getDataLayout().getTypeSizeInBits(Ty) < 1024)
@@ -115,11 +118,6 @@ static SmallPtrSet<Value *, 32> collectTileCarriers(Function &F) {
   for (Instruction &I : instructions(F)) {
     if (NativeTileType(&I))
       Mark(&I);
-    if (I.getMetadata("linx.tile.transport")) {
-      Mark(&I);
-      if (auto *Store = dyn_cast<StoreInst>(&I))
-        Mark(Store->getValueOperand());
-    }
     auto *Call = dyn_cast<CallBase>(&I);
     if (!Call)
       continue;
@@ -261,10 +259,47 @@ static void verifyLocalTileCallBoundaries(Function &F, DominatorTree &DT) {
     }
 }
 
-static void verifyContracts(Function &F) {
+// Fail closed if an explicit Tile register value is loaded from or stored to
+// memory via an ordinary vector load/store after full optimization (e.g. a
+// non-inlined function taking pto::Tile& by reference, Issue #120). Ordinary
+// vector loads/stores only carry byte width and drop Tile dtype/layout/valid
+// shape contracts, which would otherwise silently lower to NORM/S32 and abort
+// at runtime.
+static void verifyNoRawTileCarrierMemoryAccess(Function &F) {
+  if (!EnableAllVectorAsTilereg || F.hasOptNone())
+    return;
+  auto ExplicitTiles = collectTileCarriers(F, /*IncludeNativeVectors=*/false);
+  if (ExplicitTiles.empty())
+    return;
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  auto IsTileVectorType = [&](Type *Ty) {
+    auto *VT = dyn_cast<FixedVectorType>(Ty);
+    return VT && DL.getTypeSizeInBits(VT).getFixedValue() >= 1024;
+  };
+  for (Instruction &I : instructions(F)) {
+    if (auto *LI = dyn_cast<LoadInst>(&I)) {
+      if (IsTileVectorType(LI->getType()) && ExplicitTiles.count(LI))
+        reject(F, LI,
+               "non-inlined Tile carrier memory load is not supported "
+               "(raw vector load drops Tile dtype/layout/valid-shape contract; "
+               "mark helper always_inline or use explicit TLOAD/TSTORE)");
+    } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+      Value *V = SI->getValueOperand();
+      if (IsTileVectorType(V->getType()) && ExplicitTiles.count(V))
+        reject(F, SI,
+               "non-inlined Tile carrier memory store is not supported "
+               "(raw vector store drops Tile dtype/layout/valid-shape contract; "
+               "mark helper always_inline or use explicit TLOAD/TSTORE)");
+    }
+  }
+}
+
+static void verifyContracts(Function &F, bool RejectRawTileMem = false) {
   rejectRetiredContracts(F);
   DominatorTree DT(F);
   verifyLocalTileCallBoundaries(F, DT);
+  if (RejectRawTileMem)
+    verifyNoRawTileCarrierMemoryAccess(F);
 }
 
 class LinxV5TileContractVerifierLegacy : public FunctionPass {
@@ -294,6 +329,6 @@ LinxV5TileContractVerifierPass::run(Function &F, FunctionAnalysisManager &) {
   if (Early)
     rejectRetiredContracts(F);
   else
-    verifyContracts(F);
+    verifyContracts(F, RejectRawTileMem);
   return PreservedAnalyses::all();
 }
