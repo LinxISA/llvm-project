@@ -714,13 +714,38 @@ void LinxV5FrameLowering::processFunctionBeforeFrameFinalized(
   const TargetRegisterInfo *RegInfo = MF.getSubtarget().getRegisterInfo();
   MachineFrameInfo &MFI = MF.getFrameInfo();
   const TargetRegisterClass *RC = &LinxV5::GRRegClass;
+  bool HasTileSpillOrReload = false;
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      if (Opc == LinxV5::PseudoTSpillDesc ||
+          Opc == LinxV5::PseudoTReloadDesc) {
+        HasTileSpillOrReload = true;
+        break;
+      }
+    }
+    if (HasTileSpillOrReload)
+      break;
+  }
+
+  // PseudoTSpillDesc/PseudoTReloadDesc frame elimination materializes two
+  // simultaneously live GR temporaries (AddrReg and StrideReg) regardless of
+  // stack frame size. For functions without Tile spill/reload, preserve the
+  // single emergency spill slot when the estimated frame size exceeds an
+  // 11-bit signed field (avoiding extra stack alignment padding).
   // estimateStackSize has been observed to under-estimate the final stack
   // size, so give ourselves wiggle-room by checking for stack size
   // representable an 11-bit signed field rather than 12-bits.
   // FIXME: It may be possible to craft a function with a small stack that
   // still needs an emergency spill slot for branch relaxation. This case
   // would currently be missed.
-  if (!isInt<11>(MFI.estimateStackSize(MF))) {
+  unsigned NumEmergencySlots = 0;
+  if (HasTileSpillOrReload)
+    NumEmergencySlots = 2;
+  else if (!isInt<11>(MFI.estimateStackSize(MF)))
+    NumEmergencySlots = 1;
+
+  for (unsigned I = 0; I < NumEmergencySlots; ++I) {
     int RegScavFI = MFI.CreateStackObject(RegInfo->getSpillSize(*RC),
                                           RegInfo->getSpillAlign(*RC), false);
     RS->addScavengingFrameIndex(RegScavFI);
