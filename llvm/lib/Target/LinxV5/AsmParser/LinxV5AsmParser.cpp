@@ -107,6 +107,9 @@ class LinxV5AsmParser : public MCTargetAsmParser {
   bool ParseInstruction(ParseInstructionInfo &Info, StringRef Name,
                         SMLoc NameLoc, OperandVector &Operands) override;
 
+  bool parseGQMInstruction(StringRef Name, SMLoc NameLoc,
+                           OperandVector &Operands);
+
   bool parseFPATRNamedOperands(OperandVector &Operands);
 
   bool ParseDirective(AsmToken DirectiveID) override;
@@ -197,6 +200,11 @@ class LinxV5AsmParser : public MCTargetAsmParser {
   OperandMatchResultTy parseShamtImm(OperandVector &Operands);
   OperandMatchResultTy parseGPRSrc(OperandVector &Operands);
   OperandMatchResultTy parseGPRDstWithOptionalArrow(OperandVector &Operands);
+  OperandMatchResultTy parseGQMReg5(OperandVector &Operands, bool Destination);
+  OperandMatchResultTy parseGQMReg5Source(OperandVector &Operands);
+  OperandMatchResultTy parseGQMReg5Dst(OperandVector &Operands);
+  OperandMatchResultTy parseGQMRange(OperandVector &Operands);
+  OperandMatchResultTy parseGQMReg5DstArrow(OperandVector &Operands);
   OperandMatchResultTy parseRegDepSrc(OperandVector &Operands);
   OperandMatchResultTy parseDstRWithArrow(OperandVector &Operands);
   OperandMatchResultTy parseLoopBDstRWithArrow(OperandVector &Operands);
@@ -671,6 +679,29 @@ public:
   }
 
   bool isGPRSrc() const { return isReg(); }
+
+  bool isGQMReg5Source() const {
+    if (!isReg())
+      return false;
+    const unsigned Reg = getReg();
+    return (Reg >= LinxV5::R0 && Reg <= LinxV5::R23) ||
+           (Reg >= LinxV5::TOS1 && Reg <= LinxV5::TOS4) ||
+           (Reg >= LinxV5::UOS1 && Reg <= LinxV5::UOS4);
+  }
+
+  bool isGQMReg5Dst() const {
+    if (!isReg())
+      return false;
+    const unsigned Reg = getReg();
+    return (Reg >= LinxV5::R0 && Reg <= LinxV5::R23) ||
+           (Reg >= LinxV5::TOS1 && Reg <= LinxV5::TOS4) ||
+           Reg == LinxV5::UOS1 || Reg == LinxV5::UOS2 || Reg == LinxV5::U ||
+           Reg == LinxV5::T;
+  }
+
+  bool isGQMReg5DstArrow() const { return isGQMReg5Dst(); }
+
+  bool isGQMRange() const { return isImm() && IsUImm<6>(); }
 
   bool isGPRSrcNoR0R1() const {
     return LinxV5MCRegisterClasses[LinxV5::GRRegClassID].contains(getReg()) &&
@@ -2095,6 +2126,121 @@ LinxV5AsmParser::parseGPRDstWithOptionalArrow(OperandVector &Operands) {
     getLexer().Lex();
   }
   return parseRegister(Operands);
+}
+
+OperandMatchResultTy LinxV5AsmParser::parseGQMReg5(OperandVector &Operands,
+                                                   bool Destination) {
+  if (getLexer().getTok().getString().contains(".")) {
+    getParser().Error(getLoc(), "GQM Reg5 operands do not accept modifiers");
+    return MatchOperand_ParseFail;
+  }
+  const size_t Before = Operands.size();
+  if (parseRegister(Operands) != MatchOperand_Success) {
+    getParser().Error(
+        getLoc(),
+        Destination
+            ? "expected Reg5 GQM destination"
+            : "GQM source must use an absolute, T#1..T#4, or U#1..U#4 "
+              "Reg5 selector");
+    return MatchOperand_ParseFail;
+  }
+  auto &Operand = static_cast<LinxV5Operand &>(*Operands[Before]);
+  if (Destination ? !Operand.isGQMReg5Dst() : !Operand.isGQMReg5Source()) {
+    getParser().Error(
+        Operand.getStartLoc(),
+        Destination ? "GQM destination must use an assigned Reg5 selector"
+                    : "GQM source must use an absolute, T#1..T#4, or U#1..U#4 "
+                      "Reg5 selector");
+    return MatchOperand_ParseFail;
+  }
+  return MatchOperand_Success;
+}
+
+OperandMatchResultTy LinxV5AsmParser::parseGQMReg5Dst(OperandVector &Operands) {
+  return parseGQMReg5(Operands, true);
+}
+
+OperandMatchResultTy
+LinxV5AsmParser::parseGQMReg5Source(OperandVector &Operands) {
+  return parseGQMReg5(Operands, false);
+}
+
+OperandMatchResultTy
+LinxV5AsmParser::parseGQMReg5DstArrow(OperandVector &Operands) {
+  SMLoc ArrowLoc = getLoc();
+  if (getLexer().is(AsmToken::MinusGreater)) {
+    getLexer().Lex();
+  } else if (getLexer().is(AsmToken::Minus) &&
+             getLexer().peekTok().is(AsmToken::Greater)) {
+    getLexer().Lex();
+    getLexer().Lex();
+  } else {
+    getParser().Error(ArrowLoc, "expected '->' before GQM destination");
+    return MatchOperand_ParseFail;
+  }
+
+  return parseGQMReg5(Operands, true);
+}
+
+OperandMatchResultTy LinxV5AsmParser::parseGQMRange(OperandVector &Operands) {
+  SMLoc RangeLoc = getLoc();
+  if (getLexer().isNot(AsmToken::LBrac)) {
+    getParser().Error(RangeLoc, "expected '[' before GQM source range");
+    return MatchOperand_ParseFail;
+  }
+  getLexer().Lex();
+
+  auto parseEndpoint = [&](MCRegister &Reg, const char *Which) {
+    SMLoc Loc = getLoc();
+    if (getLexer().getTok().getString().contains(".")) {
+      getParser().Error(Loc, "GQM range registers do not accept modifiers");
+      return false;
+    }
+    if (getLexer().isNot(AsmToken::Identifier) ||
+        !matchRegisterNameHelper(Reg, getLexer().getTok().getIdentifier()) ||
+        Reg.id() < LinxV5::R2 || Reg.id() > LinxV5::R23) {
+      getParser().Error(Loc, Twine("GQM ") + Which +
+                                 " must be an absolute register R2..R23");
+      return false;
+    }
+    getLexer().Lex();
+    return true;
+  };
+
+  MCRegister First;
+  MCRegister Last;
+  if (!parseEndpoint(First, "range start"))
+    return MatchOperand_ParseFail;
+  if (getLexer().isNot(AsmToken::Tilde)) {
+    getParser().Error(getLoc(), "expected '~' in GQM source range");
+    return MatchOperand_ParseFail;
+  }
+  getLexer().Lex();
+  if (!parseEndpoint(Last, "range end"))
+    return MatchOperand_ParseFail;
+  if (getLexer().isNot(AsmToken::RBrac)) {
+    getParser().Error(getLoc(), "expected ']' after GQM source range");
+    return MatchOperand_ParseFail;
+  }
+  SMLoc EndLoc = getLoc();
+  getLexer().Lex();
+
+  constexpr unsigned RingSize = 22;
+  const unsigned FirstIndex = First.id() - LinxV5::R2;
+  const unsigned LastIndex = Last.id() - LinxV5::R2;
+  const unsigned RangeWords =
+      1 + (LastIndex + RingSize - FirstIndex) % RingSize;
+  if (RangeWords != 2 && RangeWords != 8) {
+    getParser().Error(RangeLoc,
+                      "GQM source range must contain exactly 2 or 8 registers");
+    return MatchOperand_ParseFail;
+  }
+  const unsigned FirstEncoding =
+      getContext().getRegisterInfo()->getEncodingValue(First);
+  const unsigned EncodedRange = FirstEncoding | (RangeWords == 8 ? 0x20 : 0);
+  Operands.push_back(LinxV5Operand::createImm(
+      MCConstantExpr::create(EncodedRange, getContext()), RangeLoc, EndLoc));
+  return MatchOperand_Success;
 }
 
 OperandMatchResultTy LinxV5AsmParser::tryParseToken(OperandVector &Operands) {
@@ -4221,6 +4367,62 @@ bool LinxV5AsmParser::parseFPATRNamedOperands(OperandVector &Operands) {
   return false;
 }
 
+bool LinxV5AsmParser::parseGQMInstruction(StringRef Name, SMLoc NameLoc,
+                                          OperandVector &Operands) {
+  auto expect = [&](AsmToken::TokenKind Kind, const char *Message) {
+    if (getLexer().isNot(Kind)) {
+      Error(getLoc(), Message);
+      return false;
+    }
+    return true;
+  };
+  auto addToken = [&](StringRef Text) {
+    SMLoc Loc = getLoc();
+    Operands.push_back(LinxV5Operand::createToken(Text, Loc));
+    getLexer().Lex();
+  };
+
+  // [$SrcL]
+  if (!expect(AsmToken::LBrac, "expected '[' before GQM queue address"))
+    return true;
+  addToken("[");
+  if (parseGQMReg5Source(Operands) != MatchOperand_Success)
+    return true;
+  if (!expect(AsmToken::RBrac, "expected ']' after GQM queue address"))
+    return true;
+  addToken("]");
+  if (!expect(AsmToken::Comma, "expected ',' after GQM queue address"))
+    return true;
+  getLexer().Lex();
+
+  if (Name.equals_insensitive("hl.gqm.st")) {
+    if (parseGQMRange(Operands) != MatchOperand_Success)
+      return true;
+    if (!expect(AsmToken::Comma, "expected ',' after GQM source range"))
+      return true;
+    getLexer().Lex();
+    if (parseGQMReg5DstArrow(Operands) != MatchOperand_Success)
+      return true;
+  } else {
+    if (parseGQMReg5DstArrow(Operands) != MatchOperand_Success)
+      return true;
+    if (!expect(AsmToken::Comma, "expected ',' between GQM destinations"))
+      return true;
+    getLexer().Lex();
+    if (parseGQMReg5Dst(Operands) != MatchOperand_Success)
+      return true;
+  }
+  if (getLexer().isNot(AsmToken::EndOfStatement))
+    return Error(getLoc(), "unexpected token after GQM operands");
+
+  StringRef PublicName =
+      Name.equals_insensitive("hl.gqm.st") ? "hl.gqm.st" : "hl.gqm.ld";
+  Operands.insert(Operands.begin(),
+                  LinxV5Operand::createToken(PublicName, NameLoc));
+  getParser().Lex(); // Consume EndOfStatement.
+  return false;
+}
+
 bool LinxV5AsmParser::ParseInstruction(ParseInstructionInfo &Info,
                                        StringRef Name, SMLoc NameLoc,
                                        OperandVector &Operands) {
@@ -4232,6 +4434,34 @@ bool LinxV5AsmParser::ParseInstruction(ParseInstructionInfo &Info,
       Name = Name.drop_back(Suffix.size());
       break;
     }
+  }
+  // PTO-SPEC #464 removes the complete legacy HL.Q family.  Reject the old
+  // spellings here so neither shareability suffixes nor TableGen aliases can
+  // resurrect a retired encoding.  The active queue interface is
+  // HL.GQM.LD/ST.
+  auto IsMnemonicFamily = [&](StringRef Family) {
+    return Name.equals_insensitive(Family) ||
+           (Name.startswith_insensitive(Family) &&
+            Name.drop_front(Family.size()).startswith("."));
+  };
+  if (IsMnemonicFamily("hl.qmt") || IsMnemonicFamily("hl.qpush") ||
+      IsMnemonicFamily("hl.qpop"))
+    return Error(NameLoc,
+                 "legacy HL.Q instruction is retired; use HL.GQM.LD or "
+                 "HL.GQM.ST");
+  if (Name.equals_insensitive("hl.gqm.st")) {
+    if (PendingScalarScope >= 0)
+      return Error(NameLoc,
+                   "HL.GQM.ST has fixed release ordering and no shareability "
+                   "suffix");
+    return parseGQMInstruction(Name, NameLoc, Operands);
+  }
+  if (Name.equals_insensitive("hl.gqm.ld")) {
+    if (PendingScalarScope >= 0)
+      return Error(NameLoc,
+                   "HL.GQM.LD has fixed acquire ordering and no shareability "
+                   "suffix");
+    return parseGQMInstruction(Name, NameLoc, Operands);
   }
   bool IsLegacyColonSyntax = false;
   if (getLexer().is(AsmToken::Less)) {

@@ -62,6 +62,10 @@ public:
                          const MCSubtargetInfo &STI, raw_ostream &O);
   void printDstRWithArrow(const MCInst *MI, unsigned OpNo,
                           const MCSubtargetInfo &STI, raw_ostream &O);
+  void printGQMRange(const MCInst *MI, unsigned OpNo,
+                     const MCSubtargetInfo &STI, raw_ostream &O);
+  void printGQMReg5DstArrow(const MCInst *MI, unsigned OpNo,
+                            const MCSubtargetInfo &STI, raw_ostream &O);
   void printGroupOp(const MCInst *MI, unsigned OpNo,
                           const MCSubtargetInfo &STI, raw_ostream &O);
   void printSIMTSrcReg(const MCInst *MI, unsigned OpNo,
