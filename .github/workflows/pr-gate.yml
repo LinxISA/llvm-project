@@ -1,0 +1,576 @@
+name: pr-gate
+
+# LinxISA/llvm-project PR 门禁（主线）——设计与验收标准见《门禁计划.md》
+# 触发：主仓库内目标为 dev-llvm15_56 的 PR，或从该分支手动运行。
+# 配套版本统一由自有 Runner 的服务器配置提供。
+
+on:
+  pull_request:
+    branches: [dev-llvm15_56]
+  workflow_dispatch:
+    inputs:
+      run_lit:
+        description: 'main：运行非阻塞 lit 检查'
+        type: boolean
+        default: true
+
+# 同一 PR 推送新 Commit 自动取消旧门禁实例（节省 Runner 配额，计划 §三 风险5）
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ─────────────────────────────────────────────────────────
+  # Job 1: pre-check（~1-2 分钟）
+  # 解析构建线 track + 增量 clang-format 检查
+  # ─────────────────────────────────────────────────────────
+  pre-check:
+    name: pre-check
+    if: >-
+      github.repository == 'yuzhuohao/llvm-project' &&
+      ((github.event_name == 'pull_request' && github.base_ref == 'dev-llvm15_56' &&
+      github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-llvm15_56'))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      track: main
+      source-sha: ${{ steps.source.outputs.sha }}
+      base-sha: ${{ steps.source.outputs.base }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          # PR 事件：检出 merge commit（PR 合入目标分支后的真实状态）；
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: verify source identity
+        id: source
+        env:
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$sha" == "$GITHUB_SHA" ]]
+            parents=$(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p')
+            [[ "$parents" == "$EVENT_BASE"$'\n'"$EVENT_HEAD" ]]
+          fi
+          printf 'sha=%s\nbase=%s\n' "$sha" "$EVENT_BASE" >> "$GITHUB_OUTPUT"
+      - name: install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format
+      - name: incremental clang-format check
+        run: bash .github/ci/check_format.sh
+        env:
+          PR_BASE_SHA: ${{ steps.source.outputs.base }}
+
+  # ─────────────────────────────────────────────────────────
+  # Job 2A: build-toolchain（整链构建 + 工具链自检；不含 lit）
+  # 脚本主体：.github/ci/build_toolchain.sh（对应 RUNBOOK.md §1）
+  # ─────────────────────────────────────────────────────────
+  build-toolchain:
+    name: build-toolchain
+    needs: pre-check
+    runs-on: [self-hosted, linux, x64, llvm-gate]
+    timeout-minutes: 300
+    outputs:
+      tcb-sha: ${{ steps.build.outputs.tcb-sha }}
+      package-sha: ${{ steps.build.outputs.package-sha }}
+      local-toolchain-key: ${{ steps.local-toolchain.outputs.key }}
+      tcb-branch: ${{ steps.versions.outputs.tcb-branch }}
+      with-target: ${{ steps.versions.outputs.with-target }}
+      clang-triple: ${{ steps.versions.outputs.clang-triple }}
+      bench-ref: ${{ steps.versions.outputs.bench-ref }}
+      bench-sha: ${{ steps.versions.outputs.bench-sha }}
+      asl-model-sha: ${{ steps.versions.outputs.asl-model-sha }}
+      pto-spec-sha: ${{ steps.versions.outputs.pto-spec-sha }}
+      aslref-sha: ${{ steps.versions.outputs.aslref-sha }}
+      asl-architecture: ${{ steps.versions.outputs.asl-architecture }}
+      ci-image: ${{ steps.versions.outputs.ci-image }}
+      note-check: ${{ steps.versions.outputs.note-check }}
+      ocaml: ${{ steps.versions.outputs.ocaml }}
+    env:
+      TRACK: ${{ needs.pre-check.outputs.track }}
+      PR_SHA: ${{ needs.pre-check.outputs.source-sha }}
+    steps:
+      - name: Checkout LLVM for toolchain build (up to 10 fetch attempts)
+        id: build-source
+        shell: bash
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          if [[ ! "$PR_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Missing or invalid pre-check source SHA'
+            exit 1
+          fi
+          source_dir=$(mktemp -d "$RUNNER_TEMP/build-source.XXXXXX")
+          git -C "$source_dir" init --quiet
+          git -C "$source_dir" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          auth=$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export CHECKOUT_AUTH="AUTHORIZATION: basic $auth"
+          unset CHECKOUT_TOKEN
+
+          for attempt in {1..10}; do
+            echo "Fetching $PR_SHA (attempt $attempt/10)"
+            # Allow a slow full source fetch to finish; the last failed fetch ran over 7 minutes.
+            if timeout --kill-after=5s 15m git -C "$source_dir" \
+                -c protocol.version=2 \
+                --config-env="http.$GITHUB_SERVER_URL/.extraheader=CHECKOUT_AUTH" \
+                fetch --no-tags --no-recurse-submodules --depth=1 origin "$PR_SHA"; then
+              break
+            fi
+            if (( attempt == 10 )); then
+              echo '::error::Failed to fetch the PR commit after 10 attempts'
+              exit 1
+            fi
+            sleep 10
+          done
+
+          unset CHECKOUT_AUTH auth
+          git -C "$source_dir" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$source_dir" rev-parse HEAD)" = "$PR_SHA"
+          echo "path=$source_dir" >> "$GITHUB_OUTPUT"
+      - name: prepare isolated server build
+        working-directory: ${{ steps.build-source.outputs.path }}
+        run: bash .github/ci/prepare_pr_server.sh
+      - name: resolve build and gate versions
+        id: versions
+        working-directory: ${{ steps.build-source.outputs.path || github.workspace }}
+        env:
+          SERVER_VERSIONS: /home/llvm-gate/config/versions.json
+        shell: bash
+        run: |
+          umask 077
+          snapshot=$(mktemp "$RUNNER_TEMP/llvm-gate-versions.XXXXXX.json")
+          export CI_VERSIONS_FILE="$snapshot"
+          printf 'CI_VERSIONS_FILE=%s\n' "$snapshot" >> "$GITHUB_ENV"
+          cp "$SERVER_VERSIONS" "$snapshot"
+          if ! python3 .github/ci/resolve_versions.py track "$TRACK" 2>"$snapshot.error"; then
+            echo '::error::Invalid runner version configuration; details retained on the runner.'
+            exit 1
+          fi
+          rm -f -- "$snapshot.error"
+      - name: build toolchain + self-check
+        id: build
+        working-directory: ${{ steps.build-source.outputs.path || github.workspace }}
+        env:
+          TCB_BRANCH: ${{ steps.versions.outputs.tcb-branch }}
+          WITH_TARGET: ${{ steps.versions.outputs.with-target }}
+          CLANG_TRIPLE: ${{ steps.versions.outputs.clang-triple }}
+        run: GITHUB_WORKSPACE="$PWD" bash .github/ci/build_toolchain.sh
+      - name: retain private version snapshot and stage local toolchain
+        id: local-toolchain
+        working-directory: ${{ steps.build-source.outputs.path }}
+        shell: bash
+        run: |
+          umask 077
+          cache_dir="$HOME/.cache/llvm-pr-gate/$GITHUB_REPOSITORY_ID"
+          mkdir -p "$cache_dir"
+          # Retain recent packages for reruns of failed jobs. GitHub holds the fallback.
+          find "$cache_dir" -mindepth 1 -maxdepth 1 -type d -name 'run.*' -mtime +6 \
+            -exec rm -rf -- {} +
+          bundle=$(mktemp -d "$cache_dir/run.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT.XXXXXXXX")
+          trap 'rm -rf -- "$bundle"' EXIT
+          cp "$CI_VERSIONS_FILE" "$bundle/versions.json"
+          printf 'key=%s\n' "${bundle##*/}" >> "$GITHUB_OUTPUT"
+          trap - EXIT
+          if ! cp --reflink=auto -- gate-artifacts/{linx_blockisa_llvm_musl.tar.gz,source-versions.txt} "$bundle/"; then
+            rm -f -- "$bundle/linx_blockisa_llvm_musl.tar.gz" "$bundle/source-versions.txt"
+            echo '::warning::Local toolchain copy failed; test jobs will download the GitHub artifact.'
+          fi
+      - name: remove temporary server version snapshot
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${CI_VERSIONS_FILE:-}" == "$RUNNER_TEMP"/llvm-gate-versions.*.json ]]; then
+            rm -f -- "$CI_VERSIONS_FILE"
+          fi
+      - name: upload gate artifacts
+        if: always() && steps.build-source.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linx-toolchain-${{ needs.pre-check.outputs.track }}
+          path: |
+            ${{ steps.build-source.outputs.path || github.workspace }}/gate-artifacts/linx_blockisa_llvm_musl.tar.gz
+            ${{ steps.build-source.outputs.path || github.workspace }}/gate-artifacts/source-versions.txt
+            ${{ steps.build-source.outputs.path || github.workspace }}/gate-artifacts/build.log.tail
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ─────────────────────────────────────────────────────────
+  # Job 2B: llvm-lit（完整报告回归失败，不阻塞主门禁）
+  # 脚本主体：.github/ci/run_lit.sh（对应 RUNBOOK.md §2）。
+  # lit 必须在 LLVM 构建树（~7G）上运行，构建树不走 Artifact 传递：
+  # 工具链构建通过后，本 Job 单独重建 lit 所需的 LLVM 构建树。
+  # ─────────────────────────────────────────────────────────
+  llvm-lit:
+    name: llvm-lit
+    needs: [pre-check, build-toolchain]
+    if: >-
+      success() && ((github.event_name == 'workflow_dispatch' && inputs.run_lit) ||
+      (github.event_name == 'pull_request' && vars.MAIN_RUN_LIT != 'false'))
+    runs-on: [self-hosted, linux, x64, llvm-gate]
+    timeout-minutes: 120
+    env:
+      TRACK: ${{ needs.pre-check.outputs.track }}
+      TCB_BRANCH: ${{ needs.build-toolchain.outputs.tcb-branch }}
+      CLANG_TRIPLE: ${{ needs.build-toolchain.outputs.clang-triple }}
+      WITH_TARGET: ${{ needs.build-toolchain.outputs.with-target }}
+      PR_SHA: ${{ needs.pre-check.outputs.source-sha }}
+      TCB_SHA: ${{ needs.build-toolchain.outputs.tcb-sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: ${{ needs.pre-check.outputs.source-sha }}
+          persist-credentials: false
+      - name: prepare isolated server build
+        run: bash .github/ci/prepare_pr_server.sh
+      - name: rebuild LLVM build tree (ccache) + run llvm-lit gate
+        run: bash .github/ci/run_lit.sh
+      - name: upload lit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lit-report-${{ needs.pre-check.outputs.track }}
+          path: lit-artifacts/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ─────────────────────────────────────────────────────────
+  # Job 3A: supernpubench-compile-gate（非阻塞：算子编译与指令检查）
+  # 脚本主体：.github/ci/verify_supernpubench.sh（对应 RUNBOOK.md §3）
+  # ─────────────────────────────────────────────────────────
+  supernpubench-compile-gate:
+    name: supernpubench-compile-gate
+    needs: [pre-check, build-toolchain]
+    runs-on: [self-hosted, linux, x64, llvm-gate]
+    timeout-minutes: 120
+    env:
+      TRACK: ${{ needs.pre-check.outputs.track }}
+      BENCH_REF: ${{ needs.build-toolchain.outputs.bench-ref }}
+      EXPECTED_BENCH_SHA: ${{ needs.build-toolchain.outputs.bench-sha }}
+      PR_SHA: ${{ needs.pre-check.outputs.source-sha }}
+      TCB_SHA: ${{ needs.build-toolchain.outputs.tcb-sha }}
+      PACKAGE_SHA: ${{ needs.build-toolchain.outputs.package-sha }}
+    steps:
+      - name: Checkout Bench gate scripts (up to 10 fetch attempts)
+        id: bench-source
+        shell: bash
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          if [[ ! "$PR_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Missing or invalid pre-check source SHA'
+            exit 1
+          fi
+          source_dir=$(mktemp -d "$RUNNER_TEMP/bench-source.XXXXXX")
+          git -C "$source_dir" init --quiet
+          git -C "$source_dir" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          auth=$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export CHECKOUT_AUTH="AUTHORIZATION: basic $auth"
+          unset CHECKOUT_TOKEN
+
+          for attempt in {1..10}; do
+            echo "Fetching $PR_SHA (attempt $attempt/10)"
+            if timeout --kill-after=5s 150s git -C "$source_dir" \
+                -c protocol.version=2 \
+                --config-env="http.$GITHUB_SERVER_URL/.extraheader=CHECKOUT_AUTH" \
+                fetch --no-tags --no-recurse-submodules --depth=1 origin "$PR_SHA"; then
+              break
+            fi
+            if (( attempt == 10 )); then
+              echo '::error::Failed to fetch the PR commit after 10 attempts'
+              exit 1
+            fi
+            sleep 10
+          done
+
+          unset CHECKOUT_AUTH auth
+          git -C "$source_dir" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$source_dir" rev-parse HEAD)" = "$PR_SHA"
+          echo "path=$source_dir" >> "$GITHUB_OUTPUT"
+      - name: use local toolchain if available
+        id: local-toolchain
+        working-directory: ${{ steps.bench-source.outputs.path }}
+        shell: bash
+        env:
+          LOCAL_TOOLCHAIN_KEY: ${{ needs.build-toolchain.outputs.local-toolchain-key }}
+        run: |
+          # A failed-job rerun can reuse an artifact from an earlier attempt of this run.
+          if [[ "$LOCAL_TOOLCHAIN_KEY" =~ ^run\.${GITHUB_RUN_ID}\.[0-9]+\.[[:alnum:]]{8}$ ]]; then
+            bundle="$HOME/.cache/llvm-pr-gate/$GITHUB_REPOSITORY_ID/$LOCAL_TOOLCHAIN_KEY"
+            if [[ -f "$bundle/linx_blockisa_llvm_musl.tar.gz" ]] && bash .github/ci/check_toolchain_artifact.sh "$bundle"; then
+              printf 'path=%s\n' "$bundle" >> "$GITHUB_OUTPUT"
+              echo 'Using toolchain from local build output'
+              exit 0
+            fi
+          fi
+          echo 'Local toolchain unavailable or invalid; downloading GitHub artifact'
+      - name: download toolchain
+        if: steps.local-toolchain.outputs.path == ''
+        uses: actions/download-artifact@v4
+        with:
+          name: linx-toolchain-${{ needs.pre-check.outputs.track }}
+          path: toolchain-dl
+      - name: verify bench compile & instruction encoding
+        id: verify-bench
+        working-directory: ${{ steps.bench-source.outputs.path }}
+        run: |
+          if GITHUB_WORKSPACE="$PWD" bash .github/ci/verify_supernpubench.sh; then
+            echo 'SuperNPUBench verification passed.'
+          else
+            status=$?
+            echo "::warning::SuperNPUBench verification failed (exit $status). See the Bench logs; the main gate is unaffected."
+            exit "$status"
+          fi
+        env:
+          ARTIFACT_DIR: ${{ steps.local-toolchain.outputs.path || format('{0}/toolchain-dl', github.workspace) }}
+      - name: compile and disassemble all active microbenchmarks
+        id: verify-micro
+        if: ${{ !cancelled() && (steps.verify-bench.outcome == 'success' || steps.verify-bench.outcome == 'failure') }}
+        working-directory: ${{ steps.bench-source.outputs.path }}
+        env:
+          ARTIFACT_DIR: ${{ steps.local-toolchain.outputs.path || format('{0}/toolchain-dl', github.workspace) }}
+        run: |
+          GITHUB_WORKSPACE="$PWD" BENCH_EVIDENCE_DIR="$PWD/bench-artifacts/microbenchmark" \
+            bash .github/ci/verify_supernpubench.sh micro-only
+      - name: compile and disassemble default one-level suites
+        id: verify-one-level
+        if: ${{ !cancelled() && (steps.verify-bench.outcome == 'success' || steps.verify-bench.outcome == 'failure') }}
+        working-directory: ${{ steps.bench-source.outputs.path }}
+        env:
+          ARTIFACT_DIR: ${{ steps.local-toolchain.outputs.path || format('{0}/toolchain-dl', github.workspace) }}
+        run: |
+          if GITHUB_WORKSPACE="$PWD" BENCH_EVIDENCE_DIR="$PWD/bench-artifacts/one-level" \
+              bash .github/ci/verify_supernpubench.sh one-level-only; then
+            echo 'SuperNPUBench default one-level compilation passed.'
+          else
+            status=$?
+            echo "::warning::SuperNPUBench default one-level compilation failed (exit $status). See the per-suite Bench logs; the main gate is unaffected."
+            exit "$status"
+          fi
+      - name: upload bench evidence
+        # Includes per-suite one-level logs and the micro result report.
+        id: upload-bench
+        if: always() && steps.bench-source.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-evidence-${{ needs.pre-check.outputs.track }}
+          path: |
+            ${{ steps.bench-source.outputs.path }}/bench-artifacts/**
+            !${{ steps.bench-source.outputs.path }}/bench-artifacts/**/versions.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: warn if Bench setup or evidence upload failed
+        if: >-
+          failure() && (steps.upload-bench.outcome == 'failure' ||
+          (steps.verify-bench.outcome != 'failure' && steps.verify-micro.outcome != 'failure' &&
+          steps.verify-one-level.outcome != 'failure'))
+        run: echo '::warning::SuperNPUBench verification did not complete successfully. See this job for diagnostics. The main gate is unaffected.'
+
+  # ─────────────────────────────────────────────────────────
+  # Job 3B: asl-model-joint-gate（编译器/ASL 模型联合验证，预置镜像内运行）
+  # 脚本主体：.github/ci/run_asl_joint_verify.py（对应 RUNBOOK.md §4/§5）
+  # 注：联合验证现阶段使用 0.58.7 冒烟语料（tile_tadd_stop_pc 为纯
+  # .byte 编码用例，不依赖编译器 ISA 版本）。
+  # ─────────────────────────────────────────────────────────
+  asl-model-joint-gate:
+    name: asl-model-joint-gate
+    needs: [pre-check, build-toolchain]
+    if: vars.ENABLE_MAIN_ASL == 'true'
+    continue-on-error: true
+    runs-on: [self-hosted, linux, x64, llvm-gate]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ vars.CI_IMAGE || needs.build-toolchain.outputs.ci-image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      ASL_MODEL_SHA: ${{ needs.build-toolchain.outputs.asl-model-sha }}
+      EXPECTED_PTO_SPEC_SHA: ${{ needs.build-toolchain.outputs.pto-spec-sha }}
+      EXPECTED_ASLREF_SHA: ${{ needs.build-toolchain.outputs.aslref-sha }}
+      EXPECTED_ASL_ARCHITECTURE: ${{ needs.build-toolchain.outputs.asl-architecture }}
+      TRACK: ${{ needs.pre-check.outputs.track }}
+      PR_SHA: ${{ needs.pre-check.outputs.source-sha }}
+      TCB_SHA: ${{ needs.build-toolchain.outputs.tcb-sha }}
+      PACKAGE_SHA: ${{ needs.build-toolchain.outputs.package-sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: ${{ needs.pre-check.outputs.source-sha }}
+          persist-credentials: false
+      - name: download toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: linx-toolchain-${{ needs.pre-check.outputs.track }}
+          path: toolchain-dl
+      - name: clone asl-model
+        run: |
+          git init -q "$HOME/asl-model"
+          git -C "$HOME/asl-model" fetch --depth 1 https://github.com/PTO-ISA/asl-model.git "$ASL_MODEL_SHA"
+          git -C "$HOME/asl-model" checkout --detach FETCH_HEAD
+          test "$(git -C "$HOME/asl-model" rev-parse HEAD)" = "$ASL_MODEL_SHA"
+      - name: check ASL version compatibility
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          lock = json.loads((Path.home() / 'asl-model' / 'pto-lock.json').read_text())
+          for key, expected, image in (
+              ('pto_commit', 'EXPECTED_PTO_SPEC_SHA', 'CI_IMAGE_PTO_SPEC_SHA'),
+              ('aslref_commit', 'EXPECTED_ASLREF_SHA', 'CI_IMAGE_ASLREF_SHA'),
+              ('architecture_version', 'EXPECTED_ASL_ARCHITECTURE', None),
+          ):
+              if lock[key] != os.environ[expected]:
+                  raise SystemExit(f'{key}: asl-model lock {lock[key]} != configured {os.environ[expected]}')
+              if image and image in os.environ and os.environ[image] != os.environ[expected]:
+                  raise SystemExit(f'{key}: CI image {os.environ[image]} != configured {os.environ[expected]}')
+          PY
+      - name: unpack toolchain
+        run: |
+          mkdir -p "$HOME/toolchain"
+          bash .github/ci/check_toolchain_artifact.sh toolchain-dl
+          tar -xzf toolchain-dl/linx_blockisa_llvm_musl.tar.gz -C "$HOME/toolchain"
+          ls "$HOME/toolchain"
+      - name: run asl-model joint verification (tile_tadd_stop_pc)
+        env:
+          GATE_CLANG_TRIPLE: ${{ needs.build-toolchain.outputs.clang-triple }}
+          GATE_OCAML: ${{ needs.build-toolchain.outputs.ocaml }}
+          NOTE_CHECK: ${{ needs.build-toolchain.outputs.note-check }}
+        run: |
+          python3 .github/ci/run_asl_joint_verify.py \
+            --compiler-dir "$HOME/toolchain/linx_blockisa_llvm_musl/bin" \
+            --asl-model-root "$HOME/asl-model" \
+            --aslref "$ASLREF" \
+            --pto-spec-asl "$PTO_SPEC_MAIN" \
+            --track "$TRACK" \
+            --check-note "$NOTE_CHECK" \
+            --source-versions toolchain-dl/source-versions.txt \
+            --output "$GITHUB_WORKSPACE/joint-verify-output"
+      - name: upload joint-verify evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asl-joint-verify-${{ needs.pre-check.outputs.track }}
+          path: joint-verify-output/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ─────────────────────────────────────────────────────────
+  # main 标准数值冒烟：用本轮工具链独立构建并运行 TADD ELF。
+  gfrun-main:
+    name: gfrun-main
+    if: needs.pre-check.outputs.track == 'main'
+    needs: [pre-check, build-toolchain]
+    runs-on: [self-hosted, linux, x64, llvm-gate]
+    timeout-minutes: 60
+    env:
+      TRACK: ${{ needs.pre-check.outputs.track }}
+      BENCH_REF: ${{ needs.build-toolchain.outputs.bench-ref }}
+      EXPECTED_BENCH_SHA: ${{ needs.build-toolchain.outputs.bench-sha }}
+      PR_SHA: ${{ needs.pre-check.outputs.source-sha }}
+      TCB_SHA: ${{ needs.build-toolchain.outputs.tcb-sha }}
+      PACKAGE_SHA: ${{ needs.build-toolchain.outputs.package-sha }}
+      LOCAL_TOOLCHAIN_KEY: ${{ needs.build-toolchain.outputs.local-toolchain-key }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: ${{ needs.pre-check.outputs.source-sha }}
+          persist-credentials: false
+      - name: use local toolchain if available
+        id: local-toolchain
+        shell: bash
+        run: |
+          if [[ "$LOCAL_TOOLCHAIN_KEY" =~ ^run\.${GITHUB_RUN_ID}\.[0-9]+\.[[:alnum:]]{8}$ ]]; then
+            bundle="$HOME/.cache/llvm-pr-gate/$GITHUB_REPOSITORY_ID/$LOCAL_TOOLCHAIN_KEY"
+            if [[ -f "$bundle/linx_blockisa_llvm_musl.tar.gz" ]] && bash .github/ci/check_toolchain_artifact.sh "$bundle"; then
+              printf 'path=%s\n' "$bundle" >> "$GITHUB_OUTPUT"
+              echo 'Using toolchain from local build output'
+              exit 0
+            fi
+          fi
+          echo 'Local toolchain unavailable or invalid; downloading GitHub artifact'
+      - name: download toolchain
+        if: steps.local-toolchain.outputs.path == ''
+        uses: actions/download-artifact@v4
+        with:
+          name: linx-toolchain-${{ needs.pre-check.outputs.track }}
+          path: toolchain-dl
+      - name: build and run TADD with the standard model
+        env:
+          GFRUN_LOCAL_MODEL_DIR: /home/llvm-gate/ci/models/SuperScalarModel
+          ARTIFACT_DIR: ${{ steps.local-toolchain.outputs.path || format('{0}/toolchain-dl', github.workspace) }}
+        run: |
+          umask 077
+          if [[ ! "$LOCAL_TOOLCHAIN_KEY" =~ ^run\.${GITHUB_RUN_ID}\.[0-9]+\.[[:alnum:]]{8}$ ]]; then
+            echo '::warning::Missing private configuration snapshot; rerun the full gate.'
+            exit 1
+          fi
+          export CI_VERSIONS_FILE="$HOME/.cache/llvm-pr-gate/$GITHUB_REPOSITORY_ID/$LOCAL_TOOLCHAIN_KEY/versions.json"
+          if [[ ! -r "$CI_VERSIONS_FILE" ]]; then
+            echo '::warning::Private configuration snapshot unavailable; rerun the full gate.'
+            exit 1
+          fi
+          evidence=$(mktemp -d "${CI_VERSIONS_FILE%/*}/gfrun.XXXXXXXX")
+          tadd_evidence="$evidence/tadd-build"
+          if BENCH_EVIDENCE_DIR="$tadd_evidence" GITHUB_OUTPUT="$evidence/tadd.outputs" \
+              bash .github/ci/verify_supernpubench.sh tadd-only >"$evidence/tadd-build.log" 2>&1; then
+            # The build script has verified any pin or checked out the configured branch.
+            if [[ -z "$EXPECTED_BENCH_SHA" ]]; then
+              EXPECTED_BENCH_SHA=$(sed -n 's/^bench-sha=//p' "$evidence/tadd.outputs")
+            fi
+          else
+            status=$?
+            echo "::warning::Could not build TADD for gfrun (exit $status). Diagnostics retained on the runner at $evidence."
+            exit "$status"
+          fi
+          if GFRUN_EVIDENCE_DIR="$evidence" bash .github/ci/run_main_gfrun.sh "$tadd_evidence" >"$evidence/console.log" 2>&1; then
+            echo 'TADD model check passed.'
+          else
+            status=$?
+            echo "::warning::SuperScalarModel TADD verification failed (exit $status). Diagnostics retained on the runner at $evidence."
+            exit "$status"
+          fi
+
+  main-gate-result:
+    name: main-gate-result
+    needs: [pre-check, build-toolchain]
+    # Evaluate the eligible event even when pre-check fails.
+    if: >-
+      always() && github.repository == 'yuzhuohao/llvm-project' &&
+      ((github.event_name == 'pull_request' && github.base_ref == 'dev-llvm15_56' &&
+      github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-llvm15_56'))
+    runs-on: [self-hosted, linux, x64, llvm-gate]
+    timeout-minutes: 5
+    env:
+      PRE_CHECK: ${{ needs.pre-check.result }}
+      TOOLCHAIN: ${{ needs.build-toolchain.result }}
+    steps:
+      - name: require all blocking stages to succeed
+        run: |
+          printf 'pre-check=%s\nbuild-toolchain=%s\n' "$PRE_CHECK" "$TOOLCHAIN"
+          if [[ "$PRE_CHECK" != success || "$TOOLCHAIN" != success ]]; then
+            echo '::error::At least one required main gate stage did not succeed'
+            exit 1
+          fi
