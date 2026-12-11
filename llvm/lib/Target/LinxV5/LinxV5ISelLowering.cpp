@@ -189,6 +189,8 @@ LinxV5TargetLowering::LinxV5TargetLowering(const TargetMachine &TM,
                         VT.getStoreSize() < TypeSize::Fixed(128);
     setOperationAction(ISD::LOAD, VT, ScalarVector ? Expand : Custom);
     setOperationAction(ISD::STORE, VT, ScalarVector ? Expand : Custom);
+    if (!isTypeLegal(VT))
+      setOperationAction(ISD::INTRINSIC_WO_CHAIN, VT, Custom);
   }
   setOperationAction(ISD::STACKSAVE, MVT::Other, Expand);
   setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
@@ -371,6 +373,7 @@ LinxV5TargetLowering::LinxV5TargetLowering(const TargetMachine &TM,
   setTargetDAGCombine(ISD::SETCC);
 
   setTargetDAGCombine(ISD::ZERO_EXTEND);
+  setTargetDAGCombine(ISD::INTRINSIC_WO_CHAIN);
 
   if (!Subtarget.enableLegacyISel())
     setTargetDAGCombine(ISD::GlobalAddress);
@@ -455,6 +458,7 @@ const char *LinxV5TargetLowering::getTargetNodeName(unsigned Opcode) const {
     MAKE_CASE(LinxV5ISD::V5_GMOV)
     MAKE_CASE(LinxV5ISD::V5_SHARED_L2S)
     MAKE_CASE(LinxV5ISD::V5_SHARED_S2L)
+    MAKE_CASE(LinxV5ISD::TILE_HAND_HINT)
     MAKE_CASE(LinxV5ISD::FABS)
     MAKE_CASE(LinxV5ISD::FSQRT)
     MAKE_CASE(LinxV5ISD::FEXP)
@@ -1196,6 +1200,16 @@ case Intrinsic::linx_blk_matmul:
     case Intrinsic::linx_get_thread_id:
     case Intrinsic::linx_get_thread_idx:
       return lowerGetThreadIdx(Op, DAG);
+    case Intrinsic::linx_tile_hand_hint: {
+      SDValue Src = Op.getOperand(1);
+      uint64_t HandVal = cast<ConstantSDNode>(Op.getOperand(2))->getZExtValue();
+      uint64_t PolicyVal = cast<ConstantSDNode>(Op.getOperand(3))->getZExtValue();
+      if (shouldDropTileHandHint(Op.getValueType(), HandVal))
+        return Src;
+      return DAG.getNode(LinxV5ISD::TILE_HAND_HINT, DL, Op.getValueType(), Src,
+                         DAG.getTargetConstant(HandVal, DL, MVT::i32),
+                         DAG.getTargetConstant(PolicyVal, DL, MVT::i32));
+    }
     }
   }
   case ISD::INTRINSIC_VOID: {
@@ -2395,6 +2409,16 @@ static SDValue customLegalizeToWOpWithSExt(SDNode *N, SelectionDAG &DAG) {
   return DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, NewRes);
 }
 
+bool LinxV5TargetLowering::shouldDropTileHandHint(EVT VT,
+                                                  uint64_t HandVal) const {
+  if (HandVal == 0 || Subtarget.isSIMT() ||
+      getTargetMachine().getOptLevel() == CodeGenOpt::None ||
+      !isTypeLegal(VT))
+    return true;
+  const TargetRegisterClass *RC = getRegClassFor(VT.getSimpleVT(), false);
+  return !RC || !LinxV5::Tile_ABS_CGRegClass.hasSubClassEq(RC);
+}
+
 void LinxV5TargetLowering::ReplaceNodeResults(SDNode *N,
                                               SmallVectorImpl<SDValue> &Results,
                                               SelectionDAG &DAG) const {
@@ -2648,8 +2672,13 @@ void LinxV5TargetLowering::ReplaceNodeResults(SDNode *N,
     Intrinsic::ID IntID = static_cast<Intrinsic::ID>(CN->getZExtValue());
     SDLoc DL(N);
     switch (IntID) {
+    case Intrinsic::linx_tile_hand_hint:
+      Results.push_back(N->getOperand(1));
+      return;
     default:
-      report_fatal_error("unimplemented Intrinsic operand");
+      // Leave Results empty so DAGTypeLegalizer falls back to standard
+      // type legalization for all other INTRINSIC_WO_CHAIN nodes.
+      return;
     }
   }
   case ISD::SETCC: {
@@ -2790,6 +2819,15 @@ SDValue LinxV5TargetLowering::PerformDAGCombine(SDNode *N,
   switch (N->getOpcode()) {
   default:
     break;
+  case ISD::INTRINSIC_WO_CHAIN: {
+    unsigned IntID = cast<ConstantSDNode>(N->getOperand(0))->getZExtValue();
+    if (IntID == Intrinsic::linx_tile_hand_hint) {
+      uint64_t HandVal = cast<ConstantSDNode>(N->getOperand(2))->getZExtValue();
+      if (shouldDropTileHandHint(N->getValueType(0), HandVal))
+        return N->getOperand(1);
+    }
+    break;
+  }
   case LinxV5ISD::SLLW:
   case LinxV5ISD::SRAW:
   case LinxV5ISD::SRLW: {
@@ -3172,6 +3210,35 @@ MachineBasicBlock *
 LinxV5TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
                                                   MachineBasicBlock *BB) const {
   switch (MI.getOpcode()) {
+  case LinxV5::TILE_HAND_HINT_PSEUDO: {
+    const TargetInstrInfo *TII = Subtarget.getInstrInfo();
+    MachineRegisterInfo &MRI = BB->getParent()->getRegInfo();
+    Register Dst = MI.getOperand(0).getReg();
+    Register Src = MI.getOperand(1).getReg();
+    int64_t Hand = MI.getOperand(2).getImm();
+    int64_t Policy = MI.getOperand(3).getImm();
+    if (Dst.isVirtual() && Src.isVirtual()) {
+      const TargetRegisterClass *DstRC = MRI.getRegClass(Dst);
+      const TargetRegisterClass *SrcRC = MRI.getRegClass(Src);
+      if (SrcRC != DstRC && SrcRC->hasSubClassEq(DstRC))
+        MRI.constrainRegClass(Src, DstRC);
+      MRI.replaceRegWith(Dst, Src);
+      BuildMI(*BB, MI, MI.getDebugLoc(), TII->get(LinxV5::TILE_HAND_HINT_META))
+          .addReg(Src)
+          .addImm(Hand)
+          .addImm(Policy);
+    } else {
+      BuildMI(*BB, MI, MI.getDebugLoc(), TII->get(TargetOpcode::COPY), Dst)
+          .addReg(Src);
+      if (Dst.isVirtual())
+        BuildMI(*BB, MI, MI.getDebugLoc(), TII->get(LinxV5::TILE_HAND_HINT_META))
+            .addReg(Dst)
+            .addImm(Hand)
+            .addImm(Policy);
+    }
+    MI.eraseFromParent();
+    return BB;
+  }
   case LinxV5::Select_GPR_Using_CC_GPR:
     return emitSelectPseudo(MI, BB);
   case LinxV5::PseudoLoopSet:

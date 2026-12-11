@@ -11702,6 +11702,10 @@ def err_attribute_not_function : Error<
 def err_linx_FPArith_invalid_type : Error<
     "argument to linxv5 FPArith must be a floating point type, but got %0">;
 
+def err_linxv5_tile_hand_hint_invalid_type : Error<
+    "first argument to __builtin_linxv5_tile_hand_hint must be a Local Tile "
+    "vector type (>= 128 bytes), but got %0">;
+
 def err_linx_builtin_type_mismatch : Error<
   "Linx builtin argument types are inconsistent : arg0:'%0', arg1: '%1'">;
 

@@ -8,6 +8,11 @@
 
 #include "LinxV5.h"
 #include "LinxV5LiveIntervalPressure.h"
+#include "LinxV5MachineFunctionInfo.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
+#include "llvm/CodeGen/MachineOptimizationRemarkEmitter.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/LLVMContext.h"
 #include "LinxV5RegisterInfo.h"
 #include "LinxV5Subtarget.h"
 #include "llvm/ADT/MapVector.h"
@@ -53,6 +58,11 @@ static cl::opt<bool> EnableWindowAwareTileColoring(
     "linxv5-enable-window-aware-tile-coloring",
     cl::desc("Prefer Tile banks with lower live-window pressure"),
     cl::init(false), cl::Hidden);
+
+static cl::opt<bool> EnableTileHandHints(
+    "linxv5-enable-tile-hand-hints",
+    cl::desc("Honor PTO-C __builtin_linxv5_tile_hand_hint annotations"),
+    cl::init(true), cl::Hidden);
 
 cl::opt<unsigned> RoundNum("linxv5-clock-hand-coloring-round-num",
                            cl::desc("Clock Hand Coloring Round Number"),
@@ -100,6 +110,7 @@ public:
     AU.addPreserved<MachineLoopInfo>();
     AU.addRequired<LiveIntervals>();
     AU.addRequired<VirtRegMap>();
+    AU.addRequired<MachineOptimizationRemarkEmitterPass>();
     AU.setPreservesAll();
     MachineFunctionPass::getAnalysisUsage(AU);
   }
@@ -112,8 +123,10 @@ public:
   bool legalizeMatrixAccumulatorHands(MachineFunction &MF);
   void assignMultiOutput(MachineFunction &MF);
   SmallVector<Register> findOpenAssembleParents(MachineFunction &MF);
+  Register assignAndReturn(Register OriReg, const TargetRegisterClass *RC);
   bool assign(Register OriReg, const TargetRegisterClass *RC);
   bool isLoopInvariant(MachineLoop *Loop, MachineInstr &MI);
+  bool harvestTileHandHints(MachineFunction &MF);
 
   void rematAddrs(MachineFunction &MF);
 
@@ -122,6 +135,8 @@ private:
   LiveIntervals *LIS;
   VirtRegMap *VRM;
   MachineLoopInfo *MLI;
+  MachineOptimizationRemarkEmitter *ORE = nullptr;
+  LinxV5MachineFunctionInfo *MFI = nullptr;
   SmallVector<SmallVector<MachineInstr *>> Chains;
   Optional<SmallVector<SmallVector<uint8_t, 8>, 8>> LinearParentInterference;
 
@@ -149,9 +164,11 @@ public:
   ColoringInChain(SmallVector<MachineInstr *> chain,
                   DenseSet<const TargetRegisterClass *> &oriRCs,
                   SmallVector<const TargetRegisterClass *> &curRCs,
-                  MachineRegisterInfo *mri, LiveIntervals *lis, VirtRegMap *vrm)
+                  MachineRegisterInfo *mri, LiveIntervals *lis, VirtRegMap *vrm,
+                  const DenseSet<Register> *disallowTRRegs = nullptr,
+                  const DenseSet<Register> *hintedRegs = nullptr)
       : Chain(chain), OriRCs(oriRCs), CurRCs(curRCs), MRI(mri), LIS(lis),
-        VRM(vrm) {
+        VRM(vrm), DisallowTRRegs(disallowTRRegs), HintedRegs(hintedRegs) {
     for (auto *RC : curRCs) {
       RCLIs.insert(std::make_pair(RC, DenseSet<LiveInterval *>()));
     }
@@ -171,13 +188,116 @@ private:
   LiveIntervals *LIS;
   VirtRegMap *VRM;
 
+  const DenseSet<Register> *DisallowTRRegs = nullptr;
+  const DenseSet<Register> *HintedRegs = nullptr;
   MapVector<Register, RegUnit> RUs;
   DenseMap<const TargetRegisterClass *, DenseSet<LiveInterval *>> RCLIs;
+  DenseMap<const TargetRegisterClass *, SmallVector<const LiveInterval *, 8>>
+      HintedLIs;
+  DenseMap<const TargetRegisterClass *, SmallVector<SlotIndex, 64>> RCDefSlots;
   DenseMap<const TargetRegisterClass *, LinxV5::LiveIntervalPressureIndex>
       PressureIndexes;
   unsigned OneHandRegNum;
 
+  bool isDisallowedRC(Register Reg, const TargetRegisterClass *RC) const {
+    return RC == &LinxV5::Tile_TRRegClass && DisallowTRRegs &&
+           DisallowTRRegs->count(Reg);
+  }
+  void recordRCDefSlot(const TargetRegisterClass *RC, SlotIndex SI) {
+    if (!SI.isValid())
+      return;
+    auto &Vec = RCDefSlots[RC];
+    auto It = llvm::lower_bound(Vec, SI);
+    Vec.insert(It, SI);
+  }
+  unsigned countRCDefsInSpan(const TargetRegisterClass *RC, SlotIndex Start,
+                             SlotIndex End) const {
+    auto It = RCDefSlots.find(RC);
+    if (It == RCDefSlots.end() || It->second.empty())
+      return 0;
+    const auto &Vec = It->second;
+    auto Lo = llvm::upper_bound(Vec, Start);
+    auto Hi = llvm::lower_bound(Vec, End);
+    return Hi > Lo ? static_cast<unsigned>(Hi - Lo) : 0;
+  }
+  unsigned countHintedOverlaps(const LiveInterval &TargetLI,
+                               const TargetRegisterClass *RC) const {
+    auto It = HintedLIs.find(RC);
+    if (It == HintedLIs.end())
+      return 0;
+    unsigned Count = 0;
+    for (const LiveInterval *HLI : It->second)
+      if (HLI->overlaps(TargetLI))
+        ++Count;
+    return Count;
+  }
+  unsigned countWindowEvictions(SlotIndex DefSlot,
+                                const TargetRegisterClass *RC) const {
+    if (!DefSlot.isValid())
+      return 0;
+    auto It = RCLIs.find(RC);
+    if (It == RCLIs.end())
+      return 0;
+    unsigned Evictions = 0;
+    for (const LiveInterval *LI : It->second) {
+      if (LI->empty())
+        continue;
+      SlotIndex S = LI->beginIndex();
+      SlotIndex E = LI->endIndex();
+      if (!(S < DefSlot && DefSlot < E))
+        continue;
+      if (countRCDefsInSpan(RC, S, E) + 1 >= OneHandRegNum)
+        ++Evictions;
+    }
+    return Evictions;
+  }
+  unsigned countHintedWindowEvictions(SlotIndex DefSlot,
+                                      const TargetRegisterClass *RC) const {
+    if (!DefSlot.isValid())
+      return 0;
+    auto It = HintedLIs.find(RC);
+    if (It == HintedLIs.end())
+      return 0;
+    unsigned Evictions = 0;
+    for (const LiveInterval *LI : It->second) {
+      if (!LI || LI->empty())
+        continue;
+      SlotIndex S = LI->beginIndex();
+      SlotIndex E = LI->endIndex();
+      if (!(S < DefSlot && DefSlot < E))
+        continue;
+      if (countRCDefsInSpan(RC, S, E) + 1 >= OneHandRegNum)
+        ++Evictions;
+    }
+    return Evictions;
+  }
+  bool shouldDeferForHintedHand(const RegUnit *RU,
+                                const TargetRegisterClass *RC) const {
+    auto It = HintedLIs.find(RC);
+    if (It == HintedLIs.end() || It->second.empty())
+      return false;
+    if (!LIS->hasInterval(RU->Reg))
+      return false;
+    const LiveInterval &CandLI = LIS->getInterval(RU->Reg);
+    if (countHintedOverlaps(CandLI, RC) == 0)
+      return false;
+    SlotIndex DefSlot = CandLI.empty() ? SlotIndex() : CandLI.beginIndex();
+    if (countHintedWindowEvictions(DefSlot, RC) > 0)
+      return true;
+    for (const TargetRegisterClass *OtherRC : CurRCs) {
+      if (OtherRC == RC || isDisallowedRC(RU->Reg, OtherRC))
+        continue;
+      if (countHintedOverlaps(CandLI, OtherRC) == 0 &&
+          RU->DULs.lookup(OtherRC) <= OneHandRegNum)
+        return true;
+    }
+    return false;
+  }
   void seedRegUnits();
+  void seedPreAssignedRegUnits(
+      SmallVectorImpl<SlotIndex> &Endpoints,
+      SmallVectorImpl<std::pair<const TargetRegisterClass *, LiveInterval *>>
+          &PreAssigned);
   bool expertFastAssign(const TargetRegisterClass *RC);
   void updateRCSlotIndex(DenseMap<MachineInstr *, unsigned> &RCSlotIndex,
                          DenseMap<MachineOperand *, unsigned> &DefIndex,
@@ -230,18 +350,34 @@ void ColoringInChain::finalFastAssign() {
     // colelct all DUL in CurRCs
     SmallVector<std::pair<const TargetRegisterClass *, unsigned>> SortedRCs;
     for (auto *RC : CurRCs) {
+      if (isDisallowedRC(RU.second.Reg, RC) && CurRCs.size() > 1)
+        continue;
       unsigned DUL = RU.second.DULs.lookup(RC);
       SortedRCs.emplace_back(RC, DUL);
+    }
+    if (SortedRCs.empty()) {
+      for (auto *RC : CurRCs)
+        SortedRCs.emplace_back(RC, RU.second.DULs.lookup(RC));
     }
     llvm::sort(SortedRCs, [&](auto &A, auto &B) {
       return A.second < B.second;
     });
 
-    if (EnableWindowAwareTileColoring &&
-        (CurRCs[0] == &LinxV5::Tile_TRRegClass ||
-         CurRCs[0] == &LinxV5::SIMT_VTRRegClass)) {
+    bool IsTileOrSIMT =
+        LinxV5::Tile_ABSRegClass.hasSubClassEq(CurRCs[0]) ||
+        CurRCs[0] == &LinxV5::SIMT_VTRRegClass ||
+        CurRCs[0] == &LinxV5::SIMT_VURRegClass ||
+        CurRCs[0] == &LinxV5::SIMT_VMRRegClass ||
+        CurRCs[0] == &LinxV5::SIMT_VNRRegClass;
+    bool HasHints = !HintedLIs.empty();
+    if ((EnableWindowAwareTileColoring || HasHints) && IsTileOrSIMT) {
       LiveInterval &TargetLI = LIS->getInterval(RU.second.Reg);
+      SlotIndex DefSlot = TargetLI.empty() ? SlotIndex() : TargetLI.beginIndex();
       auto windowPressure = [&](const TargetRegisterClass *RC) {
+        unsigned HintedOv = countHintedOverlaps(TargetLI, RC);
+        unsigned Evictions = countWindowEvictions(DefSlot, RC);
+        unsigned DefsInTarget =
+            TargetLI.empty() ? 0 : countRCDefsInSpan(RC, TargetLI.beginIndex(), TargetLI.endIndex());
         unsigned Overlap = 0;
         unsigned LongOverlap = 0;
         for (LiveInterval *LI : RCLIs.lookup(RC)) {
@@ -251,7 +387,12 @@ void ColoringInChain::finalFastAssign() {
           if (LI->endIndex() > TargetLI.endIndex())
             ++LongOverlap;
         }
-        return std::pair<unsigned, unsigned>(LongOverlap, Overlap);
+        unsigned WouldSpill = spillCheck(TargetLI, RC) ? 1u : 0u;
+        unsigned HintedEvictions = countHintedWindowEvictions(DefSlot, RC);
+        return std::make_tuple(WouldSpill, HintedEvictions, Evictions,
+                               DefsInTarget >= OneHandRegNum ? 1u : 0u,
+                               HintedOv > 0 ? 1u : 0u,
+                               DefsInTarget, LongOverlap, Overlap);
       };
       llvm::stable_sort(SortedRCs, [&](auto &A, auto &B) {
         auto APressure = windowPressure(A.first);
@@ -1271,6 +1412,8 @@ bool ColoringInChain::assign(RegUnit *RU, const TargetRegisterClass *RC,
     RU->State = RegUnitState::RU_Done;
   RCLIs[RC].insert(&NewLI);
   PressureIndexes.find(RC)->second.add(NewLI);
+  if (!NewLI.empty())
+    recordRCDefSlot(RC, NewLI.beginIndex());
   return true;
 }
 
@@ -1289,10 +1432,27 @@ bool ColoringInChain::expertFastAssign(const TargetRegisterClass *RC) {
     TBDRUs.push_back(&RU);
   }
 
+  bool IsTileOrSIMT = !CurRCs.empty() &&
+      (LinxV5::Tile_ABSRegClass.hasSubClassEq(CurRCs[0]) ||
+       CurRCs[0] == &LinxV5::SIMT_VTRRegClass ||
+       CurRCs[0] == &LinxV5::SIMT_VURRegClass ||
+       CurRCs[0] == &LinxV5::SIMT_VMRRegClass ||
+       CurRCs[0] == &LinxV5::SIMT_VNRRegClass);
   bool Changed = false;
   for (RegUnit *RU : TBDRUs) {
+    if (isDisallowedRC(RU->Reg, RC))
+      continue;
     if (RU->DULs[RC] > OneHandRegNum)
       continue;
+    if (IsTileOrSIMT && shouldDeferForHintedHand(RU, RC))
+      continue;
+    if (IsTileOrSIMT && (EnableWindowAwareTileColoring || !HintedLIs.empty()) &&
+        LIS->hasInterval(RU->Reg)) {
+      const LiveInterval &CandLI = LIS->getInterval(RU->Reg);
+      if (!CandLI.empty() &&
+          countWindowEvictions(CandLI.beginIndex(), RC) > 0)
+        continue;
+    }
     Changed = true;
     if (assign(RU, RC))
       RU->AA = AssignAlgorithm::AA_Expert_Fast;
@@ -1322,6 +1482,40 @@ void ColoringInChain::seedRegUnits() {
   }
 }
 
+void ColoringInChain::seedPreAssignedRegUnits(
+    SmallVectorImpl<SlotIndex> &Endpoints,
+    SmallVectorImpl<std::pair<const TargetRegisterClass *, LiveInterval *>>
+        &PreAssigned) {
+  DenseSet<const TargetRegisterClass *> CurRCSet(CurRCs.begin(), CurRCs.end());
+  DenseSet<Register> Seen;
+  for (MachineInstr *MI : Chain) {
+    for (MachineOperand &MO : MI->operands()) {
+      if (!MO.isReg())
+        continue;
+      Register Reg = MO.getReg();
+      if (!Reg.isVirtual())
+        continue;
+      const TargetRegisterClass *RC = MRI->getRegClassOrNull(Reg);
+      if (!RC || !CurRCSet.count(RC))
+        continue;
+      if (MO.isDef())
+        recordRCDefSlot(RC, LIS->getInstructionIndex(*MI).getRegSlot());
+      if (!Seen.insert(Reg).second || !LIS->hasInterval(Reg))
+        continue;
+      LiveInterval &LI = LIS->getInterval(Reg);
+      if (LI.empty())
+        continue;
+      PreAssigned.emplace_back(RC, &LI);
+      if (HintedRegs && HintedRegs->count(Reg))
+        HintedLIs[RC].push_back(&LI);
+      for (const auto &S : LI) {
+        Endpoints.push_back(S.start);
+        Endpoints.push_back(S.end);
+      }
+    }
+  }
+}
+
 void ColoringInChain::assign() {
   seedRegUnits();
   SmallVector<SlotIndex, 64> Endpoints;
@@ -1330,8 +1524,15 @@ void ColoringInChain::assign() {
       Endpoints.push_back(S.start);
       Endpoints.push_back(S.end);
     }
+  SmallVector<std::pair<const TargetRegisterClass *, LiveInterval *>, 16>
+      PreAssigned;
+  seedPreAssignedRegUnits(Endpoints, PreAssigned);
   for (const auto *RC : CurRCs)
     PressureIndexes.try_emplace(RC, Endpoints);
+  for (const auto &Entry : PreAssigned) {
+    RCLIs[Entry.first].insert(Entry.second);
+    PressureIndexes.find(Entry.first)->second.add(*Entry.second);
+  }
   for (unsigned i = 2; i <= CurRCs.size(); ++i) {
     bool Changed;
     unsigned Round = 1;
@@ -1400,16 +1601,24 @@ LinxV5ClockhandsColoring::getChains(MachineFunction &MF) {
   return Chains;
 }
 
-bool LinxV5ClockhandsColoring::assign(Register OriReg,
-                                      const TargetRegisterClass *RC) {
+Register LinxV5ClockhandsColoring::assignAndReturn(
+    Register OriReg, const TargetRegisterClass *RC) {
   Register NewReg = MRI->createVirtualRegister(RC);
   MRI->replaceRegWith(OriReg /*from*/, NewReg /*to*/);
   LIS->createAndComputeVirtRegInterval(NewReg);
   LIS->removeInterval(OriReg);
+  if (MFI)
+    MFI->remapTileHandAnnotation(OriReg, NewReg);
   LLVM_DEBUG(dbgs() << "Assign " << printReg(OriReg) << " "
                     << GetRCName(MRI->getRegClass(OriReg)) << " to "
                     << printReg(NewReg) << GetRCName(MRI->getRegClass(NewReg))
                     << " success\n");
+  return NewReg;
+}
+
+bool LinxV5ClockhandsColoring::assign(Register OriReg,
+                                      const TargetRegisterClass *RC) {
+  assignAndReturn(OriReg, RC);
   return true;
 }
 
@@ -1634,11 +1843,208 @@ findLoopInvariantN8Tiles(MachineFunction &MF, MachineLoopInfo &MLI) {
   return Tiles;
 }
 
+// Return the operand index of the virtual Local Tile accumulator input bound
+// by B.IOT on a matrix accumulate inline asm, along with the preceding
+// inline-asm flag operand index, or None if MI is not such an instruction.
+static Optional<unsigned>
+findMatrixAccumulatorInputOp(const MachineInstr &MI,
+                             const MachineRegisterInfo &MRI,
+                             unsigned &FlagOpIdx) {
+  if (!MI.isInlineAsm())
+    return None;
+  StringRef Text = MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  StringRef Header = Text.split('\n').first;
+  if (!Header.contains("TMATMUL.ACC") &&
+      !Header.contains("TMATMULMX.ACC") &&
+      !Header.contains("TGEMV.ACC") &&
+      !Header.contains("TGEMVMX.ACC"))
+    return None;
+  size_t Binding = Text.find("B.IOT ");
+  if (Binding == StringRef::npos)
+    return None;
+  StringRef Source = Text.drop_front(Binding + 6).ltrim();
+  if (!Source.consume_front("$"))
+    return None;
+  Source.consume_front("{");
+  StringRef Digits = Source.take_while([](char Character) {
+    return Character >= '0' && Character <= '9';
+  });
+  unsigned Group;
+  if (Digits.getAsInteger(10, Group))
+    return None;
+  unsigned OperandIndex = InlineAsm::MIOp_FirstOperand;
+  while (Group && OperandIndex < MI.getNumOperands() &&
+         MI.getOperand(OperandIndex).isImm()) {
+    OperandIndex += InlineAsm::getNumOperandRegisters(
+                        MI.getOperand(OperandIndex).getImm()) +
+                    1;
+    --Group;
+  }
+  if (Group || OperandIndex + 1 >= MI.getNumOperands() ||
+      !MI.getOperand(OperandIndex).isImm() ||
+      InlineAsm::getNumOperandRegisters(
+          MI.getOperand(OperandIndex).getImm()) != 1)
+    return None;
+  const MachineOperand &Accumulator = MI.getOperand(OperandIndex + 1);
+  if (!Accumulator.isReg() || !Accumulator.isUse() ||
+      !Accumulator.getReg().isVirtual())
+    return None;
+  Register Reg = Accumulator.getReg();
+  const TargetRegisterClass *RC = MRI.getRegClassOrNull(Reg);
+  if (!RC || !LinxV5::Tile_ABSRegClass.hasSubClassEq(RC))
+    return None;
+  FlagOpIdx = OperandIndex;
+  return OperandIndex + 1;
+}
+
+static DenseSet<Register>
+findMatrixAccumulatorInputRegs(MachineFunction &MF,
+                               const MachineRegisterInfo &MRI) {
+  DenseSet<Register> AccRegs;
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      unsigned FlagOpIdx = 0;
+      if (auto AccOpIdx = findMatrixAccumulatorInputOp(MI, MRI, FlagOpIdx))
+        AccRegs.insert(MI.getOperand(*AccOpIdx).getReg());
+    }
+  }
+  return AccRegs;
+}
+
+static const TargetRegisterClass *handKindToRC(LinxV5TileHandKind Kind) {
+  switch (Kind) {
+  case LinxV5TileHandKind::T:
+    return &LinxV5::Tile_TRRegClass;
+  case LinxV5TileHandKind::U:
+    return &LinxV5::Tile_URRegClass;
+  case LinxV5TileHandKind::M:
+    return &LinxV5::Tile_MRRegClass;
+  case LinxV5TileHandKind::N:
+    return &LinxV5::Tile_NRRegClass;
+  default:
+    return nullptr;
+  }
+}
+
+static const char *handKindName(LinxV5TileHandKind Kind) {
+  switch (Kind) {
+  case LinxV5TileHandKind::T:
+    return "T";
+  case LinxV5TileHandKind::U:
+    return "U";
+  case LinxV5TileHandKind::M:
+    return "M";
+  case LinxV5TileHandKind::N:
+    return "N";
+  default:
+    return "Auto";
+  }
+}
+
+static const char *tileHandRCName(const TargetRegisterClass *RC) {
+  if (RC == &LinxV5::Tile_TRRegClass)
+    return "T";
+  if (RC == &LinxV5::Tile_URRegClass)
+    return "U";
+  if (RC == &LinxV5::Tile_MRRegClass)
+    return "M";
+  if (RC == &LinxV5::Tile_NRRegClass)
+    return "N";
+  return "Auto";
+}
+
+static void emitStrictTileHandError(MachineFunction &MF, DebugLoc DL,
+                                    const Twine &Msg) {
+  MF.getFunction().getContext().diagnose(
+      DiagnosticInfoUnsupported(MF.getFunction(), Msg, DL, DS_Error));
+}
+
+static MachineBasicBlock *findRegRepresentativeMBB(Register Reg,
+                                                   MachineRegisterInfo &MRI,
+                                                   MachineFunction &MF) {
+  for (MachineInstr &MI : MRI.def_instructions(Reg))
+    return MI.getParent();
+  for (MachineInstr &MI : MRI.reg_instructions(Reg))
+    return MI.getParent();
+  return &MF.front();
+}
+
+bool LinxV5ClockhandsColoring::harvestTileHandHints(MachineFunction &MF) {
+  auto &Annotations = MFI->getTileHandAnnotations();
+  Annotations.clear();
+  SmallVector<Register, 16> TouchedRegs;
+  DenseSet<Register> TouchedSet;
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
+      if (MI.getOpcode() != LinxV5::TILE_HAND_HINT_META)
+        continue;
+      Changed = true;
+      Register Reg = MI.getOperand(0).getReg();
+      auto Hand = static_cast<LinxV5TileHandKind>(MI.getOperand(1).getImm());
+      auto Policy =
+          static_cast<LinxV5TileHandPolicy>(MI.getOperand(2).getImm());
+      DebugLoc DL = MI.getDebugLoc();
+      if (EnableTileHandHints && Reg.isVirtual() &&
+          Hand != LinxV5TileHandKind::Auto) {
+        auto It = Annotations.find(Reg);
+        if (It == Annotations.end()) {
+          Annotations[Reg] = {Hand, Policy, DL, false};
+        } else {
+          auto &Existing = It->second;
+          if (Existing.Hand == Hand) {
+            if (Policy == LinxV5TileHandPolicy::Strict)
+              Existing.Policy = LinxV5TileHandPolicy::Strict;
+          } else if (Existing.Policy == LinxV5TileHandPolicy::Strict &&
+                     Policy == LinxV5TileHandPolicy::Strict) {
+            emitStrictTileHandError(
+                MF, DL,
+                Twine("conflicting strict Local Tile hand annotations (") +
+                    handKindName(Existing.Hand) + " vs " + handKindName(Hand) +
+                    ") on merged tile register");
+            Existing.HasConflict = true;
+          } else if (Policy == LinxV5TileHandPolicy::Strict) {
+            if (ORE)
+              ORE->emit([&]() {
+                return MachineOptimizationRemarkMissed(
+                           DEBUG_TYPE, "HandHintConflict", Existing.DL, &MBB)
+                       << "dropped soft hand hint " << handKindName(Existing.Hand)
+                       << " in favor of strict hand " << handKindName(Hand);
+              });
+            Existing = {Hand, Policy, DL, false};
+          } else if (Existing.Policy == LinxV5TileHandPolicy::Strict) {
+            if (!Existing.HasConflict && ORE)
+              ORE->emit([&]() {
+                return MachineOptimizationRemarkMissed(
+                           DEBUG_TYPE, "HandHintConflict", DL, &MBB)
+                       << "dropped soft hand hint " << handKindName(Hand)
+                       << " in favor of strict hand " << handKindName(Existing.Hand);
+              });
+          } else {
+            Existing.HasConflict = true;
+          }
+        }
+      }
+      LIS->RemoveMachineInstrFromMaps(MI);
+      MI.eraseFromParent();
+      if (Reg.isVirtual() && TouchedSet.insert(Reg).second)
+        TouchedRegs.push_back(Reg);
+    }
+  }
+  for (Register Reg : TouchedRegs) {
+    if (MRI->reg_empty(Reg) || !LIS->hasInterval(Reg))
+      continue;
+    LIS->shrinkToUses(&LIS->getInterval(Reg));
+  }
+  return Changed;
+}
+
 void LinxV5ClockhandsColoring::assignTileReg(MachineFunction &MF) {
+  auto &TileHandHints = MFI->getTileHandAnnotations();
   SmallVector<Register> OpenParents = findOpenAssembleParents(MF);
   SmallVector<Register> LoopInvariantN8 = findLoopInvariantN8Tiles(MF, *MLI);
   if (!EnableTileClockHand && OpenParents.empty() &&
-      LoopInvariantN8.empty()) {
+      LoopInvariantN8.empty() && TileHandHints.empty()) {
     assignMultiOutput(MF);
     return;
   }
@@ -1697,6 +2103,30 @@ void LinxV5ClockhandsColoring::assignTileReg(MachineFunction &MF) {
         if (Interferes[Index][Other])
           Neighbors[Index].push_back(Other);
     SmallVector<int, 8> Colors(ParentCount, -1);
+    bool HasStrictOpenHints = false;
+    bool HonorStrictOpenHints = true;
+    DebugLoc FirstStrictOpenDL;
+    for (unsigned I = 0; I < ParentCount; ++I) {
+      auto HintIt = TileHandHints.find(OpenParents[I]);
+      if (HintIt == TileHandHints.end() || HintIt->second.HasConflict ||
+          HintIt->second.Policy != LinxV5TileHandPolicy::Strict)
+        continue;
+      const TargetRegisterClass *PrefRC = handKindToRC(HintIt->second.Hand);
+      bool ValidParentRC = PrefRC == ParentRCs[0] || PrefRC == ParentRCs[1] ||
+                           PrefRC == ParentRCs[2];
+      if (!ValidParentRC) {
+        emitStrictTileHandError(
+            MF, HintIt->second.DL,
+            Twine("strict Local Tile hand ") +
+                handKindName(HintIt->second.Hand) +
+                " is unavailable for OPEN B.ASSEMBLE parent");
+        HintIt->second.HasConflict = true;
+      } else {
+        if (!HasStrictOpenHints)
+          FirstStrictOpenDL = HintIt->second.DL;
+        HasStrictOpenHints = true;
+      }
+    }
     std::function<bool(unsigned)> ColorParents = [&](unsigned Colored) {
       if (Colored == ParentCount)
         return true;
@@ -1723,9 +2153,32 @@ void LinxV5ClockhandsColoring::assignTileReg(MachineFunction &MF) {
         }
       }
 
-      constexpr int ColorPreference[3] = {0, 2, 1};
-      for (int Attempt = 0; Attempt != 3; ++Attempt) {
-        int Color = ColorPreference[Attempt];
+      int AttemptOrder[3] = {0, 2, 1};
+      int AttemptCount = 3;
+      if (HonorStrictOpenHints) {
+        auto HintIt = TileHandHints.find(OpenParents[Best]);
+        if (HintIt != TileHandHints.end() && !HintIt->second.HasConflict) {
+          const TargetRegisterClass *PrefRC = handKindToRC(HintIt->second.Hand);
+          int PrefColor = -1;
+          for (int C = 0; C < 3; ++C)
+            if (ParentRCs[C] == PrefRC)
+              PrefColor = C;
+          if (PrefColor != -1) {
+            if (HintIt->second.Policy == LinxV5TileHandPolicy::Strict) {
+              AttemptOrder[0] = PrefColor;
+              AttemptCount = 1;
+            } else {
+              AttemptOrder[0] = PrefColor;
+              int Pos = 1;
+              for (int DefaultC : {0, 2, 1})
+                if (DefaultC != PrefColor)
+                  AttemptOrder[Pos++] = DefaultC;
+            }
+          }
+        }
+      }
+      for (int Attempt = 0; Attempt != AttemptCount; ++Attempt) {
+        int Color = AttemptOrder[Attempt];
         bool Conflict = false;
         for (unsigned J : Neighbors[Best])
           Conflict |= Colors[J] == Color;
@@ -1738,10 +2191,24 @@ void LinxV5ClockhandsColoring::assignTileReg(MachineFunction &MF) {
       }
       return false;
     };
-    if (!ColorParents(0))
-      report_fatal_error(
-          "more than three overlapping OPEN B.ASSEMBLE parents leave no "
-          "Local tile hand for writer temporaries");
+    if (!ColorParents(0)) {
+      if (HasStrictOpenHints) {
+        emitStrictTileHandError(
+            MF, FirstStrictOpenDL,
+            "strict Local Tile hand conflicts with interfering OPEN "
+            "B.ASSEMBLE parent");
+        HonorStrictOpenHints = false;
+        Colors.assign(ParentCount, -1);
+        if (!ColorParents(0))
+          report_fatal_error(
+              "more than three overlapping OPEN B.ASSEMBLE parents leave no "
+              "Local tile hand for writer temporaries");
+      } else {
+        report_fatal_error(
+            "more than three overlapping OPEN B.ASSEMBLE parents leave no "
+            "Local tile hand for writer temporaries");
+      }
+    }
 
     DenseSet<const TargetRegisterClass *> UsedParentRCs;
     for (unsigned I = 0; I < ParentCount; ++I) {
@@ -1758,15 +2225,283 @@ void LinxV5ClockhandsColoring::assignTileReg(MachineFunction &MF) {
     report_fatal_error(
         "Local tile hand reservations leave no writer hand");
 
+  DenseSet<Register> DisallowTRRegs;
+  if (!TileHandHints.empty())
+    DisallowTRRegs = findMatrixAccumulatorInputRegs(MF, *MRI);
+
+  DenseSet<Register> HintedAssignedRegs;
+  DenseMap<const TargetRegisterClass *, SmallVector<const LiveInterval *, 8>>
+      AssignedHintLIs;
+  unsigned HintsHonored = 0, HintsFallback = 0;
+  if (!TileHandHints.empty()) {
+    SmallVector<Register, 16> HintRegs;
+    for (unsigned I = 0, E = MRI->getNumVirtRegs(); I != E; ++I) {
+      Register Reg = Register::index2VirtReg(I);
+      if (TileHandHints.count(Reg))
+        HintRegs.push_back(Reg);
+    }
+    // Compute exact peak simultaneous live pressure of already-assigned hinted
+    // intervals on RC during LI's live span [S, E) via endpoint sweep-line.
+    auto countOverlap = [&](const TargetRegisterClass *RC,
+                            const LiveInterval *LI) -> unsigned {
+      if (!LI || LI->empty())
+        return 0;
+      SlotIndex S = LI->beginIndex();
+      SlotIndex E = LI->endIndex();
+      SmallVector<std::pair<SlotIndex, int>, 32> Events;
+      for (const LiveInterval *Other : AssignedHintLIs.lookup(RC)) {
+        if (!Other || Other->empty() || !Other->overlaps(*LI))
+          continue;
+        for (const auto &Seg : *Other) {
+          SlotIndex OS = std::max(S, Seg.start);
+          SlotIndex OE = std::min(E, Seg.end);
+          if (OS < OE) {
+            Events.emplace_back(OS, +1);
+            Events.emplace_back(OE, -1);
+          }
+        }
+      }
+      if (Events.empty())
+        return 0;
+      llvm::sort(Events, [](const auto &A, const auto &B) {
+        if (A.first != B.first)
+          return A.first < B.first;
+        return A.second < B.second;
+      });
+      unsigned Cur = 0, Peak = 0;
+      for (const auto &Ev : Events) {
+        Cur = static_cast<unsigned>(static_cast<int>(Cur) + Ev.second);
+        Peak = std::max(Peak, Cur);
+      }
+      return Peak;
+    };
+    for (Register Reg : HintRegs) {
+      auto It = TileHandHints.find(Reg);
+      if (It == TileHandHints.end() || MRI->reg_empty(Reg))
+        continue;
+      LinxV5TileHandAnnotation Ann = It->second;
+      if (Ann.HasConflict) {
+        // Conflicting strict annotations already emitted a diagnostic.
+        if (Ann.Policy == LinxV5TileHandPolicy::Strict)
+          continue;
+        ++HintsFallback;
+        if (ORE) {
+          MachineBasicBlock *MBB = findRegRepresentativeMBB(Reg, *MRI, MF);
+          ORE->emit([&]() {
+            return MachineOptimizationRemarkMissed(
+                       DEBUG_TYPE, "HandHintConflict", Ann.DL, MBB)
+                   << "conflicting soft hand hints on merged PHI tile; "
+                      "falling back to automatic coloring";
+          });
+        }
+        continue;
+      }
+      const TargetRegisterClass *CurRC = MRI->getRegClassOrNull(Reg);
+      MachineBasicBlock *MBB = findRegRepresentativeMBB(Reg, *MRI, MF);
+      if (CurRC == &LinxV5::Tile_TRRegClass ||
+          CurRC == &LinxV5::Tile_URRegClass ||
+          CurRC == &LinxV5::Tile_MRRegClass ||
+          CurRC == &LinxV5::Tile_NRRegClass) {
+        const TargetRegisterClass *WantRC = handKindToRC(Ann.Hand);
+        if (CurRC == WantRC) {
+          ++HintsHonored;
+          HintedAssignedRegs.insert(Reg);
+          if (LIS->hasInterval(Reg))
+            AssignedHintLIs[CurRC].push_back(&LIS->getInterval(Reg));
+          if (ORE)
+            ORE->emit([&]() {
+              return MachineOptimizationRemark(DEBUG_TYPE, "HandHintApplied",
+                                               Ann.DL, MBB)
+                     << "honored tile hand " << handKindName(Ann.Hand);
+            });
+        } else if (Ann.Policy == LinxV5TileHandPolicy::Strict) {
+          emitStrictTileHandError(
+              MF, Ann.DL,
+              Twine("strict Local Tile hand ") + handKindName(Ann.Hand) +
+                  " conflicts with pre-reserved hand " +
+                  tileHandRCName(CurRC));
+        } else {
+          ++HintsFallback;
+          if (ORE)
+            ORE->emit([&]() {
+              return MachineOptimizationRemarkMissed(
+                         DEBUG_TYPE, "HandHintFallback", Ann.DL, MBB)
+                     << "could not honor soft hand hint "
+                     << handKindName(Ann.Hand) << "; tile already assigned to "
+                     << tileHandRCName(CurRC);
+            });
+        }
+        continue;
+      }
+      if (CurRC != &LinxV5::Tile_ABSRegClass &&
+          CurRC != &LinxV5::Tile_ABS_CGRegClass) {
+        if (Ann.Policy == LinxV5TileHandPolicy::Strict)
+          emitStrictTileHandError(
+              MF, Ann.DL,
+              "strict Local Tile hand applied to non-Local Tile register");
+        else
+          ++HintsFallback;
+        continue;
+      }
+      const TargetRegisterClass *TargetRC = handKindToRC(Ann.Hand);
+      bool IsStrict = Ann.Policy == LinxV5TileHandPolicy::Strict;
+      if (!TargetRC || !llvm::is_contained(CurRCs, TargetRC)) {
+        if (IsStrict) {
+          emitStrictTileHandError(
+              MF, Ann.DL,
+              Twine("strict Local Tile hand ") + handKindName(Ann.Hand) +
+                  " is reserved by OPEN B.ASSEMBLE parent or N8");
+        } else {
+          ++HintsFallback;
+          if (ORE)
+            ORE->emit([&]() {
+              return MachineOptimizationRemarkMissed(
+                         DEBUG_TYPE, "HandHintFallback", Ann.DL, MBB)
+                     << "soft hand hint " << handKindName(Ann.Hand)
+                     << " is reserved by OPEN parent or N8; falling back to Auto";
+            });
+        }
+        continue;
+      }
+      if (TargetRC == &LinxV5::Tile_TRRegClass && DisallowTRRegs.count(Reg)) {
+        if (IsStrict) {
+          emitStrictTileHandError(
+              MF, Ann.DL,
+              "strict Local Tile hand T violates matrix accumulator ISA legality");
+        } else {
+          ++HintsFallback;
+          if (ORE)
+            ORE->emit([&]() {
+              return MachineOptimizationRemarkMissed(
+                         DEBUG_TYPE, "HandHintFallback", Ann.DL, MBB)
+                     << "soft hand hint T rejected for matrix accumulator input; "
+                        "falling back to Auto";
+            });
+        }
+        continue;
+      }
+      const LiveInterval *RegLI =
+          LIS->hasInterval(Reg) ? &LIS->getInterval(Reg) : nullptr;
+      unsigned Ov = countOverlap(TargetRC, RegLI);
+      const TargetRegisterClass *ChosenRC = TargetRC;
+      if (Ov >= 14) {
+        if (IsStrict) {
+          if (Ov >= 15) {
+            emitStrictTileHandError(
+                MF, Ann.DL,
+                Twine("strict Local Tile hand ") + handKindName(Ann.Hand) +
+                    " exceeds 15-slot allocatable hardware window capacity");
+            continue;
+          }
+        } else {
+          const TargetRegisterClass *BestAlt = nullptr;
+          unsigned BestOv = Ov;
+          for (const TargetRegisterClass *CandRC : CurRCs) {
+            if (CandRC == TargetRC)
+              continue;
+            if (CandRC == &LinxV5::Tile_TRRegClass && DisallowTRRegs.count(Reg))
+              continue;
+            unsigned COv = countOverlap(CandRC, RegLI);
+            if (COv < BestOv) {
+              BestOv = COv;
+              BestAlt = CandRC;
+            }
+          }
+          if (BestAlt && BestOv < 14) {
+            ChosenRC = BestAlt;
+            ++HintsFallback;
+            if (ORE)
+              ORE->emit([&]() {
+                return MachineOptimizationRemarkMissed(
+                           DEBUG_TYPE, "HandHintDiverted", Ann.DL, MBB)
+                       << "soft hand hint " << handKindName(Ann.Hand)
+                       << " near 16-slot capacity; diverted to "
+                       << tileHandRCName(BestAlt);
+              });
+          } else {
+            ++HintsFallback;
+            if (ORE)
+              ORE->emit([&]() {
+                return MachineOptimizationRemarkMissed(
+                           DEBUG_TYPE, "HandHintFallback", Ann.DL, MBB)
+                       << "soft hand hint " << handKindName(Ann.Hand)
+                       << " near 16-slot capacity; falling back to Auto";
+              });
+            continue;
+          }
+        }
+      }
+      Register AssignedReg = Reg;
+      if (MRI->hasOneDef(Reg))
+        AssignedReg = assignAndReturn(Reg, ChosenRC);
+      else
+        MRI->setRegClass(Reg, ChosenRC);
+      HintedAssignedRegs.insert(AssignedReg);
+      if (LIS->hasInterval(AssignedReg))
+        AssignedHintLIs[ChosenRC].push_back(&LIS->getInterval(AssignedReg));
+      if (ChosenRC == TargetRC) {
+        ++HintsHonored;
+        if (ORE)
+          ORE->emit([&]() {
+            return MachineOptimizationRemark(DEBUG_TYPE, "HandHintApplied",
+                                             Ann.DL, MBB)
+                   << "honored tile hand " << handKindName(Ann.Hand)
+                   << (IsStrict ? " (strict)" : " (hint)");
+          });
+      }
+    }
+  }
+
   if (EnableTileClockHand) {
-    const TargetRegisterClass *LoopRC = CurRCs.back();
+    SmallVector<const TargetRegisterClass *, 4> AutoSlowOrder(CurRCs.rbegin(),
+                                                            CurRCs.rend());
+    if (!AssignedHintLIs.empty()) {
+      llvm::stable_sort(AutoSlowOrder, [&](const TargetRegisterClass *A,
+                                           const TargetRegisterClass *B) {
+        return AssignedHintLIs.lookup(A).size() <
+               AssignedHintLIs.lookup(B).size();
+      });
+    }
+    const TargetRegisterClass *LoopRC = AutoSlowOrder.front();
     const TargetRegisterClass *AcrossRC =
-        CurRCs.size() > 1 ? CurRCs[CurRCs.size() - 2] : CurRCs.back();
+        AutoSlowOrder.size() > 1 ? AutoSlowOrder[1] : AutoSlowOrder.front();
     bool LoopAssignRes = assignLoopInvar(MF, OriRCs, LoopRC);
     assignAccrosChain(MF, OriRCs, LoopAssignRes ? AcrossRC : LoopRC);
     for (auto Chain : Chains) {
-      ColoringInChain CIC(Chain, OriRCs, CurRCs, MRI, LIS, VRM);
+      ColoringInChain CIC(
+          Chain, OriRCs, CurRCs, MRI, LIS, VRM,
+          !DisallowTRRegs.empty() ? &DisallowTRRegs : nullptr,
+          !HintedAssignedRegs.empty() ? &HintedAssignedRegs : nullptr);
       CIC.assign();
+    }
+  } else if (OpenParents.empty() && LoopInvariantN8.empty()) {
+    assignMultiOutput(MF);
+  }
+  if (ORE && (!TileHandHints.empty() || EnableTileClockHand)) {
+    unsigned CntT = 0, CntU = 0, CntM = 0, CntN = 0, CntAbs = 0;
+    for (unsigned I = 0, E = MRI->getNumVirtRegs(); I != E; ++I) {
+      Register Reg = Register::index2VirtReg(I);
+      if (MRI->reg_empty(Reg))
+        continue;
+      const TargetRegisterClass *RC = MRI->getRegClassOrNull(Reg);
+      if (RC == &LinxV5::Tile_TRRegClass) ++CntT;
+      else if (RC == &LinxV5::Tile_URRegClass) ++CntU;
+      else if (RC == &LinxV5::Tile_MRRegClass) ++CntM;
+      else if (RC == &LinxV5::Tile_NRRegClass) ++CntN;
+      else if (RC == &LinxV5::Tile_ABSRegClass) ++CntAbs;
+    }
+    if (CntT + CntU + CntM + CntN + CntAbs > 0) {
+      ORE->emit([&]() {
+        return MachineOptimizationRemarkAnalysis(
+                   DEBUG_TYPE, "HandSummary", DebugLoc(), &MF.front())
+               << "Local Tile hand summary: T=" << ore::NV("T", CntT)
+               << " U=" << ore::NV("U", CntU)
+               << " M=" << ore::NV("M", CntM)
+               << " N=" << ore::NV("N", CntN)
+               << " ABS=" << ore::NV("ABS", CntAbs)
+               << " hints_honored=" << ore::NV("HintsHonored", HintsHonored)
+               << " hints_fallback=" << ore::NV("HintsFallback", HintsFallback);
+      });
     }
   }
   if (!OpenParents.empty() || !LoopInvariantN8.empty()) {
@@ -1784,6 +2519,9 @@ void LinxV5ClockhandsColoring::assignTileReg(MachineFunction &MF) {
         AvailableHands |= 8;
     }
     switch (AvailableHands) {
+    case 1:
+      WriterRC = &LinxV5::Tile_TRRegClass;
+      break;
     case 2:
       WriterRC = &LinxV5::Tile_URRegClass;
       break;
@@ -1800,16 +2538,22 @@ void LinxV5ClockhandsColoring::assignTileReg(MachineFunction &MF) {
       WriterRC = &LinxV5::Tile_NRRegClass;
       break;
     case 10:
+    case 11:
       WriterRC = &LinxV5::Tile_UNRegClass;
       break;
     case 12:
+    case 13:
       WriterRC = &LinxV5::Tile_MNRegClass;
       break;
     case 14:
       WriterRC = &LinxV5::Tile_UMNRegClass;
       break;
+    case 15:
+      WriterRC = &LinxV5::Tile_ABSRegClass;
+      break;
     default:
-      llvm_unreachable("unexpected available Local tile hands");
+      WriterRC = CurRCs.front();
+      break;
     }
     for (unsigned I = 0, E = MRI->getNumVirtRegs(); I != E; ++I) {
       Register Reg = Register::index2VirtReg(I);
@@ -1910,50 +2654,14 @@ bool LinxV5ClockhandsColoring::legalizeMatrixAccumulatorHands(
   const auto *TII = MF.getSubtarget<LinxV5Subtarget>().getInstrInfo();
   for (MachineBasicBlock &MBB : MF) {
     for (MachineInstr &MI : MBB) {
-      if (!MI.isInlineAsm())
+      unsigned OperandIndex = 0;
+      auto AccOpIdx = findMatrixAccumulatorInputOp(MI, *MRI, OperandIndex);
+      if (!AccOpIdx)
         continue;
-      StringRef Text =
-          MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
-      StringRef Header = Text.split('\n').first;
-      if (!Header.contains("TMATMUL.ACC") &&
-          !Header.contains("TMATMULMX.ACC") &&
-          !Header.contains("TGEMV.ACC") &&
-          !Header.contains("TGEMVMX.ACC"))
-        continue;
-      size_t Binding = Text.find("B.IOT ");
-      if (Binding == StringRef::npos)
-        continue;
-      StringRef Source = Text.drop_front(Binding + 6).ltrim();
-      if (!Source.consume_front("$"))
-        continue;
-      Source.consume_front("{");
-      StringRef Digits = Source.take_while([](char Character) {
-        return Character >= '0' && Character <= '9';
-      });
-      unsigned Group;
-      if (Digits.getAsInteger(10, Group))
-        continue;
-      unsigned OperandIndex = InlineAsm::MIOp_FirstOperand;
-      while (Group && OperandIndex < MI.getNumOperands() &&
-             MI.getOperand(OperandIndex).isImm()) {
-        OperandIndex += InlineAsm::getNumOperandRegisters(
-                            MI.getOperand(OperandIndex).getImm()) +
-                        1;
-        --Group;
-      }
-      if (Group || OperandIndex + 1 >= MI.getNumOperands() ||
-          !MI.getOperand(OperandIndex).isImm() ||
-          InlineAsm::getNumOperandRegisters(
-              MI.getOperand(OperandIndex).getImm()) != 1)
-        continue;
-      MachineOperand &Accumulator = MI.getOperand(OperandIndex + 1);
-      if (!Accumulator.isReg() || !Accumulator.isUse() ||
-          !Accumulator.getReg().isVirtual())
-        continue;
+      MachineOperand &Accumulator = MI.getOperand(*AccOpIdx);
       Register Original = Accumulator.getReg();
       const TargetRegisterClass *RC = MRI->getRegClass(Original);
-      if (!LinxV5::Tile_ABSRegClass.hasSubClassEq(RC) ||
-          llvm::none_of(*RC, [](MCPhysReg Reg) {
+      if (llvm::none_of(*RC, [](MCPhysReg Reg) {
             return LinxV5::Tile_TRRegClass.contains(Reg);
           }))
         continue;
@@ -1983,9 +2691,13 @@ bool LinxV5ClockhandsColoring::runOnMachineFunction(MachineFunction &MF) {
   LIS = &getAnalysis<LiveIntervals>();
   VRM = &getAnalysis<VirtRegMap>();
   MLI = &getAnalysis<MachineLoopInfo>();
+  ORE = &getAnalysis<MachineOptimizationRemarkEmitterPass>().getORE();
+  MFI = MF.getInfo<LinxV5MachineFunctionInfo>();
+
+  bool Changed = harvestTileHandHints(MF);
 
   if (!EnableClockHandOpt) {
-    bool Changed = legalizeMatrixAccumulatorHands(MF);
+    Changed |= legalizeMatrixAccumulatorHands(MF);
     VRM->grow();
     return Changed;
   }

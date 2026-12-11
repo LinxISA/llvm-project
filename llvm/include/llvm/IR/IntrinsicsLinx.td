@@ -236,6 +236,12 @@ def int_linx_experimental_tile_array_insert : Intrinsic<[llvm_token_ty],
     [IntrHasSideEffects, IntrConvergent, IntrNoDuplicate,
      ImmArg<ArgIndex<2>>, ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>]>;
 
+// Local Tile clock-hand preference / strict policy annotation.
+// (tile_val, hand: 0=Auto,1=T,2=U,3=M,4=N, policy: 0=Hint,1=Strict) -> tile_val.
+def int_linx_tile_hand_hint : Intrinsic<[llvm_anyvector_ty],
+    [LLVMMatchType<0>, llvm_i32_ty, llvm_i32_ty],
+    [IntrNoMem, IntrSpeculatable, ImmArg<ArgIndex<1>>, ImmArg<ArgIndex<2>>]>;
+
 def int_linx_experimental_tassembly : Intrinsic<[llvm_anyvector_ty],
     [llvm_token_ty, llvm_i64_ty],
     [IntrHasSideEffects, IntrConvergent, IntrNoDuplicate,

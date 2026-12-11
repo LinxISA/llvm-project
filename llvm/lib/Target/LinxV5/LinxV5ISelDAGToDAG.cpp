@@ -1402,6 +1402,14 @@ void LinxV5DAGToDAGISel::Select(SDNode *Node) {
   case ISD::UREM: {
     break;
   }
+  case LinxV5ISD::TILE_HAND_HINT: {
+    SDNode *M = CurDAG->getMachineNode(LinxV5::TILE_HAND_HINT_PSEUDO, DL, VT,
+                                       Node->getOperand(0),
+                                       Node->getOperand(1),
+                                       Node->getOperand(2));
+    ReplaceNode(Node, M);
+    return;
+  }
   case ISD::INTRINSIC_W_CHAIN: {
     unsigned IntNo = cast<ConstantSDNode>(Node->getOperand(1))->getZExtValue();
     switch (IntNo) {

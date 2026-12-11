@@ -13144,6 +13144,7 @@ private:
   bool CheckLinxV5BuiltinBLKACCCVT(CallExpr *TheCall);
   bool CheckLinxV5BuiltinFPArith(CallExpr *TheCall);
   bool CheckLinxV5BuiltinSHFL(CallExpr *TheCall);
+  bool CheckLinxV5BuiltinTileHandHint(CallExpr *TheCall);
   bool CheckLinxV5BuiltinFunctionCall(const TargetInfo &TI, unsigned BuiltinID,
                                       CallExpr *TheCall);
 

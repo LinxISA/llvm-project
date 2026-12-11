@@ -19,6 +19,26 @@
 
 namespace llvm {
 
+enum class LinxV5TileHandKind : uint8_t {
+  Auto = 0,
+  T = 1,
+  U = 2,
+  M = 3,
+  N = 4,
+};
+
+enum class LinxV5TileHandPolicy : uint8_t {
+  Hint = 0,
+  Strict = 1,
+};
+
+struct LinxV5TileHandAnnotation {
+  LinxV5TileHandKind Hand = LinxV5TileHandKind::Auto;
+  LinxV5TileHandPolicy Policy = LinxV5TileHandPolicy::Hint;
+  DebugLoc DL;
+  bool HasConflict = false;
+};
+
 /// LinxV5MachineFunctionInfo - This class is derived from MachineFunctionInfo
 /// and contains private LinxV5-specific information for each MachineFunction.
 class LinxV5MachineFunctionInfo : public MachineFunctionInfo {
@@ -58,6 +78,22 @@ public:
   void setHasLocalTileABICall() { HasLocalTileABICall = true; }
   bool hasLocalTileABICall() const { return HasLocalTileABICall; }
 
+  DenseMap<Register, LinxV5TileHandAnnotation> &getTileHandAnnotations() {
+    return TileHandAnnotations;
+  }
+  const DenseMap<Register, LinxV5TileHandAnnotation> &
+  getTileHandAnnotations() const {
+    return TileHandAnnotations;
+  }
+  void remapTileHandAnnotation(Register OldReg, Register NewReg) {
+    auto It = TileHandAnnotations.find(OldReg);
+    if (It == TileHandAnnotations.end())
+      return;
+    LinxV5TileHandAnnotation Val = It->second;
+    TileHandAnnotations.erase(It);
+    TileHandAnnotations[NewReg] = Val;
+  }
+
 private:
   /// FrameIndex for start of varargs area
   int VarArgsFrameIndex = 0;
@@ -79,6 +115,10 @@ private:
 
   /// Registers that have been sign extended from i32.
   SmallVector<Register, 8> SExt32Registers;
+
+  /// Local Tile hand hints / strict policies harvested from
+  /// TILE_HAND_HINT_META before Clockhands coloring.
+  DenseMap<Register, LinxV5TileHandAnnotation> TileHandAnnotations;
 };
 
 } // end namespace llvm

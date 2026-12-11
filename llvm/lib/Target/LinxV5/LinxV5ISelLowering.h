@@ -93,6 +93,7 @@ enum NodeType : unsigned {
   V5_GMOV,
   V5_SHARED_L2S,
   V5_SHARED_S2L,
+  TILE_HAND_HINT,
   MERGE_PREDICATION,
   CopyP,
   Copy2P,
@@ -286,6 +287,7 @@ private:
   SDValue lowerShiftLeftParts(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerShiftRightParts(SDValue Op, SelectionDAG &DAG, bool IsSRA) const;
   SDValue lowerGetThreadIdx(SDValue Op, SelectionDAG &DAG) const;
+  bool shouldDropTileHandHint(EVT VT, uint64_t HandVal) const;
   SDValue lowerSysGet(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerGetSIMTRet(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerSetLoopIterations(SDValue Op, SelectionDAG &DAG) const;

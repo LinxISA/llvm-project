@@ -598,6 +598,9 @@ bool LinxV5ExpandPseudo::expandMI(MachineBasicBlock &MBB,
                                   MachineBasicBlock::iterator MBBI,
                                   MachineBasicBlock::iterator &NextMBBI) {
   switch (MBBI->getOpcode()) {
+  case LinxV5::TILE_HAND_HINT_META:
+    MBBI->eraseFromParent();
+    return true;
   case LinxV5::PseudoMAMULBAC_Higher_SizeI:
     return expandMAMULBAC(MBB, MBBI);
   case LinxV5::PseudoMAMULBMXAC_Higher_SizeI:

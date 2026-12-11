@@ -19475,6 +19475,19 @@ Value *CodeGenFunction::EmitLinxV5BuiltinExpr(unsigned BuiltinID,
   }
   case LinxV5::BI__builtin_linx_sync_core:
       return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::linx_sync_core));
+  case LinxV5::BI__builtin_linxv5_tile_hand_hint: {
+      Value *TileVal = EmitScalarExpr(E->getArg(0));
+      Value *Hand = Builder.CreateIntCast(EmitScalarExpr(E->getArg(1)),
+                                          CGM.Int32Ty, false);
+      Value *Policy = Builder.CreateIntCast(EmitScalarExpr(E->getArg(2)),
+                                            CGM.Int32Ty, false);
+      if (auto *CI = dyn_cast<llvm::ConstantInt>(Hand))
+        if (CI->isZero())
+          return TileVal;
+      llvm::Function *F = CGM.getIntrinsic(Intrinsic::linx_tile_hand_hint,
+                                           {TileVal->getType()});
+      return Builder.CreateCall(F, {TileVal, Hand, Policy}, "tile.hand.hint");
+  }
   case LinxV5::BIblk_matmul:
       ID = Intrinsic::linx_blk_matmul;
       return EmitLinxV5BLK(E, ID, 2);

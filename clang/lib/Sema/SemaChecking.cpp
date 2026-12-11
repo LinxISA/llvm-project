@@ -4578,6 +4578,30 @@ bool Sema::CheckLinxV5BuiltinBLKACCCVT(CallExpr *TheCall) {
   return false;
 }
 
+bool Sema::CheckLinxV5BuiltinTileHandHint(CallExpr *TheCall) {
+  if (checkArgCount(*this, TheCall, 3))
+    return true;
+
+  ExprResult Arg0Res = DefaultLvalueConversion(TheCall->getArg(0));
+  if (Arg0Res.isInvalid())
+    return true;
+  Expr *Arg0 = Arg0Res.get();
+  TheCall->setArg(0, Arg0);
+
+  QualType Arg0Ty = Arg0->getType().getCanonicalType().getUnqualifiedType();
+  if (!Arg0Ty->isVectorType() || Context.getTypeSize(Arg0Ty) < 1024)
+    return Diag(Arg0->getBeginLoc(),
+                diag::err_linxv5_tile_hand_hint_invalid_type)
+           << Arg0->getType();
+
+  if (SemaBuiltinConstantArgRange(TheCall, 1, 0, 4) ||
+      SemaBuiltinConstantArgRange(TheCall, 2, 0, 1))
+    return true;
+
+  TheCall->setType(Arg0Ty);
+  return false;
+}
+
 bool Sema::CheckLinxV5BuiltinFPArith(CallExpr *TheCall) {
   if (TheCall->getNumArgs() != 1) {
     return Diag(TheCall->getEndLoc(), diag::err_typecheck_call_too_many_args)
@@ -4677,6 +4701,8 @@ bool Sema::CheckLinxV5BuiltinFunctionCall(const TargetInfo &TI,
     }
     return false;
   }
+  case LinxV5::BI__builtin_linxv5_tile_hand_hint:
+    return CheckLinxV5BuiltinTileHandHint(TheCall);
   case LinxV5::BI__builtin_linx_get_system_reg:
     return CheckLinxV5BuiltinSysGetReg(TheCall);
   case LinxV5::BI__builtin_linx_msgb_read:

@@ -36,6 +36,11 @@ BUILTIN(__builtin_linx_get_thread_idx, "Ui", "nc")
 // any participant fails to reach the same dynamic SYNC.CORE instance.
 BUILTIN(__builtin_linx_sync_core, "v", "")
 
+// Local Tile clock-hand soft hint / strict policy annotation (zero cost).
+// Signature (custom typechecked): T __builtin_linxv5_tile_hand_hint(T tile, int hand, int policy)
+// hand: 0=Auto, 1=T, 2=U, 3=M, 4=N; policy: 0=Hint, 1=Strict.
+BUILTIN(__builtin_linxv5_tile_hand_hint, "v.", "nt")
+
 BUILTIN(blkv_max,  "v.", "nt")
 BUILTIN(blkv_min, "v.", "nt")
 BUILTIN(blkv_fabs, "v.", "nt")

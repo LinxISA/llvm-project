@@ -2445,6 +2445,25 @@ def LOOP_SET : LinxV5Inst_E<Type_101, OPC_SSR_Access, 0b111, (outs LoopRegDst:$D
 let hasSideEffects = 0, mayLoad = 0, mayStore = 0, usesCustomInserter = 1 in
 def PseudoLoopSet : Pseudo<(outs), (ins LoopRegDst:$DstR, GPRSrc:$SrcL, uimm12:$Imm12), []>;
 
+// Local Tile clock-hand soft hint / strict policy pseudos.
+// TILE_HAND_HINT_PSEUDO is lowered in EmitInstrWithCustomInserter without
+// emitting any COPY into TILE_HAND_HINT_META, which is harvested and erased
+// by LinxV5ClockhandsColoring (or LinxV5ExpandPseudo if coloring is skipped).
+// TILE_HAND_HINT_META sets isMeta = 1 (emits zero bytes) and
+// hasSideEffects = 1 so DeadMachineInstructionElim does not erase a zero-def
+// hint before LinxV5ClockhandsColoring harvests it.
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, usesCustomInserter = 1,
+    hasNoSchedulingInfo = 1 in
+def TILE_HAND_HINT_PSEUDO
+    : Pseudo<(outs Tile_ABS_CG:$dst),
+             (ins Tile_ABS_CG:$src, i32imm:$hand, i32imm:$policy), []>;
+
+let isMeta = 1, hasSideEffects = 1, mayLoad = 0, mayStore = 0,
+    hasNoSchedulingInfo = 1 in
+def TILE_HAND_HINT_META
+    : Pseudo<(outs),
+             (ins Tile_ABS_CG:$reg, i32imm:$hand, i32imm:$policy), []>;
+
 def : Pat<(linxv5_loop_set i64:$DstR, uimm12:$Imm12), (PseudoLoopSet i64:$DstR, (i64 R0), uimm12:$Imm12)>;
 def : Pat<(linxv5_loop_set i64:$DstR, (add i64:$SrcL, uimm12:$Imm12)), (PseudoLoopSet i64:$DstR, i64:$SrcL, uimm12:$Imm12)>;
 def : Pat<(linxv5_loop_set i64:$DstR, i64:$SrcL), (PseudoLoopSet i64:$DstR, i64:$SrcL, (i64 0))>;

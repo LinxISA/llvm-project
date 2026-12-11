@@ -14,6 +14,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsLinx.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -133,6 +134,10 @@ static SmallPtrSet<Value *, 32> collectTileCarriers(Function &F,
         Mark(Call);
         for (Value *Arg : Call->args())
           Mark(Arg);
+      } else if (Callee->getIntrinsicID() == Intrinsic::linx_tile_hand_hint) {
+        Mark(Call);
+        if (Call->arg_size() >= 1)
+          Mark(Call->getArgOperand(0));
       }
       continue;
     }
