@@ -48,25 +48,16 @@ void initializeLinxV5TileContractVerifierLegacyPass(PassRegistry &);
 struct LinxV5TileContractVerifierPass
     : PassInfoMixin<LinxV5TileContractVerifierPass> {
   bool Early;
-  explicit LinxV5TileContractVerifierPass(bool Early = false) : Early(Early) {}
+  bool RejectRawTileMem;
+  explicit LinxV5TileContractVerifierPass(bool Early = false,
+                                           bool RejectRawTileMem = false)
+      : Early(Early), RejectRawTileMem(RejectRawTileMem) {}
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
   static bool isRequired() { return true; }
 };
 
 FunctionPass *createLinxV5TileDefinednessPass();
 void initializeLinxV5TileDefinednessPass(PassRegistry &);
-
-// Promote private carrier fields and rewrite marked numeric boundaries into
-// typed layout transports. Early preparation protects M-layout accesses from
-// GVN/PRE; N8 and cross-call handling stay after normal optimization/inlining.
-struct LinxV5TileCarrierTransportPass
-    : PassInfoMixin<LinxV5TileCarrierTransportPass> {
-  bool Early;
-  explicit LinxV5TileCarrierTransportPass(bool Early = false)
-      : Early(Early) {}
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
-};
 
 FunctionPass *createLinxV5CanonicalizeBlockPass(bool dupConstOnly = false);
 void initializeLinxV5CanonicalizeBlockPass(PassRegistry &);

@@ -28,9 +28,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FormattedStream.h"
 #include "llvm/Target/TargetOptions.h"
-#include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "llvm/Transforms/Scalar.h"
-#include "llvm/Transforms/Scalar/SROA.h"
 
 using namespace llvm;
 
@@ -170,35 +168,16 @@ void LinxV5TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
       [](ModulePassManager &MPM, OptimizationLevel) {
         MPM.addPass(createModuleToFunctionPassAdaptor(
             LinxV5TileContractVerifierPass(/*Early=*/true)));
-        MPM.addPass(AlwaysInlinerPass());
-        FunctionPassManager FPM;
-        // Promote local induction/control and Tile carrier temporaries before
-        // protecting the surviving typed Tile transport accesses.
-        FPM.addPass(SROAPass());
-        // Protect surviving RowMajor and M-layout carrier accesses before
-        // GVN/PRE can clone a load without its frontend type metadata. Local
-        // carriers are promoted first; N8 transport waits for fixp inlining.
-        FPM.addPass(LinxV5TileCarrierTransportPass(/*Early=*/true));
-        MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
       });
   PB.registerOptimizerLastEPCallback(
-      [](ModulePassManager &MPM, OptimizationLevel) {
-        FunctionPassManager FPM;
-        FPM.addPass(LinxV5TileCarrierTransportPass());
-        FPM.addPass(LinxV5TileContractVerifierPass());
-        MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
-      });
-  // Issue #120: at -O0 the OptimizerLast hook never fires and nothing is
-  // inlined, so rewrite the boundary carrier accesses early there. At -O1+
-  // full RowMajor accesses are resolved just after initial inlining/SROA;
-  // CUBE accesses and cross-call demotion retain the OptimizerLast hook.
-  PB.registerPipelineEarlySimplificationEPCallback(
       [](ModulePassManager &MPM, OptimizationLevel Level) {
-        if (Level.getSpeedupLevel() > 0 || Level.getSizeLevel() > 0)
-          return;
+        // Only reject raw Tile carrier memory accesses after optimization
+        // (SROA/inlining); at -O0 local Tile variables remain in allocas.
+        bool RejectRawTileMem =
+            Level.getSpeedupLevel() > 0 || Level.getSizeLevel() > 0;
         FunctionPassManager FPM;
-        FPM.addPass(LinxV5TileCarrierTransportPass());
-        FPM.addPass(LinxV5TileContractVerifierPass());
+        FPM.addPass(LinxV5TileContractVerifierPass(/*Early=*/false,
+                                                  RejectRawTileMem));
         MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
       });
 }
