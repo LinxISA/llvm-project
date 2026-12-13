@@ -528,6 +528,11 @@ void LinxV5InstPrinter::printTileDstReg(const MCInst *MI, unsigned OpNo,
   unsigned Reg = MI->getOperand(OpNo).getReg();
   O << "\t->" << getRegisterName(Reg);
 }
+void LinxV5InstPrinter::printTilePadDst(const MCInst *MI, unsigned OpNo,
+                  const MCSubtargetInfo &STI, raw_ostream &O) {
+  O << "\tlast, ->" << getRegisterName(MI->getOperand(OpNo).getReg())
+    << "<0B>";
+}
 
 void LinxV5InstPrinter::printGPRWithBracket(const MCInst *MI, unsigned OpNo,
                   const MCSubtargetInfo &STI,raw_ostream &O) {

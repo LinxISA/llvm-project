@@ -868,7 +868,6 @@ static void buildTileDescriptorCopy(
 bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
                          Optional<size_t> SourceIdx) {
   Register TR = RegOp.Reg;
-  const bool IsDeadPublication = TR == LinxV5::NoRegister;
 
   if (Before != MBB->begin()) {
     while (std::prev(Before)->getOpcode() == LinxV5::PseudoLABEL ||
@@ -878,48 +877,18 @@ bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
 
   if (TR == LinxV5::NoRegister) {
     if (IsTileRC) {
-      // A queue-alignment hole must consume a real architectural Tile entry.
-      // PseudoEmptyTile is a zero-mask NoPE and cannot serve this purpose.
-      // Duplicate any live value into the reserved dead register; the
-      // full descriptor keeps the filler a legal identity transport while
-      // its payload remains semantically unused.
-      const TRCopyRange *Donor = nullptr;
-      Optional<LinxV5::TileDescriptor> DonorDescriptor;
-      bool SawLiveValue = false;
-      for (unsigned I = TailIdx; I < HeadIdx; ++I) {
-        const TRCopyRange &Candidate = LiveSlots[I % TRNumber];
-        SawLiveValue |= Candidate.RegOp.Reg != LinxV5::NoRegister;
-        if (Candidate.RegOp.Reg != LinxV5::NoRegister &&
-            Candidate.RegOp.Descriptor &&
-            (Candidate.IsLiveout || Candidate.LastUse)) {
-          // Candidate is one exact queue slot.  A physical register may have
-          // been redefined with another descriptor since that slot was
-          // published, so resolving the register at the insertion point can
-          // describe a different payload.  Copy the slot's own descriptor;
-          // Phase-2 simulation verifies the chosen relative source still
-          // carries this exact value and descriptor.
-          if (Candidate.RegOp.Descriptor->SizeCode != Candidate.RegOp.Size)
-            continue;
-          Donor = &Candidate;
-          DonorDescriptor = *Candidate.RegOp.Descriptor;
-          break;
-        }
-      }
-      if (!Donor) {
-        if (SawLiveValue)
-          report_fatal_error(
-              "cannot materialize a Tile queue-alignment entry without a "
-              "descriptor-bearing source");
-        // An actually empty queue needs no physical alignment command. The
-        // caller must leave the software queue unchanged as well.
+      // No source is consumed and no value is made live. Keep an empty
+      // queue empty when there is no relative position to align.
+      bool HasValue = false;
+      for (unsigned I = TailIdx; I < HeadIdx; ++I)
+        HasValue |= LiveSlots[I % TRNumber].RegOp.Reg != LinxV5::NoRegister;
+      if (!HasValue)
         return false;
-      }
-      const LinxV5::TileDescriptor &Descriptor = *DonorDescriptor;
-      SourceIdx = Donor->Idx;
-      buildTileDescriptorCopy(
-          *MBB, Before, *TII, *TRI, ReserveReg,
-          RegState::Define | RegState::Dead, Donor->RegOp.Reg, 0, Descriptor,
-          Donor->RegOp.LocalPublication, *QueueCopyUseDistances);
+      auto Pad = BuildMI(*MBB, Before, DebugLoc(), TII->get(LinxV5::PseudoTileQueuePad))
+                     .addReg(ReserveReg, RegState::Define | RegState::Dead)
+                     .addImm(0b1111);
+      QueueDeadPublicationDefs->insert(&Pad->getOperand(0));
+      return true;
     } else {
       if (LinxV5::SIMTCGSRegClass.contains(ReserveReg)) {
         BuildMI(*MBB, Before, DebugLoc(), TII->get(LinxV5::SIMT_ORI_SCAR))
@@ -991,8 +960,6 @@ bool SlotCalc::BuildCopy(MachineBasicBlock::iterator Before, LinxRegOp RegOp,
           "compiler-inserted Local tile copy has no trackable source operand");
     (*QueueCopyUseDistances)[&BuiltCopy.getOperand(SourceOperand)] =
         HeadIdx - *SourceIdx;
-    if (IsDeadPublication)
-      QueueDeadPublicationDefs->insert(&BuiltCopy.getOperand(0));
   }
   LLVM_DEBUG(dbgs() << "build copy " << BuiltCopy);
   return true;
@@ -2029,41 +1996,10 @@ void LinxV5TRegToOffsetOpt::appendQueueFillers(MachineBasicBlock &MBB,
     if (Status.LiveOuts.size() >= Capacity)
       report_fatal_error(
           "Local tile edge normalization would evict a live queue value");
-    const TRCopyRange *Donor = nullptr;
-    for (unsigned I = Status.TailIdx; I < Status.HeadIdx; ++I) {
-      const TRCopyRange &Candidate = Status.TRCopyRanges[I % Capacity];
-      if (Candidate.RegOp.Reg == LinxV5::NoRegister ||
-          !Candidate.RegOp.Descriptor)
-        continue;
-      bool IsLive = llvm::any_of(Status.LiveOuts, [&](const LinxRegOp &Value) {
-        return Value.Reg != LinxV5::NoRegister && Value == Candidate.RegOp;
-      });
-      if (IsLive) {
-        Donor = &Candidate;
-        break;
-      }
-    }
-    if (!Donor)
-      report_fatal_error("Local tile edge normalization lacks a live "
-                         "descriptor-bearing filler donor");
-    unsigned Distance = Status.HeadIdx - Donor->Idx;
-    if (Distance < 1 || Distance > Capacity)
-      report_fatal_error(
-          "Local tile edge normalization donor exceeds the queue window");
-    const LinxV5::TileDescriptor &Descriptor = *Donor->RegOp.Descriptor;
-    buildTileDescriptorCopy(MBB, InsertAt, *TII, *TRI, ReserveReg,
-                            RegState::Define | RegState::Dead, Donor->RegOp.Reg,
-                            0, Descriptor, Donor->RegOp.LocalPublication,
-                            QueueCopyUseDistances);
-    MachineInstr *CopyMI = &*std::prev(InsertAt);
-    unsigned SourceOperand =
-        CopyMI->getOpcode() == LinxV5::PseudoTMOV_SizeI ? 9 : 2;
-    if (CopyMI->getNumOperands() <= SourceOperand ||
-        !CopyMI->getOperand(SourceOperand).isReg())
-      report_fatal_error(
-          "edge-normalization Tile copy has no trackable source operand");
-    QueueCopyUseDistances[&CopyMI->getOperand(SourceOperand)] = Distance;
-    QueueDeadPublicationDefs.insert(&CopyMI->getOperand(0));
+    auto Pad = BuildMI(MBB, InsertAt, DebugLoc(), TII->get(LinxV5::PseudoTileQueuePad))
+                   .addReg(ReserveReg, RegState::Define | RegState::Dead)
+                   .addImm(0b1111);
+    QueueDeadPublicationDefs.insert(&Pad->getOperand(0));
 
     TRCopyRange &Published = Status.TRCopyRanges[Status.HeadIdx % Capacity];
     initSlot(&Published);
@@ -3670,17 +3606,8 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
         if (Entry.second & PEBit)
           continue;
         BuildMI(*MI.getParent(), std::next(MI.getIterator()), MI.getDebugLoc(),
-                TII->get(LinxV5::PseudoTEXPANDS_Row_SizeI))
+                TII->get(LinxV5::PseudoTileQueuePad))
             .addReg(Entry.first->getReg(), RegState::Define | RegState::Dead)
-            .addReg(LinxV5::R0)
-            .addImm(1)
-            .addReg(LinxV5::R0)
-            .addImm(1)
-            .addImm(LinxV5Op::DataType::U32)
-            .addImm(LinxV5Op::ArgFormat::NORM)
-            .addImm(1)
-            .addReg(LinxV5::R0)
-            .addImm(1)
             .addImm(PEBit);
       }
     }

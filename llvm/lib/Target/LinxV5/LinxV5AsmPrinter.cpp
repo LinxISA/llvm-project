@@ -93,7 +93,7 @@ public:
   void emitFunctionBodyEnd() override;
 
   void EmitToStreamer(MCStreamer &S, const MCInst &Inst);
-  void emitTileQueuePadding(MCRegister Hand, unsigned Mask);
+  void emitTileQueuePadding(MCRegister Hand);
   MCRegister getTilePEScratch();
   void emitTilePEGuard(MCSymbol *Skip, unsigned Compare, unsigned PE,
                        bool ReadPE);
@@ -161,26 +161,12 @@ void LinxV5AsmPrinter::emitTilePEGuard(MCSymbol *Skip, unsigned Compare,
                  MCInstBuilder(Compare).addReg(Scratch).addImm(PE));
 }
 
-void LinxV5AsmPrinter::emitTileQueuePadding(MCRegister Hand, unsigned Mask) {
+void LinxV5AsmPrinter::emitTileQueuePadding(MCRegister Hand) {
   EmitToStreamer(*OutStreamer,
-                 MCInstBuilder(LinxV5::BSTART_TEPL_NoMode)
-                     .addImm(LinxV5Op::DataType::U32).addImm(59));
+                 MCInstBuilder(LinxV5::BSTART_TMOV)
+                     .addImm(LinxV5Op::DataType::EMPTY_DataType));
   EmitToStreamer(*OutStreamer,
-                 MCInstBuilder(LinxV5::BDATR)
-                     .addImm(LinxV5Op::ArgFormat::NORM)
-                     .addImm(LinxV5Op::Canon::NORMAL_CANON)
-                     .addImm(LinxV5Op::DataType::EMPTY_DataType)
-                     .addImm(LinxV5Op::PadValue::Null)
-                     .addImm(LinxV5Op::CmpMode::EQ)
-                     .addImm(LinxV5Op::RMode::RNONE)
-                     .addImm(LinxV5Op::Sat::NOSAT)
-                     .addImm(LinxV5Op::ByteID::BYTE0));
-  for (unsigned Dimension = 0; Dimension != 3; ++Dimension)
-    EmitToStreamer(*OutStreamer, MCInstBuilder(LinxV5::B_DIM)
-                                     .addImm(Dimension).addReg(LinxV5::R0)
-                                     .addImm(1));
-  EmitToStreamer(*OutStreamer, MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
-                                   .addReg(Hand).addImm(Mask).addImm(1).addImm(1));
+                 MCInstBuilder(LinxV5::B_IOT_PAD).addReg(Hand));
 }
 
 void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
@@ -192,20 +178,27 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
   if (MI->isCall())
     return;
 
+  if (MI->getOpcode() == LinxV5::PseudoTileQueuePad) {
+    unsigned Mask = MI->getOperand(1).getImm();
+    MCRegister Hand = MI->getOperand(0).getReg();
+    if (Mask == 0b1111) {
+      emitTileQueuePadding(Hand);
+      return;
+    }
+    assert(isPowerOf2_32(Mask) && Mask <= 8);
+    MCSymbol *Done = OutContext.createTempSymbol();
+    emitTilePEGuard(Done, LinxV5::SETC_NEI, 3 - Log2_32(Mask), true);
+    emitTileQueuePadding(Hand);
+    OutStreamer->emitLabel(Done);
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(LinxV5::BSTART_STD_WITHOUT_TARGET_32_FALL));
+    return;
+  }
+
   MCInst TmpInst;
   LowerLinxV5MachineInstrToMCInst(MI, TmpInst, *this);
   if (TmpInst.getOpcode() == LinxV5::PseudoTEXPANDS_SizeI ||
       TmpInst.getOpcode() == LinxV5::PseudoTEXPANDS_Row_SizeI) {
-    if (TmpInst.getNumOperands() > 10) {
-      unsigned Mask = TmpInst.getOperand(10).getImm();
-      MCSymbol *Done = OutContext.createTempSymbol();
-      emitTilePEGuard(Done, LinxV5::SETC_NEI, 3 - Log2_32(Mask), true);
-      emitTileQueuePadding(TmpInst.getOperand(0).getReg(), Mask);
-      OutStreamer->emitLabel(Done);
-      EmitToStreamer(*OutStreamer,
-                     MCInstBuilder(LinxV5::BSTART_STD_WITHOUT_TARGET_32_FALL));
-      return;
-    }
     EmitToStreamer(*OutStreamer,
                    MCInstBuilder(LinxV5::BSTART_TEPL_NoMode)
                        .addOperand(TmpInst.getOperand(5))
@@ -387,7 +380,7 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
     for (unsigned PE = countPopulation(PEMask); PE != 4; ++PE) {
       MCSymbol *Next = OutContext.createTempSymbol();
       emitTilePEGuard(Next, LinxV5::SETC_NEI, PE, false);
-      emitTileQueuePadding(TmpInst.getOperand(0).getReg(), 0b1000 >> PE);
+      emitTileQueuePadding(TmpInst.getOperand(0).getReg());
       OutStreamer->emitLabel(Next);
     }
     OutStreamer->emitLabel(Done);

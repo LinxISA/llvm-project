@@ -16,8 +16,8 @@
 # FULL: $tile_t2 = PseudoTCOPYDesc 7, $tile_t1, 128, 16, 128, 1, 31{{$}}
 # PARTIAL: cannot lower Local tile COPY/PHI of a cooperative TMATMUL result with group_M=33: per-PE result shape or participation is not uniform
 # QUEUE: INLINEASM
-# QUEUE-NEXT: dead $tile_t = PseudoTEXPANDS_Row_SizeI $r0, 1, $r0, 1, 25, 0, 1, $r0, 1, 1
-# QUEUE-NEXT: dead $tile_t = PseudoTEXPANDS_Row_SizeI $r0, 1, $r0, 1, 25, 0, 1, $r0, 1, 2
+# QUEUE-NEXT: dead $tile_t = PseudoTileQueuePad 1
+# QUEUE-NEXT: dead $tile_t = PseudoTileQueuePad 2
 # QUEUE-NEXT: $tile_t = PseudoTCOPYDesc 7, $tile_tos1{{.*}}, 128, 16, 128, 1, 31, 12
 # OBJ: BSTART.TMATMUL.ACC
 # OBJ: B.IOS S0{{(.reuse)?}}, mask=1111
@@ -33,13 +33,13 @@
 # OBJ-NEXT: BSTART.STD COND,
 # OBJ-NEXT: R_LinxV5_32_BNEXT
 # OBJ-NEXT: setc.nei x3, 2
-# OBJ-NEXT: BSTART.TEPL TEXPANDS, U32
-# OBJ: B.IOT mask=0010, last, ->u<128B>
+# OBJ-NEXT: BSTART.TMOV DTYPE_NONE
+# OBJ-NEXT: B.IOT last, ->u<0B>
 # OBJ-NEXT: BSTART.STD COND,
 # OBJ-NEXT: R_LinxV5_32_BNEXT
 # OBJ-NEXT: setc.nei x3, 3
-# OBJ-NEXT: BSTART.TEPL TEXPANDS, U32
-# OBJ: B.IOT mask=0001, last, ->u<128B>
+# OBJ-NEXT: BSTART.TMOV DTYPE_NONE
+# OBJ-NEXT: B.IOT last, ->u<0B>
 # SCRATCH: ssrget 38, ->x2
 # SCRATCH: setc.geui x2, 2
 # SCRATCH: setc.nei x2, 2

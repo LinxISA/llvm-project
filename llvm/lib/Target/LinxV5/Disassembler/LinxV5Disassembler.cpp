@@ -913,6 +913,8 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
       Boundary = TileMacroBoundary::DecodeFailure;
       break;
     }
+    if (Command.getOpcode() == LinxV5::B_IOT_PAD)
+      return false;
     uint64_t TSFlags = MII.get(Command.getOpcode()).TSFlags;
     // TRACE is a standalone annotation, not part of the TileOp expansion.
     // Leave its bytes for the next getInstruction call.
@@ -1765,7 +1767,11 @@ DecodeStatus LinxV5Disassembler::getInstruction(MCInst &MI, uint64_t &Size,
                                                 ArrayRef<uint8_t> Bytes,
                                                 uint64_t Address,
                                                 raw_ostream &CS) const {
-  if (useLinxV5TileMacroAliases() &&
+  bool ZeroSizePadSequence = Bytes.size() >= 8 &&
+      support::endian::read32le(Bytes.data()) == 0xf8211181 &&
+      (support::endian::read32le(Bytes.data() + 4) & 0xfffffe7f) ==
+          0x00086013;
+  if (!ZeroSizePadSequence && useLinxV5TileMacroAliases() &&
       tryDecodeTileMacro(MI, Size, Bytes, Address, this, STI, *MCII))
     return MCDisassembler::Success;
   // A failed fold must not silently pass as macro-covered: report the
@@ -1776,7 +1782,8 @@ DecodeStatus LinxV5Disassembler::getInstruction(MCInst &MI, uint64_t &Size,
   MI.clear();
   DecodeStatus Result =
       decodeOneLinxV5Instruction(MI, Size, Bytes, Address, this, STI);
-  if (useLinxV5TileMacroAliases() && Result != MCDisassembler::Fail) {
+  if (!ZeroSizePadSequence && useLinxV5TileMacroAliases() &&
+      Result != MCDisassembler::Fail) {
     switch (MI.getOpcode()) {
     case LinxV5::BSTART_TEPL_NoMode:
       LinxV5::reportUnfoldableTileOp("BSTART.TEPL", Address);
