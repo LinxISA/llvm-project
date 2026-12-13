@@ -23,6 +23,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
@@ -34,6 +35,7 @@
 #include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCValue.h"
@@ -43,6 +45,7 @@
 #include "llvm/Support/MathExtras.h"
 
 #include <cctype>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
@@ -252,6 +255,7 @@ class LinxV5AsmParser : public MCTargetAsmParser {
 
   bool parseOperand(OperandVector &Operands, StringRef Mnemonic);
   bool parseDirectiveOption();
+  bool parseDirectivePTOSReg(StringRef Directive);
 
   void setFeatureBits(uint64_t Feature, StringRef FeatureString) {
     if (!(getSTI().getFeatureBits()[Feature])) {
@@ -4100,12 +4104,97 @@ bool LinxV5AsmParser::ParseDirective(AsmToken DirectiveID) {
 
   if (IDVal == ".option")
     return parseDirectiveOption();
+  if (IDVal.startswith(".pto."))
+    return parseDirectivePTOSReg(IDVal);
   else if (IDVal == ".unsafeasm") {
     IAVS = IA_UNSAFE;
     return false;
   }
 
   return true;
+}
+
+bool LinxV5AsmParser::parseDirectivePTOSReg(StringRef Directive) {
+  struct DirectiveDesc {
+    StringLiteral Name;
+    uint8_t Opcode;
+  };
+  static constexpr DirectiveDesc Directives[] = {
+      {".pto.sdef", 1},    {".pto.mcopy.ld", 2}, {".pto.mcopy.st", 3},
+      {".pto.tloads", 4},  {".pto.tstores", 5},  {".pto.swait", 6},
+      {".pto.sarrive", 7},
+  };
+
+  const DirectiveDesc *Desc = nullptr;
+  for (const DirectiveDesc &Candidate : Directives) {
+    if (Directive == Candidate.Name) {
+      Desc = &Candidate;
+      break;
+    }
+  }
+  if (!Desc)
+    return Error(getLoc(), "unknown experimental PTO SREG directive");
+
+  MCAsmParser &Parser = getParser();
+  int64_t Values[6];
+  for (unsigned I = 0; I != 6; ++I) {
+    SMLoc ValueLoc = Parser.getTok().getLoc();
+    if (Parser.parseAbsoluteExpression(Values[I]))
+      return Error(ValueLoc, "expected absolute integer operand");
+    if (I != 5) {
+      if (Parser.getTok().isNot(AsmToken::Comma))
+        return Error(Parser.getTok().getLoc(), "expected ','");
+      Parser.Lex();
+    }
+  }
+  if (Parser.getTok().isNot(AsmToken::EndOfStatement))
+    return Error(Parser.getTok().getLoc(),
+                 "unexpected token in PTO SREG record");
+
+  if (Values[0] < 0 || Values[0] > 3)
+    return Error(getLoc(), "PTO SREG issuer PE must be in range 0..3");
+  if (Values[1] < 0 || Values[1] > 63)
+    return Error(getLoc(), "PTO SREG index must be in range 0..63");
+  if (Values[2] < 0 || Values[2] > UINT8_MAX)
+    return Error(getLoc(), "PTO SREG aux must be in range 0..255");
+  for (unsigned I = 3; I != 6; ++I) {
+    if (Values[I] < 0 || static_cast<uint64_t>(Values[I]) > UINT32_MAX)
+      return Error(getLoc(), "PTO SREG word must be in range 0..4294967295");
+  }
+  if ((Desc->Opcode == 6 || Desc->Opcode == 7) &&
+      (Values[2] != 0 || Values[4] != 0 || Values[5] != 0))
+    return Error(getLoc(),
+                 "PTO SREG wait/arrive requires aux, b, and c to be zero");
+  if ((Desc->Opcode == 2 || Desc->Opcode == 3) && Values[2] != 0)
+    return Error(getLoc(), "PTO SREG MCOPY requires aux to be zero");
+  if ((Desc->Opcode == 4 || Desc->Opcode == 5) && Values[3] != 0)
+    return Error(getLoc(), "PTO SREG local movement requires a to be zero");
+
+  if (getSTI().getTargetTriple().getArch() != Triple::linx64v5 ||
+      !getSTI().getTargetTriple().isLittleEndian())
+    return Error(
+        getLoc(),
+        "experimental PTO SREG records require little-endian LinxV5 ELF64");
+
+  MCStreamer &Out = getParser().getStreamer();
+  // This is an explicitly non-executable experiment transport. It gives the
+  // cross-repository prototypes a collision-free record without assigning an
+  // architectural LinxV5 opcode. Each directive contributes one <BBBBIII>
+  // little-endian record to a non-SHF_ALLOC section.
+  MCSectionELF *Section = Out.getContext().getELFSection(
+      ".pto.sreg", ELF::SHT_PROGBITS, /*Flags=*/0);
+  Out.pushSection();
+  Out.switchSection(Section);
+  Out.emitValueToAlignment(16);
+  Out.emitIntValue(Desc->Opcode, 1);
+  Out.emitIntValue(Values[0], 1);
+  Out.emitIntValue(Values[1], 1);
+  Out.emitIntValue(Values[2], 1);
+  Out.emitIntValue(Values[3], 4);
+  Out.emitIntValue(Values[4], 4);
+  Out.emitIntValue(Values[5], 4);
+  Out.popSection();
+  return false;
 }
 
 bool LinxV5AsmParser::parseDirectiveOption() {
