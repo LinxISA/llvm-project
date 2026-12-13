@@ -1,0 +1,19 @@
+# RUN: llc -mtriple=linx64v5 -run-pass=postrapseudos -o - %s | FileCheck %s
+# An S32 comparison has a U8 predicate destination. A 128-byte Tile with
+# physical Col=4 has 32 rows even when only one column is valid. Do not
+# infer eight S32 rows or inherit a numeric source's internal layout tag.
+# CHECK-LABEL: name: topk_predicate
+# CHECK: $tile_t2 = PseudoTCOPYDesc 1, $tile_n1, 1, 32, 4, 27, 29
+--- |
+  define void @topk_predicate() { ret void }
+...
+---
+name: topk_predicate
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $tile_u1 = PseudoTCI_EW_Row_SizeI $r0, 32, $r0, 1, 17, 0, 1, $r0, $r0, 1
+    INLINEASM &"BSTART.TEPL 45, S32\0AB.DATR Zero, LT\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.DIM zero, 4, ->lb2\0AB.IOT $1, mask=1111, last, ->$0<${2:Z}>\0A", 9, 720906, def $tile_n1, 720905, $tile_u1, 13, 1
+    $tile_t2 = COPY $tile_n1
+    PseudoRET
+...
