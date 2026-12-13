@@ -2507,6 +2507,18 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
                   Text.startswith("BSTART.TEPL TSELS,") ||
                   Text.startswith("BSTART.TEPL 26,") ||
                   Text.startswith("BSTART.TEPL 58,");
+  // A Tile comparison writes U8 PredicateCell storage even when the
+  // comparison itself is S32. Recover the destination M from the writer,
+  // independently of the numeric source's width and internal layout tag.
+  if (IsPredicate && *Layout == LinxV5Op::ArgFormat::NORM &&
+      HasPhysicalCol && !Dimensions.PhysicalColReg && *PhysicalCol &&
+      *SizeCode <= 12 && !Text.contains("B.ASSEMBLE")) {
+    uint64_t Bytes = uint64_t{1} << (*SizeCode + 6);
+    if (Bytes == uint64_t{32} * *PhysicalCol)
+      Layout = LinxV5Op::ArgFormat::CUBE_M32;
+    else if (Bytes == uint64_t{16} * *PhysicalCol)
+      Layout = LinxV5Op::ArgFormat::CUBE_M16;
+  }
   if ((IsPredicate || IsSelect) && *Layout == LinxV5Op::ArgFormat::NORM) {
     size_t Binding = Text.find("B.IOT");
     MachineOperand *Source = nullptr;
