@@ -1163,6 +1163,12 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
       unsigned Round = DATR->getOperand(5).getImm();
       unsigned Sat = DATR->getOperand(6).getImm();
       unsigned Byte = DATR->getOperand(7).getImm();
+      // Reserved direct Local layout encodings are not a legal macro body.
+      // Preserve their raw disassembly instead of folding an invalid block
+      // into a source-level TileOp.
+      if (Layout == LinxV5Op::ArgFormat::CUBE_M32 ||
+          Layout == LinxV5Op::ArgFormat::CUBE_M16)
+        return false;
       if (StringRef(Form.Spelling) == "TSTORE" && Canon != 0)
         return false;
       if (Operation->HeaderKind == TileMacroHeaderKind::CUBE && (Pad & 2) &&
@@ -1264,7 +1270,11 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
       TileMacroTargetSlot TargetSlot = Slot == 0   ? TileMacroTargetSlot::LB0
                                        : Slot == 1 ? TileMacroTargetSlot::LB1
                                                    : TileMacroTargetSlot::LB2;
-      if (!hasTarget(Form, TileMacroTargetKind::DIM, TargetSlot, -1))
+      bool ConversionPhysicalCol =
+          Slot == 2 && DATR &&
+          LinxV5Op::isCubeConversion(DATR->getOperand(0).getImm());
+      if (!hasTarget(Form, TileMacroTargetKind::DIM, TargetSlot, -1) &&
+          !ConversionPhysicalCol)
         return false;
       SeenDim[Slot] = true;
       DimPositions.push_back(I);

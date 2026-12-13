@@ -2,11 +2,11 @@
 # RUN:   -start-after=linxv5-emit-header -filetype=obj -o %t %s
 # RUN: llvm-objdump --disassembler-options=no-tile-macros -d --no-show-raw-insn %t | FileCheck %s
 #
-# A compiler-generated copy of a runtime-shaped CUBE tile must remain TLSU
-# TMOV and carry all three live B.DIM registers. Omitted descriptors would
-# default to NORM 1x1; generic CUBE pseudo expansion would select TMATMUL.
+# A compiler-generated copy of a runtime-shaped Local tile remains TLSU TMOV
+# and carries all three live B.DIM registers. Physical layout comes from the
+# source descriptor, so no direct Local B.DATR layout code is emitted.
 # CHECK: BSTART.{{(TLSU )?}}TMOV{{,?}} FP32
-# CHECK-NEXT: B.DATR CUBE_M32.normal, Zero
+# CHECK-NOT: B.DATR
 # CHECK-NEXT: B.DIM s6, 4, ->lb0
 # CHECK-NEXT: B.DIM s7, 5, ->lb1
 # CHECK-NEXT: B.DIM s8, 6, ->lb2

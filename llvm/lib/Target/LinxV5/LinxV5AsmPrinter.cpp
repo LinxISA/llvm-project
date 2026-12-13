@@ -251,26 +251,12 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   if (TmpInst.getOpcode() == LinxV5::PseudoTMOV_SizeI) {
-    // Runtime-dimension descriptor copy. PseudoTMOV_SizeI belongs to the
-    // historical C-call pseudo family, whose generic expansion selects a
-    // CUBE header. A compiler-generated identity copy is TLSU TMOV and must
-    // carry the producer's dtype/layout and all three B.DIM operands.
+    // Runtime-dimension descriptor copy inherits Local layout from its source.
     SmallVector<MCInst, 6> Commands;
     Commands.push_back(
         MCInstBuilder(LinxV5::BSTART_TMA)
             .addOperand(TmpInst.getOperand(7))
             .addOperand(MCOperand::createImm(LinxV5Op::TileOPTMA::TMOV)));
-    Commands.push_back(
-        MCInstBuilder(LinxV5::BDATR)
-            .addOperand(TmpInst.getOperand(10))
-            .addOperand(MCOperand::createImm(LinxV5Op::Canon::NORMAL_CANON))
-            .addOperand(MCOperand::createImm(
-                LinxV5Op::DataType::EMPTY_DataType))
-            .addOperand(MCOperand::createImm(LinxV5Op::PadValue::Zero))
-            .addOperand(MCOperand::createImm(LinxV5Op::CmpMode::EQ))
-            .addOperand(MCOperand::createImm(LinxV5Op::RMode::RNONE))
-            .addOperand(MCOperand::createImm(LinxV5Op::Sat::NOSAT))
-            .addOperand(MCOperand::createImm(LinxV5Op::ByteID::BYTE0)));
     for (unsigned Dimension = 0; Dimension != 3; ++Dimension)
       Commands.push_back(
           MCInstBuilder(LinxV5::B_DIM)
@@ -307,9 +293,6 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
             .addOperand(MCOperand::createImm(LinxV5Op::ByteID::BYTE0)));
     for (unsigned Dimension = 0; Dimension != 3; ++Dimension) {
       unsigned OperandIndex = 1 + 2 * Dimension;
-      if (TmpInst.getOperand(OperandIndex).getReg() == LinxV5::R0 &&
-          TmpInst.getOperand(OperandIndex + 1).getImm() == 1)
-        continue;
       EmitToStreamer(*OutStreamer,
                      MCInstBuilder(LinxV5::B_DIM)
                          .addOperand(MCOperand::createImm(Dimension))
@@ -343,18 +326,35 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
         MCInstBuilder(LinxV5::BSTART_TMA)
             .addOperand(TmpInst.getOperand(6))
             .addOperand(MCOperand::createImm(LinxV5Op::TileOPTMA::TMOV)));
-    Commands.push_back(
-        MCInstBuilder(LinxV5::BDATR)
-            .addOperand(TmpInst.getOperand(7))
-            .addOperand(MCOperand::createImm(LinxV5Op::Canon::NORMAL_CANON))
-            .addOperand(MCOperand::createImm(
-                LinxV5Op::DataType::EMPTY_DataType))
-            .addOperand(MCOperand::createImm(LinxV5Op::PadValue::Zero))
-            .addOperand(MCOperand::createImm(LinxV5Op::CmpMode::EQ))
-            .addOperand(MCOperand::createImm(LinxV5Op::RMode::RNONE))
-            .addOperand(MCOperand::createImm(LinxV5Op::Sat::NOSAT))
-            .addOperand(MCOperand::createImm(LinxV5Op::ByteID::BYTE0)));
+    bool OmitValidCol = false;
+    bool OmitValidRow = false;
+    if (TmpInst.getOperand(1).isImm() && TmpInst.getOperand(3).isImm() &&
+        TmpInst.getOperand(4).isImm() && TmpInst.getOperand(5).isImm() &&
+        TmpInst.getOperand(6).isImm() &&
+        isUInt<4>(TmpInst.getOperand(1).getImm()) &&
+        TmpInst.getOperand(1).getImm() != 0 &&
+        TmpInst.getOperand(1).getImm() <= 12) {
+      uint64_t CapacityBits =
+          (uint64_t{1} << (TmpInst.getOperand(1).getImm() + 6)) * 8;
+      uint64_t PhysicalCol = TmpInst.getOperand(5).getImm();
+      unsigned TypeBits =
+          LinxV5::getTileDataTypeBits(TmpInst.getOperand(6).getImm());
+      uint64_t RowBits = PhysicalCol * TypeBits;
+      if (RowBits && CapacityBits % RowBits == 0) {
+        uint64_t PhysicalRow = CapacityBits / RowBits;
+        if (PhysicalRow == 4 || PhysicalRow == 8 ||
+            PhysicalRow == 16 || PhysicalRow == 32) {
+          OmitValidCol =
+              uint64_t(TmpInst.getOperand(3).getImm()) == PhysicalCol;
+          OmitValidRow = uint64_t(TmpInst.getOperand(4).getImm()) ==
+                         PhysicalRow;
+        }
+      }
+    }
     for (unsigned Dimension = 0; Dimension != 3; ++Dimension) {
+      if ((Dimension == 0 && OmitValidCol) ||
+          (Dimension == 1 && OmitValidRow))
+        continue;
       const MCOperand &Value = TmpInst.getOperand(3 + Dimension);
       Commands.push_back(
           MCInstBuilder(LinxV5::B_DIM)

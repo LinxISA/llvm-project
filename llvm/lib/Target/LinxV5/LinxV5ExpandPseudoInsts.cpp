@@ -117,28 +117,6 @@ static bool findInlineAsmDimPlaceholder(StringRef Asm, unsigned AsmOperand,
   return true;
 }
 
-/// Whether an omitted LB0 has the architectural default of one for the
-/// operation carried by this bundle. Per the active PTO ASL, most Tile
-/// operations require an explicit nonzero LB0/ValidCol ("LB0 is required and
-/// supplies nonzero ValidCol"); only the transport and CUBE families default
-/// an omitted LB0 to one (TLOAD, TSTORE, TPREFETCH, TMATMUL*, TGEMV*). The
-/// bundle head mnemonic distinguishes the families: TLSU covers the
-/// transport ops, CUBE covers the Matrix ops, while TEPL/SFU/VEC heads are
-/// always in the required-LB0 set. A head we cannot recognize keeps LB0 so
-/// the bundle fails legality rather than silently losing a required
-/// dimension.
-static bool bundleHeadMayOmitLB0(StringRef Asm) {
-  size_t BStart = Asm.find("BSTART.");
-  if (BStart == StringRef::npos)
-    return false;
-  StringRef Head = Asm.substr(BStart + strlen("BSTART."));
-  if (Head.startswith("TLSU") || Head.startswith("CUBE") ||
-      Head.startswith("TPREFETCH") || Head.startswith("TLOAD") ||
-      Head.startswith("TSTORE"))
-    return true;
-  return false;
-}
-
 static bool collectInlineAsmDimUses(MachineInstr &MI, Register Reg,
                                     SmallVectorImpl<InlineAsmDimUse> &Uses) {
   if (!MI.isInlineAsm())
@@ -189,58 +167,42 @@ static bool rewriteInlineAsmDim(StringRef Input, unsigned AsmOperand,
 
   Output = Input.str();
   size_t Length = Prefix.size() + 1;
-  if (Value == 1 && (Slot != '0' || bundleHeadMayOmitLB0(Input))) {
-    size_t End = Output.find('\n', Pos + Length);
-    Output.erase(Pos,
-                 End == std::string::npos ? std::string::npos : End - Pos + 1);
-  } else {
-    std::string Replacement =
-        "B.DIM zero, ${" + utostr(AsmOperand) + ":c}, ->lb" + Slot;
-    Output.replace(Pos, Length, Replacement);
-  }
+  std::string Replacement =
+      "B.DIM zero, ${" + utostr(AsmOperand) + ":c}, ->lb" + Slot;
+  Output.replace(Pos, Length, Replacement);
   return true;
 }
 
-static bool omitDefaultInlineAsmDims(MachineInstr &MI, MachineFunction &MF) {
-  if (!MI.isInlineAsm())
+static bool omitProvenDefaultInlineAsmDims(MachineInstr &MI,
+                                           MachineFunction &MF) {
+  unsigned Omit = LinxV5::getOmittableInlineAsmValidDimensions(MI);
+  if (!Omit)
     return false;
-
-  std::string Asm = MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  StringRef Input =
+      MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  SmallVector<StringRef, 16> Lines;
+  Input.split(Lines, '\n', -1, true);
+  std::string Output;
   bool Changed = false;
-  unsigned AsmOperand = 0;
-  for (unsigned I = InlineAsm::MIOp_FirstOperand, E = MI.getNumOperands();
-       I < E; ++AsmOperand) {
-    const MachineOperand &Flag = MI.getOperand(I);
-    if (!Flag.isImm())
-      break;
-    unsigned FlagValue = Flag.getImm();
-    unsigned NumOperands = InlineAsm::getNumOperandRegisters(FlagValue);
-    if (InlineAsm::getKind(FlagValue) == InlineAsm::Kind_Imm &&
-        NumOperands == 1 && MI.getOperand(I + 1).isImm() &&
-        MI.getOperand(I + 1).getImm() == 1) {
-      bool MayOmitLB0 = bundleHeadMayOmitLB0(Asm);
-      for (unsigned LoopReg = 0; LoopReg != 3; ++LoopReg) {
-        // LB0/ValidCol is architecturally required for non-transport
-        // operations (issue SuperScalarModel#740): an encoded dimension of
-        // one is not an omittable default there.
-        if (LoopReg == 0 && !MayOmitLB0)
-          continue;
-        std::string Line = "B.DIM zero, ${" + utostr(AsmOperand) + ":c}, ->lb" +
-                           utostr(LoopReg);
-        size_t Pos = Asm.find(Line);
-        if (Pos == std::string::npos)
-          continue;
-        size_t End = Asm.find('\n', Pos + Line.size());
-        Asm.erase(Pos,
-                  End == std::string::npos ? std::string::npos : End - Pos + 1);
-        Changed = true;
-      }
+  for (StringRef Line : Lines) {
+    StringRef Trimmed = Line.trim();
+    bool Drop = false;
+    if (Trimmed.startswith("B.DIM ")) {
+      for (unsigned Dimension = 0; Dimension != 3; ++Dimension)
+        Drop |= (Omit & (1u << Dimension)) &&
+                Trimmed.endswith(("->lb" + Twine(Dimension)).str());
     }
-    I += 1 + NumOperands;
+    if (Drop) {
+      Changed = true;
+      continue;
+    }
+    if (!Output.empty())
+      Output += '\n';
+    Output += Line;
   }
   if (Changed)
     MI.getOperand(InlineAsm::MIOp_AsmString)
-        .ChangeToES(MF.createExternalSymbolName(Asm));
+        .ChangeToES(MF.createExternalSymbolName(Output));
   return Changed;
 }
 
@@ -575,7 +537,7 @@ bool LinxV5ExpandPseudo::foldInlineAsmDimConstants(MachineFunction &MF) {
     }
 
     for (MachineInstr &MI : MBB)
-      Changed |= omitDefaultInlineAsmDims(MI, MF);
+      Changed |= omitProvenDefaultInlineAsmDims(MI, MF);
   }
   return Changed;
 }

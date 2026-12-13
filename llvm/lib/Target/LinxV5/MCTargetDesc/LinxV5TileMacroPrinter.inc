@@ -499,11 +499,8 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
   };
   auto readDim = [&](unsigned Slot) {
     DimValue Value;
-    if (!Dims[Slot]) {
-      Value.Present = true;
-      Value.Absolute = true;
+    if (!Dims[Slot])
       return Value;
-    }
     Value.Present = true;
     if (Dims[Slot]->getOpcode() == LinxV5::C_B_DIMI) {
       Value.Absolute = true;
@@ -564,16 +561,40 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
   };
 
   unsigned DestinationSize = 0;
+  bool DestinationSizeFound = false;
+  unsigned LocalCapacitySize = 0;
+  bool LocalCapacitySizeFound = false;
+  bool HasLocalDestination = false, HasSharedBinding = false;
   const TileMacroConfigDesc *RowConfig = nullptr;
   for (unsigned I = 0; I != Form.NumBindings; ++I) {
     const auto &Binding = TileMacroBindings[Form.FirstBinding + I];
     bool Destination = isLocalDestination(Binding.Kind) ||
                        Binding.Kind == TileMacroBindingKind::SharedDestination;
-    if (Destination && Members[Binding.FirstMember].Present) {
+    HasLocalDestination |=
+        Binding.Kind == TileMacroBindingKind::LocalDestination;
+    HasSharedBinding |= Binding.Kind == TileMacroBindingKind::SharedSource ||
+                        Binding.Kind == TileMacroBindingKind::SharedDestination;
+    if (!LocalCapacitySizeFound &&
+        (Binding.Kind == TileMacroBindingKind::LocalSource ||
+         Binding.Kind == TileMacroBindingKind::LocalDestination) &&
+        Members[Binding.FirstMember].Present) {
+      LocalCapacitySize = Members[Binding.FirstMember].SizeCode;
+      LocalCapacitySizeFound = true;
+    }
+    if (!DestinationSizeFound && Destination &&
+        Members[Binding.FirstMember].Present) {
       DestinationSize = Members[Binding.FirstMember].SizeCode;
-      break;
+      DestinationSizeFound = true;
     }
   }
+  StringRef Mnemonic = TileMacroOperations[Form.Operation].Mnemonic;
+  bool OrdinaryLocalOutput =
+      Form.ShapeKind == TileMacroShapeKind::Rectangular &&
+      HasLocalDestination && !HasSharedBinding &&
+      (hasOrdinaryTileOutputGeometry(Mnemonic) ||
+       (Mnemonic == "TLOAD" &&
+        (!DATR || !LinxV5Op::isCubeConversion(
+                      DATR->getOperand(0).getImm()))));
   DimValue Col;
   for (unsigned I = 0; I != Form.NumConfigs; ++I) {
     const auto &Config = TileMacroConfigs[Form.FirstConfig + I];
@@ -599,6 +620,17 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
                    ? 16
                    : 8;
   }
+  if (OrdinaryLocalOutput && !Dims[2] && DestinationSizeFound && TypeBits) {
+    uint64_t CapacityBits = (uint64_t{1} << (DestinationSize + 6)) * 8;
+    uint64_t Denominator = uint64_t(32) * TypeBits;
+    if (Denominator && CapacityBits % Denominator == 0) {
+      uint64_t DefaultCol = CapacityBits / Denominator;
+      if (DefaultCol >= 1 && DefaultCol <= 65535) {
+        Col.Present = Col.Absolute = true;
+        Col.Value = DefaultCol;
+      }
+    }
+  }
   DimValue Row;
   StringRef RowExpression =
       RowConfig && RowConfig->ResolutionExpression
@@ -606,12 +638,52 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
           : StringRef();
   unsigned LayoutCode =
       DATR ? DATR->getOperand(0).getImm() : LinxV5Op::ArgFormat::NORM;
+  unsigned ConversionRows =
+      (LayoutCode == LinxV5Op::ArgFormat::ND2M32 ||
+       LayoutCode == LinxV5Op::ArgFormat::M322ND)
+          ? 32
+      : (LayoutCode == LinxV5Op::ArgFormat::ND2M16 ||
+         LayoutCode == LinxV5Op::ArgFormat::M162ND)
+          ? 16
+          : 0;
+  bool ConversionGeometryProven = false;
+  if (ConversionRows && Dim[2].Present && Dim[2].Absolute &&
+      Dim[2].Value >= 1 && Dim[2].Value <= 65535) {
+    bool CapacityMatches = true;
+    if (HasLocalDestination && LocalCapacitySizeFound && TypeBits) {
+      uint64_t CapacityBits =
+          (uint64_t{1} << (LocalCapacitySize + 6)) * 8;
+      CapacityMatches = CapacityBits == uint64_t(ConversionRows) *
+                                             uint64_t(Dim[2].Value) * TypeBits;
+    }
+    if (CapacityMatches) {
+      Col = Dim[2];
+      ConversionGeometryProven = true;
+    }
+  } else if (ConversionRows == 32 && LocalCapacitySizeFound && TypeBits) {
+    uint64_t CapacityBits =
+        (uint64_t{1} << (LocalCapacitySize + 6)) * 8;
+    uint64_t Denominator = uint64_t(ConversionRows) * TypeBits;
+    if (Denominator && CapacityBits % Denominator == 0) {
+      uint64_t PhysicalCol = CapacityBits / Denominator;
+      if (PhysicalCol >= 1 && PhysicalCol <= 65535 &&
+          (!Dim[2].Present ||
+           (Dim[2].Absolute && Dim[2].Value == int64_t(PhysicalCol)))) {
+        Col.Present = Col.Absolute = true;
+        Col.Value = PhysicalCol;
+        ConversionGeometryProven = true;
+      }
+    }
+  }
   bool DirectCubeLayout = LayoutCode == LinxV5Op::ArgFormat::CUBE_M32 ||
                           LayoutCode == LinxV5Op::ArgFormat::CUBE_M16;
   bool LayoutDependentRow =
       RowExpression.startswith("Layout=RowMajor?");
   bool RowMajorCapacityImpossible = false;
-  if (DirectCubeLayout) {
+  if (ConversionGeometryProven) {
+    Row.Present = Row.Absolute = true;
+    Row.Value = ConversionRows;
+  } else if (DirectCubeLayout) {
     // Direct Local CUBE geometry is explicit: LB1 is ValidRow and LB2 is the
     // physical column count. Capacity-derived Row is only a RowMajor rule.
     Row = Dim[1];
@@ -643,6 +715,45 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
       }
     }
   }
+  if (!Col.Present && Row.Present && Row.Absolute && Row.Value > 0 &&
+      DestinationSizeFound && TypeBits) {
+    bool DestinationLayoutDefault = false;
+    for (unsigned I = 0; I != Form.NumConfigs; ++I) {
+      const auto &Config = TileMacroConfigs[Form.FirstConfig + I];
+      DestinationLayoutDefault |=
+          StringRef(Config.Field) == "Col" && Config.Default &&
+          StringRef(Config.Default) == "DestinationLayout";
+    }
+    uint64_t CapacityBits = (uint64_t{1} << (DestinationSize + 6)) * 8;
+    uint64_t Denominator = uint64_t(Row.Value) * TypeBits;
+    if (DestinationLayoutDefault && Denominator &&
+        CapacityBits % Denominator == 0) {
+      uint64_t PhysicalCol = CapacityBits / Denominator;
+      if (PhysicalCol >= 1 && PhysicalCol <= 65535) {
+        Col.Present = Col.Absolute = true;
+        Col.Value = PhysicalCol;
+      }
+    }
+  }
+
+  // Missing LB0/LB1 can only be reconstructed when the corresponding
+  // physical shape is known. Do not manufacture the retired value-one
+  // default in an otherwise ambiguous macro.
+  for (unsigned I = 0; I != Form.NumConfigs; ++I) {
+    const auto &Config = TileMacroConfigs[Form.FirstConfig + I];
+    StringRef Field = Config.Field;
+    StringRef Default =
+        Config.Default ? StringRef(Config.Default) : StringRef();
+    if ((Field == "Col" && Form.ShapeKind == TileMacroShapeKind::Rectangular &&
+         !Col.Present) ||
+        (Field == "ValidCol" && Default == "Col" && !Dims[0] &&
+         ((!OrdinaryLocalOutput && !ConversionGeometryProven) ||
+          !Col.Present)) ||
+        (Field == "ValidRow" && Default == "Row" && !Dims[1] &&
+         ((!OrdinaryLocalOutput && !ConversionGeometryProven) ||
+          !Row.Present)))
+      return false;
+  }
 
   std::string PrintedMnemonic = StringRef(Form.Spelling).str();
   O << PrintedMnemonic;
@@ -667,6 +778,15 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
       DimValue Value = Field == "Row" ? Row
                        : Field == "Col" ? Col
                                         : dimForConfig(Config);
+      // An omitted valid extent inherits the corresponding physical extent.
+      // Preserve that relationship while reconstructing a macro instead of
+      // printing the old global value-one default.
+      if ((OrdinaryLocalOutput || ConversionGeometryProven) &&
+          Field == "ValidCol" && !Dims[0])
+        Value = Col;
+      else if ((OrdinaryLocalOutput || ConversionGeometryProven) &&
+               Field == "ValidRow" && !Dims[1])
+        Value = Row;
       bool Print = !Config.Optional;
       if (Field == "Row")
         Print = Row.Present;
@@ -676,6 +796,10 @@ bool LinxV5InstPrinter::printTileMacroDisasm(const MCInst *MI,
           Print = !(Value.Absolute && Row.Absolute && Value.Value == Row.Value);
         else if (Default == "Col")
           Print = !(Value.Absolute && Col.Absolute && Value.Value == Col.Value);
+        else if (Default == "CubeLayout" && ConversionGeometryProven)
+          Print = Value.Present &&
+                  !(Value.Absolute &&
+                    Value.Value == int64_t(ConversionRows));
         else {
           int64_t DefaultValue = 0;
           if (!Default.getAsInteger(10, DefaultValue))

@@ -17,6 +17,7 @@
 #include "LinxV5TargetMachine.h"
 #include "LinxV5TileDimension.h"
 #include "MCTargetDesc/LinxV5BaseInfo.h"
+#include "MCTargetDesc/LinxV5TileMacroCatalog.h"
 #include "MCTargetDesc/LinxV5MatInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -3079,6 +3080,81 @@ LinxV5::tryGetVirtualTileDescriptor(MachineFunction &MF, Register Reg) {
   DescriptorResolutionContext Active;
   Active.VirtualSSA = true;
   return resolveTileDescriptor(MF.front(), MF.front().begin(), Reg, Active);
+}
+
+unsigned LinxV5::getOmittableInlineAsmValidDimensions(MachineInstr &MI) {
+  if (!MI.isInlineAsm())
+    return 0;
+  StringRef Text =
+      MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  StringRef Header = Text.split('\n').first;
+  if (!Header.consume_front("BSTART.TEPL"))
+    return 0;
+  StringRef Operation = Header.split(',').first.trim();
+  Optional<unsigned> Selector;
+  if (Operation.startswith("${") && Operation.endswith(":c}"))
+    Selector = getInlineAsmOperandImmediate(
+        MI, Text, Operation.data() - Text.data() + Operation.find(':'));
+  else {
+    unsigned Value;
+    if (!Operation.getAsInteger(0, Value))
+      Selector = Value;
+  }
+  if (Selector) {
+    const auto *Op = findTileMacroOperation(TileMacroHeaderKind::TEPL, *Selector);
+    if (!Op)
+      return 0;
+    Operation = Op->Mnemonic;
+  }
+  if (!hasOrdinaryTileOutputGeometry(Operation) ||
+      Text.contains("B.ASSEMBLE") || Text.contains("B.SUBVIEW") ||
+      !hasInlineAsmDimension(Text, 2))
+    return 0;
+  auto Count = [&](StringRef Needle) {
+    unsigned Result = 0;
+    for (size_t Pos = 0;
+         (Pos = Text.find(Needle, Pos)) != StringRef::npos;
+         Pos += Needle.size())
+      ++Result;
+    return Result;
+  };
+  if (Count("BSTART.") != 1 || Count("->lb0") != 1 ||
+      Count("->lb1") != 1 || Count("->lb2") != 1)
+    return 0;
+
+  SingleAsm SA = parseSingleAsm(&MI);
+  if (SA.Defs.size() != 1 || SA.Sizes.size() != 1 ||
+      SA.Sizes.front() == 0 || SA.Sizes.front() > 12 ||
+      !SA.Defs.front()->isDef() || SA.Defs.front()->isUse() ||
+      !isLocalTileReg(MI.getParent()->getParent()->getRegInfo(),
+                      SA.Defs.front()->getReg()))
+    return 0;
+  DescriptorResolutionContext Active;
+  Optional<TileDescriptor> Descriptor =
+      getInlineAsmTileDescriptor(MI, SA.Defs.front()->getReg(), Active, nullptr);
+  if (!Descriptor || Descriptor->HasRuntimeDimensions ||
+      Descriptor->ValidColReg || Descriptor->ValidRowReg ||
+      Descriptor->PhysicalColReg || Descriptor->SizeCode > 12)
+    return 0;
+
+  unsigned TypeBits = getTileDataTypeBits(Descriptor->DataType);
+  uint64_t CapacityBits =
+      (uint64_t{1} << (Descriptor->SizeCode + 6)) * 8;
+  uint64_t RowBits = uint64_t(Descriptor->PhysicalCol) * TypeBits;
+  if (!TypeBits || !RowBits || CapacityBits % RowBits)
+    return 0;
+  unsigned PhysicalRows = CapacityBits / RowBits;
+  if (PhysicalRows != 4 && PhysicalRows != 8 &&
+      PhysicalRows != 16 && PhysicalRows != 32)
+    return 0;
+  unsigned Result = 0;
+  if (Descriptor->ValidCol == Descriptor->PhysicalCol)
+    Result |= 1u << 0;
+  if (Descriptor->ValidRow == PhysicalRows)
+    Result |= 1u << 1;
+  if (PhysicalRows == 32)
+    Result |= 1u << 2;
+  return Result;
 }
 
 static bool instructionClobbersPhysReg(const MachineInstr &MI, Register Reg,

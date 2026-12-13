@@ -16,8 +16,8 @@ C.B.DIMI 16, ->lb1
 
 # A second attribute command remains an unconsumed record.
 BSTART.TEPL TADD, FP32
-B.DATR CUBE_M32.normal, Null
-B.DATR CUBE_M32.normal, Null
+B.DATR NORM.normal, Null
+B.DATR NORM.normal, Null
 C.B.DIMI 32, ->lb1
 B.IOT T#1, U#1, mask=1111, last, ->T<128B>
 # PHYS: BSTART.TEPL TADD

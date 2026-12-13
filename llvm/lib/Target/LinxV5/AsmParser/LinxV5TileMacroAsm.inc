@@ -465,9 +465,11 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
       break;
     case TileMacroBindingKind::PredicateTileSource:
     case TileMacroBindingKind::PredicateTileDestination:
-      Matched = (Prefix == 'T' || Prefix == 'U' || Prefix == 'M' ||
-                 Prefix == 'N') &&
-                matchTileRegisterNameHelper(Reg, Name);
+      // U is the explicit PredicateTile spelling and M is the explicit
+      // PredicateCell spelling. T/N can occur in physical disassembly where
+      // descriptor storage kind is runtime state, so keep both candidates and
+      // select the catalog's canonical form below.
+      Matched = Prefix != 'M' && matchTileRegisterNameHelper(Reg, Name);
       if (Binding.Kind == TileMacroBindingKind::PredicateTileDestination)
         Matched = Matched &&
                   (Reg == LinxV5::Tile_T || Reg == LinxV5::Tile_U ||
@@ -476,9 +478,7 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
       break;
     case TileMacroBindingKind::PredicateCellSource:
     case TileMacroBindingKind::PredicateCellDestination:
-      Matched = (Prefix == 'T' || Prefix == 'U' || Prefix == 'M' ||
-                 Prefix == 'N') &&
-                matchTileRegisterNameHelper(Reg, Name);
+      Matched = Prefix != 'U' && matchTileRegisterNameHelper(Reg, Name);
       if (Binding.Kind == TileMacroBindingKind::PredicateCellDestination)
         Matched = Matched &&
                   (Reg == LinxV5::Tile_T || Reg == LinxV5::Tile_U ||
@@ -934,6 +934,19 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
       unsigned Index = Row - P.Configs.data();
       RowDesc = &TileMacroConfigs[Form.FirstConfig + Index];
     }
+    unsigned SizeCode = 0;
+    for (unsigned I = 0; I != Form.NumBindings; ++I) {
+      const auto &Binding = TileMacroBindings[Form.FirstBinding + I];
+      bool Destination =
+          Binding.Kind == TileMacroBindingKind::LocalDestination ||
+          Binding.Kind == TileMacroBindingKind::SharedDestination ||
+          Binding.Kind == TileMacroBindingKind::PredicateTileDestination ||
+          Binding.Kind == TileMacroBindingKind::PredicateCellDestination;
+      if (Destination && P.Members[Binding.FirstMember].Present) {
+        SizeCode = P.Members[Binding.FirstMember].SizeCode;
+        break;
+      }
+    }
     if (Col && !Col->HasValue) {
       ConfigValue *Layout = findConfig(P, "CubeLayout");
       if (Layout && Layout->HasValue) {
@@ -941,6 +954,17 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
         unsigned C = (L == ArgFormat::ND2M32 || L == ArgFormat::M322ND)   ? 32
                      : (L == ArgFormat::ND2M16 || L == ArgFormat::M162ND) ? 16
                                                                           : 8;
+        // A load with an explicit M-shaped conversion needs a real physical
+        // pitch even when its macro syntax omits Col. An M is a row count.
+        if (SizeCode && (L == ArgFormat::ND2M32 || L == ArgFormat::ND2M16)) {
+          unsigned Bits = getTileMacroDataTypeBits(P.HeaderType);
+          uint64_t Capacity = (uint64_t{1} << (SizeCode + 6)) * 8;
+          if (!Bits || Capacity % (C * Bits))
+            return false;
+          C = Capacity / (C * Bits);
+          if (!C || C > 65535)
+            return false;
+        }
         Col->HasValue = Col->Dim.HasValue = true;
         Col->Dim.Imm = C;
       } else {
@@ -956,19 +980,6 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
             Col->Dim.Imm = Row->Dim.Imm == 32 ? 4 : 8;
           }
         }
-      }
-    }
-    unsigned SizeCode = 0;
-    for (unsigned I = 0; I != Form.NumBindings; ++I) {
-      const auto &Binding = TileMacroBindings[Form.FirstBinding + I];
-      bool Destination =
-          Binding.Kind == TileMacroBindingKind::LocalDestination ||
-          Binding.Kind == TileMacroBindingKind::SharedDestination ||
-          Binding.Kind == TileMacroBindingKind::PredicateTileDestination ||
-          Binding.Kind == TileMacroBindingKind::PredicateCellDestination;
-      if (Destination && P.Members[Binding.FirstMember].Present) {
-        SizeCode = P.Members[Binding.FirstMember].SizeCode;
-        break;
       }
     }
     unsigned Type = configImm(
@@ -1002,10 +1013,21 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
                             LayoutCode == ArgFormat::CUBE_M16;
     bool LayoutDependentRow =
         RowExpression.startswith("Layout=RowMajor?");
+    if (DirectCubeLayout && SizeCode && TypeBits && Col && Col->HasValue &&
+        Col->Dim.Reg == LinxV5::R0 && hasOrdinaryTileOutputGeometry(
+            Parsed->Operation->Mnemonic)) {
+      unsigned M = LayoutCode == ArgFormat::CUBE_M32 ? 32 : 16;
+      uint64_t Capacity = (uint64_t{1} << (SizeCode + 6)) * 8;
+      if (Col->Dim.Imm < 1 || Col->Dim.Imm > 65535 ||
+          Capacity != uint64_t(M) * Col->Dim.Imm * TypeBits)
+        return false;
+      LayoutDependentRow = false;
+      DirectCubeLayout = false;
+    }
     if ((RowExpression == "ValidRow" ||
          (LayoutDependentRow && DirectCubeLayout)) &&
         ValidRow && !ValidRow->HasValue) {
-      // The encoded LB1 carrier is absent, so its architectural value is one.
+      // Only forms with a dedicated source or legacy row role reach here.
       ValidRow->HasValue = ValidRow->Dim.HasValue = true;
       ValidRow->Dim.Imm = 1;
     }
@@ -1065,6 +1087,20 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
     if (tryForm(Form, Candidate))
       Matches.push_back(std::move(Candidate));
   }
+  if (Matches.size() > 1) {
+    unsigned CanonicalCount = 0, CanonicalIndex = 0;
+    for (unsigned I = 0; I != Matches.size(); ++I) {
+      if (!Matches[I].Form->CanonicalWithoutRuntimeState)
+        continue;
+      ++CanonicalCount;
+      CanonicalIndex = I;
+    }
+    if (CanonicalCount == 1) {
+      Plan Canonical = std::move(Matches[CanonicalIndex]);
+      Matches.clear();
+      Matches.push_back(std::move(Canonical));
+    }
+  }
   if (Matches.size() != 1)
     return Error(IDLoc, Matches.empty()
                             ? "TileOp operands/configuration do not match any "
@@ -1106,6 +1142,99 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
        HasFPATR = false;
   unsigned FPAttrValues[10] = {};
   DimExpr Dims[3];
+  bool HasLocalDestination = false, HasSharedBinding = false;
+  unsigned LocalCapacitySize = 0;
+  bool LocalCapacitySizeFound = false;
+  for (unsigned I = 0; I != Form.NumBindings; ++I) {
+    const auto &Binding = TileMacroBindings[Form.FirstBinding + I];
+    HasLocalDestination |=
+        Binding.Kind == TileMacroBindingKind::LocalDestination;
+    HasSharedBinding |= Binding.Kind == TileMacroBindingKind::SharedSource ||
+                        Binding.Kind == TileMacroBindingKind::SharedDestination;
+    if (!LocalCapacitySizeFound &&
+        (Binding.Kind == TileMacroBindingKind::LocalSource ||
+         Binding.Kind == TileMacroBindingKind::LocalDestination) &&
+        P.Members[Binding.FirstMember].Present) {
+      LocalCapacitySize = P.Members[Binding.FirstMember].SizeCode;
+      LocalCapacitySizeFound = true;
+    }
+  }
+  StringRef Mnemonic = Operation.Mnemonic;
+  bool OrdinaryLocalOutput =
+      Form.ShapeKind == TileMacroShapeKind::Rectangular &&
+      HasLocalDestination && !HasSharedBinding &&
+      (hasOrdinaryTileOutputGeometry(Mnemonic) ||
+       (Mnemonic == "TLOAD" && configImm(P, "Layout", ArgFormat::NORM) ==
+                                   ArgFormat::NORM &&
+        configImm(P, "CubeLayout", ArgFormat::NORM) == ArgFormat::NORM));
+  auto StaticPositiveConfig = [](const ConfigValue *Config) {
+    return Config && Config->HasValue && Config->Dim.Reg == LinxV5::R0 &&
+           Config->Dim.Imm > 0;
+  };
+  ConfigValue *PhysicalRowConfig = findConfig(P, "Row");
+  ConfigValue *PhysicalColConfig = findConfig(P, "Col");
+  bool ColProven =
+      StaticPositiveConfig(PhysicalColConfig) && PhysicalColConfig->Explicit;
+  bool RowProven = false;
+  if (StaticPositiveConfig(PhysicalRowConfig) && ColProven) {
+    unsigned RowIndex = PhysicalRowConfig - P.Configs.data();
+    const auto &RowConfig = TileMacroConfigs[Form.FirstConfig + RowIndex];
+    StringRef Resolution = RowConfig.ResolutionExpression
+                               ? StringRef(RowConfig.ResolutionExpression)
+                               : StringRef();
+    unsigned DestinationSize = 0;
+    bool DestinationSizeFound = false;
+    for (unsigned I = 0; I != Form.NumBindings; ++I) {
+      const auto &Binding = TileMacroBindings[Form.FirstBinding + I];
+      if (Binding.Kind == TileMacroBindingKind::LocalDestination &&
+          P.Members[Binding.FirstMember].Present) {
+        DestinationSize = P.Members[Binding.FirstMember].SizeCode;
+        DestinationSizeFound = true;
+        break;
+      }
+    }
+    unsigned GeometryType =
+        configImm(P, "DstDataType", P.HeaderType);
+    unsigned GeometryTypeBits = getTileMacroDataTypeBits(GeometryType);
+    if (Resolution.contains(".TSize/") && DestinationSizeFound &&
+        GeometryTypeBits) {
+      uint64_t CapacityBits =
+          (uint64_t{1} << (DestinationSize + 6)) * 8;
+      RowProven = CapacityBits ==
+          uint64_t(PhysicalRowConfig->Dim.Imm) *
+              uint64_t(PhysicalColConfig->Dim.Imm) * GeometryTypeBits;
+    }
+  }
+  bool DefaultM32PhysicalCol =
+      OrdinaryLocalOutput && RowProven && PhysicalRowConfig->Dim.Imm == 32;
+  ConfigValue *CubeLayoutConfig = findConfig(P, "CubeLayout");
+  unsigned CubeLayout = CubeLayoutConfig && CubeLayoutConfig->HasValue
+                            ? CubeLayoutConfig->Imm
+                            : ArgFormat::NORM;
+  unsigned ConversionRows =
+      (CubeLayout == ArgFormat::ND2M32 || CubeLayout == ArgFormat::M322ND)
+          ? 32
+      : (CubeLayout == ArgFormat::ND2M16 || CubeLayout == ArgFormat::M162ND)
+          ? 16
+          : 0;
+  unsigned ConversionTypeBits = getTileMacroDataTypeBits(P.HeaderType);
+  bool ConversionGeometryProven = false;
+  if (ConversionRows && StaticPositiveConfig(PhysicalColConfig) &&
+      LocalCapacitySizeFound && ConversionTypeBits) {
+    uint64_t CapacityBits =
+        (uint64_t{1} << (LocalCapacitySize + 6)) * 8;
+    ConversionGeometryProven =
+        CapacityBits == uint64_t(ConversionRows) *
+                            uint64_t(PhysicalColConfig->Dim.Imm) *
+                            ConversionTypeBits;
+  }
+  if (!ConversionGeometryProven && Mnemonic == "TSTORE" && ConversionRows &&
+      StaticPositiveConfig(PhysicalRowConfig) &&
+      StaticPositiveConfig(PhysicalColConfig) &&
+      PhysicalRowConfig->Dim.Imm == ConversionRows)
+    ConversionGeometryProven = true;
+  DefaultM32PhysicalCol |= ConversionGeometryProven && ConversionRows == 32 &&
+                           HasLocalDestination;
   auto fpAttrIndex = [](TileMacroTargetSlot Slot) -> int {
     switch (Slot) {
     case TileMacroTargetSlot::PreQuantMode:
@@ -1139,10 +1268,20 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
     for (unsigned T = 0; T != Desc.NumTargets; ++T) {
       const auto &Target = TileMacroConfigTargets[Desc.FirstTarget + T];
       if (Target.Kind == TileMacroTargetKind::DATR && Value.HasValue) {
-        HasDATR |= Value.Explicit || !Desc.Optional;
+        bool EmitAttribute = Value.Explicit || !Desc.Optional;
         switch (Target.Slot) {
         case TileMacroTargetSlot::Layout:
-          Layout = Value.Imm;
+          // CUBE_M16/M32 describe Local geometry in the macro surface. The
+          // physical command stream derives the Local M from Row, Col, type
+          // and capacity, so these retired direct B.DATR codes are not
+          // emitted. Other layout values remain memory/Shared selectors.
+          if (Value.Imm == ArgFormat::CUBE_M32 ||
+              Value.Imm == ArgFormat::CUBE_M16) {
+            Layout = ArgFormat::NORM;
+            EmitAttribute = false;
+          } else {
+            Layout = Value.Imm;
+          }
           break;
         case TileMacroTargetSlot::Canonicalize:
           CanonMode = Value.Imm;
@@ -1171,6 +1310,7 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
         default:
           break;
         }
+        HasDATR |= EmitAttribute;
       } else if (Target.Kind == TileMacroTargetKind::FPATR && Value.HasValue) {
         int Index = fpAttrIndex(Target.Slot);
         if (Index >= 0) {
@@ -1181,16 +1321,48 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
         unsigned Slot = Target.Slot == TileMacroTargetSlot::LB0   ? 0
                         : Target.Slot == TileMacroTargetSlot::LB1 ? 1
                                                                   : 2;
-        bool RuntimeDefault = !Value.Explicit && Desc.Default &&
+        // A shape-derived Col can disappear only with an exact M32 proof.
+        bool RuntimeDefault = OrdinaryLocalOutput && Slot != 2 &&
+                              !Value.Explicit && Desc.Default &&
                               (StringRef(Desc.Default).contains("Source") ||
                                StringRef(Desc.Default) == "DestinationLayout" ||
                                StringRef(Desc.Default) == "CubeLayout");
-        bool PhysicalOne = Value.Dim.Reg == LinxV5::R0 &&
-                           Value.Dim.Imm == 1;
-        if (!RuntimeDefault && !PhysicalOne)
+        auto SameStaticPositiveDimension = [](const DimExpr &A,
+                                              const DimExpr &B) {
+          return A.HasValue && B.HasValue && A.Reg == LinxV5::R0 &&
+                 B.Reg == LinxV5::R0 && A.Imm > 0 && A.Imm == B.Imm;
+        };
+        bool RedundantValid = false;
+        if (((OrdinaryLocalOutput && ColProven) ||
+             ConversionGeometryProven) &&
+            StringRef(Desc.Field) == "ValidCol") {
+          if (PhysicalColConfig)
+            RedundantValid = SameStaticPositiveDimension(
+                Value.Dim, PhysicalColConfig->Dim);
+        } else if (((OrdinaryLocalOutput && RowProven) ||
+                    ConversionGeometryProven) &&
+                   StringRef(Desc.Field) == "ValidRow") {
+          if (PhysicalRowConfig)
+            RedundantValid = SameStaticPositiveDimension(
+                Value.Dim, PhysicalRowConfig->Dim);
+        }
+        bool LegacyNonRectangularUnit =
+            Form.ShapeKind != TileMacroShapeKind::Rectangular &&
+            Value.Dim.Reg == LinxV5::R0 && Value.Dim.Imm == 1;
+        bool DefaultPhysicalCol =
+            Slot == 2 && StringRef(Desc.Field) == "Col" &&
+            DefaultM32PhysicalCol;
+        if (!RuntimeDefault && !RedundantValid && !DefaultPhysicalCol &&
+            !LegacyNonRectangularUnit)
           Dims[Slot] = Value.Dim;
       }
     }
+  }
+  if (ConversionGeometryProven &&
+      (ConversionRows != 32 || !HasLocalDestination)) {
+    Dims[2].HasValue = true;
+    Dims[2].Reg = LinxV5::R0;
+    Dims[2].Imm = PhysicalColConfig->Dim.Imm;
   }
   if (ConfigValue *BType = findConfig(P, "BType"))
     if (!BType->HasValue)

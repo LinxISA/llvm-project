@@ -4,8 +4,8 @@
 target triple = "linx64v5"
 
 ; A constant forced through an inline-asm register constraint is folded back
-; into the B.DIM immediate, and dimensions equal to the block default are
-; omitted entirely.
+; into the B.DIM immediate. A numeric value of one is not by itself an
+; omission default: it can be a valid tail smaller than the physical shape.
 ;
 ; CHECK-LABEL: <inline_asm_dim_constants>:
 ; CHECK-NOT: addi{{.*}}128
@@ -13,7 +13,8 @@ target triple = "linx64v5"
 ; CHECK-NEXT: C.B.DIMI{{.*}}128,{{.*}}->lb0
 ; CHECK: BSTART.TEPL{{.*}}TEXPANDS, FP32
 ; CHECK-NEXT: C.B.DIMI{{.*}}128,{{.*}}->lb0
-; CHECK-NOT: C.B.DIMI{{.*}}1,
+; CHECK: C.B.DIMI{{.*}}1,{{.*}}->lb1
+; CHECK: C.B.DIMI{{.*}}1,{{.*}}->lb2
 define void @inline_asm_dim_constants() {
   call void asm sideeffect "BSTART.TEPL TEXPANDS, FP32\0AB.DIM $0, 0, ->lb0\0AB.DIM zero, ${1:c}, ->lb1\0AB.DIM zero, ${2:c}, ->lb2\0A", "r,i,i"(i64 128, i32 1, i32 1)
   call void asm sideeffect "BSTART.TEPL TEXPANDS, FP32\0AB.DIM $0, 0, ->lb0\0AB.DIM zero, ${1:c}, ->lb1\0AB.DIM zero, ${2:c}, ->lb2\0A", "r,i,i"(i64 128, i32 1, i32 1)
@@ -22,11 +23,11 @@ define void @inline_asm_dim_constants() {
 
 ; CHECK-LABEL: <inline_asm_required_lb0_one>:
 ; CHECK: BSTART.{{(TLSU )?}}TLOAD{{,?}} S32
-; CHECK-NOT: ->lb0
+; CHECK: C.B.DIMI{{.*}}1,{{.*}}->lb0
 ; CHECK: BSTART.TEPL{{.*}}TEXPANDS, S32
 ; CHECK-NEXT: C.B.DIMI{{.*}}1,{{.*}}->lb0
-; CHECK-NOT: ->lb1
-; CHECK-NOT: ->lb2
+; CHECK: C.B.DIMI{{.*}}1,{{.*}}->lb1
+; CHECK: C.B.DIMI{{.*}}1,{{.*}}->lb2
 ; CHECK: BSTART.TEPL{{.*}}TCMP, S32
 ; CHECK-NEXT: C.B.DIMI{{.*}}1,{{.*}}->lb0
 ; CHECK-NOT: ->lb1

@@ -19,21 +19,27 @@ B.IOT t#1, mask=1111, last, ->u<8KB>
 
 # tmov-case-0138-original
 BSTART.TMOV	FP32
-B.DATR	CUBE_M32.normal, Zero
+B.DATR	NORM.normal, Zero
 C.B.DIMI	64, 	->lb0
 C.B.DIMI	32, 	->lb1
 C.B.DIMI	64, 	->lb2
 B.IOT	t#1.reuse, mask=1111, last, 	->u<8KB>
-# CHECK: TMOV{{ +}}<Encoding=E1, FP32, CUBE_M32, Col=64
+# CHECK: TMOV{{ +}}<Encoding=E1, FP32, Col=64
 
 # mgather-combined
 BSTART.TLSU MGATHER, FP32
+C.B.DIMI 1, ->lb0
+C.B.DIMI 1, ->lb1
+C.B.DIMI 1, ->lb2
 B.IOR [a0], []
 B.IOT t#1, mask=1111, last, ->t<512B>
 # CHECK: MGATHER{{ +}}<Encoding=E1,
 
 # mscatter-combined
 BSTART.TLSU MSCATTER, FP32
+C.B.DIMI 1, ->lb0
+C.B.DIMI 1, ->lb1
+C.B.DIMI 1, ->lb2
 B.IOR [a0], []
 B.IOT u#1, t#1, mask=1111, last
 # CHECK: MSCATTER{{ +}}<Encoding=E1,
@@ -50,7 +56,7 @@ B.IOR	[a0], []
 
 # tsel-case-0096-original
 BSTART.TEPL	TSEL, S32
-B.DATR	CUBE_M32.normal, Zero
+B.DATR	NORM.normal, Zero
 C.B.DIMI	1, 	->lb0
 C.B.DIMI	32, 	->lb1
 C.B.DIMI	1, 	->lb2
