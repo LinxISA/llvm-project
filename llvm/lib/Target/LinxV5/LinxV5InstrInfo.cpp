@@ -2507,19 +2507,23 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
                   Text.startswith("BSTART.TEPL TSELS,") ||
                   Text.startswith("BSTART.TEPL 26,") ||
                   Text.startswith("BSTART.TEPL 58,");
-  // A Tile comparison writes U8 PredicateCell storage even when the
-  // comparison itself is S32. Recover the destination M from the writer,
-  // independently of the numeric source's width and internal layout tag.
-  if (IsPredicate && *Layout == LinxV5Op::ArgFormat::NORM &&
+  // Comparisons write U8 PredicateCells. Selects write numeric elements.
+  // Their output rows can differ from the first input (often a predicate).
+  // Use the writer geometry whenever the physical width is known.
+  if ((IsPredicate || IsSelect) && *Layout == LinxV5Op::ArgFormat::NORM &&
       HasPhysicalCol && !Dimensions.PhysicalColReg && *PhysicalCol &&
       *SizeCode <= 12 && !Text.contains("B.ASSEMBLE")) {
-    uint64_t Bytes = uint64_t{1} << (*SizeCode + 6);
-    if (Bytes == uint64_t{32} * *PhysicalCol)
+    unsigned Bits = IsPredicate ? 8 : LinxV5::getTileDataTypeBits(*DataType);
+    uint64_t Capacity = (uint64_t{1} << (*SizeCode + 6)) * 8;
+    uint64_t RowBits = uint64_t(*PhysicalCol) * Bits;
+    if (Capacity == 32 * RowBits)
       Layout = LinxV5Op::ArgFormat::CUBE_M32;
-    else if (Bytes == uint64_t{16} * *PhysicalCol)
+    else if (Capacity == 16 * RowBits)
       Layout = LinxV5Op::ArgFormat::CUBE_M16;
   }
-  if ((IsPredicate || IsSelect) && *Layout == LinxV5Op::ArgFormat::NORM) {
+  // Preserve the source-based predicate spill checks for legacy width
+  // carriers. A select never inherits the predicate's storage geometry.
+  if (IsPredicate && *Layout == LinxV5Op::ArgFormat::NORM) {
     size_t Binding = Text.find("B.IOT");
     MachineOperand *Source = nullptr;
     if (Binding == StringRef::npos ||
