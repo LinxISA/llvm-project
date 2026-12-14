@@ -1008,6 +1008,20 @@ def WriterSizeCode : Operand<i64>, ImmLeaf<i64, [{return isUInt<4>(Imm) && Imm <
   let DecoderMethod = "decodeWriterSizeCode";
 }
 
+// Core4 SMT2 experimental Local Tile placement mask. PE0 is bit 3 and PE3 is
+// bit 0. Zero participation is illegal; omission is represented by the API by
+// not emitting B.MASK and therefore selects the architectural default 1111.
+def CorePEMaskAsmOperand : AsmOperandClass {
+  let Name = "CorePEMask";
+  let PredicateMethod = "isCorePEMask";
+  let RenderMethod = "addImmOperands";
+}
+def CorePEMask : Operand<i64>, ImmLeaf<i64, [{return isUInt<4>(Imm) && Imm != 0;}]> {
+  let ParserMatchClass = CorePEMaskAsmOperand;
+  let PrintMethod = "printCorePEMask";
+  let DecoderMethod = "decodeCorePEMask";
+}
+
 def RModeAsmOperand : AsmOperandClass {
   let Name = "RMode";
   let ParserMethod = "parseRMode";
@@ -1900,6 +1914,33 @@ def B_FPATR : BlockModifierBase {
                   "$RowMaxEn, $GroupMaxEn, $RowMaxInit, $MaxAbsEn, "
                   "$TransA, $TransB, $CScaleEn";
 }
+
+// Core4 SMT2 experimental placement attribute. The 0x23 Block-attribute
+// opcode uses Function=100, which is separate from B.CATR (000), B.DATR
+// (001 plus ExecutionMask variants), and B.FPATR (010). The two spellings use
+// bit 11 to distinguish partition from Shared-to-Local broadcast.
+class B_MASK_BASE<bit Broadcast, string Suffix> : BlockModifierBase {
+  field bits<32> SoftFail = 0;
+  field bits<32> Inst;
+  let Size = 4;
+  let isDisassembleOnly = 0;
+
+  let OutOperandList = (outs);
+  let InOperandList = (ins CorePEMask:$PEMask);
+
+  bits<4> PEMask;
+  let Inst{31-15} = 0;
+  let Inst{14-12} = 0b100;
+  let Inst{11} = Broadcast;
+  let Inst{10-7} = PEMask;
+  let Inst{6-4} = 0b010;
+  let Inst{3-1} = 0b001;
+  let Inst{0} = 0b1;
+  let AsmString = "B.MASK\t$PEMask" # Suffix;
+}
+
+def B_MASK : B_MASK_BASE<0, "">;
+def B_MASK_BCAST : B_MASK_BASE<1, ", BCAST">;
 
 def B_IO : BlockModifierBase {
   field bits<32> SoftFail = 0;

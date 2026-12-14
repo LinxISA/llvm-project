@@ -555,6 +555,16 @@ static DecodeStatus decodeWriterSizeCode(MCInst &Inst, const InsnType &insn,
   return MCDisassembler::Success;
 }
 
+template <typename InsnType>
+static DecodeStatus decodeCorePEMask(MCInst &Inst, const InsnType &Insn,
+                                     uint64_t Address,
+                                     const MCDisassembler *Decoder) {
+  if (Insn == 0 || Insn > 15)
+    return MCDisassembler::Fail;
+  Inst.addOperand(MCOperand::createImm(Insn));
+  return MCDisassembler::Success;
+}
+
 // PEMode operand decoder: receives the already-extracted 3-bit mode value
 // (fieldFromInstruction(insn, 9, 3) in the generated table) and expands it
 // back to the 4-bit semantic mask that the printer renders as mask=NNNN.

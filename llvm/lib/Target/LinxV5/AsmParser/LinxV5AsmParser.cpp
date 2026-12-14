@@ -603,6 +603,16 @@ public:
     return Imm >= 0 && Imm <= 12;
   }
 
+  bool isCorePEMask() const {
+    LinxV5MCExpr::VariantKind VK = LinxV5MCExpr::VK_LinxV5_None;
+    int64_t Imm;
+    if (!isImm())
+      return false;
+    if (!evaluateConstantImm(getImm(), Imm, VK))
+      return false;
+    return VK == LinxV5MCExpr::VK_LinxV5_None && Imm >= 1 && Imm <= 15;
+  }
+
   // v5: B.IOT destination legacy "TSize=N" honors the Local SizeCode
   // contract 1..10; 0 (source-only) and 11..15 are rejected in a
   // destination spelling.
@@ -4327,6 +4337,13 @@ bool LinxV5AsmParser::ParseInstruction(ParseInstructionInfo &Info,
       // the generic parser can't handle as a single operand.
       if (getLexer().getTok().is(AsmToken::Identifier)) {
         StringRef Id = getLexer().getTok().getIdentifier();
+        if (Name.equals_insensitive("B.MASK") &&
+            Id.equals_insensitive("BCAST")) {
+          SMLoc S = getLoc();
+          getLexer().Lex();
+          Operands.push_back(LinxV5Operand::createToken("BCAST", S));
+          continue;
+        }
         if (Id.startswith_insensitive("mask")) {
           OperandMatchResultTy R = parsePE_MASK(Operands);
           if (R == MatchOperand_Success)

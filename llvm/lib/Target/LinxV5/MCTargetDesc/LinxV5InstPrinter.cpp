@@ -734,6 +734,12 @@ void LinxV5InstPrinter::printWriterSizeCode(const MCInst *MI, unsigned OpNo,
     O << MI->getOperand(OpNo).getImm();
 }
 
+void LinxV5InstPrinter::printCorePEMask(const MCInst *MI, unsigned OpNo,
+                                        const MCSubtargetInfo &STI,
+                                        raw_ostream &O) {
+  O << MI->getOperand(OpNo).getImm();
+}
+
 void LinxV5InstPrinter::printRMode(const MCInst *MI, unsigned OpNo,
                                    const MCSubtargetInfo &STI, raw_ostream &O) {
   unsigned Imm = MI->getOperand(OpNo).getImm();
