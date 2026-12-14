@@ -1,0 +1,3 @@
+# 仅对门禁 CI 文件强制使用 LF，保留其他文件原有的行尾。
+/.github/ci/**                                  text eol=lf
+/.github/workflows/pr-gate.yml                   text eol=lf
