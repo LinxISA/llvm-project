@@ -83,6 +83,24 @@ class LinxV5AsmParser : public MCTargetAsmParser {
   int IAVS = IA_SHUTDOWN; // Inline Asm Validate State
   int64_t ActiveCubeTileOp = -1;
   std::unique_ptr<ParsedTileMacroLine> PendingTileMacro;
+  bool Core4PlacementBlockActive = false;
+  bool Core4PlacementSeen = false;
+  bool Core4PlacementBindingsSeen = false;
+  unsigned Core4PlacementMask = 0xf;
+
+  bool core4PlacementEnabled() const {
+    return getSTI().getFeatureBits()[LinxV5::FeatureCore4Smt2Placement];
+  }
+
+  void resetCore4PlacementBlock(bool Active = false) {
+    Core4PlacementBlockActive = Active;
+    Core4PlacementSeen = false;
+    Core4PlacementBindingsSeen = false;
+    Core4PlacementMask = 0xf;
+  }
+
+  Optional<unsigned> getCore4BinderMaskOperand(const MCInst &Inst) const;
+  bool processCore4Placement(MCInst &Inst, SMLoc IDLoc, MCStreamer &Out);
 
   SMLoc getLoc() const { return getParser().getTok().getLoc(); }
 
@@ -157,6 +175,7 @@ class LinxV5AsmParser : public MCTargetAsmParser {
       IAVS = IA_SIMT_START;
     else
       IAVS = IA_START;
+    resetCore4PlacementBlock();
   }
 
   void onEndOfFile() override {
@@ -601,6 +620,16 @@ public:
     if (!evaluateConstantImm(getImm(), Imm, VK))
       return true; // symbolic form falls through to encoder
     return Imm >= 0 && Imm <= 12;
+  }
+
+  bool isCorePEMask() const {
+    LinxV5MCExpr::VariantKind VK = LinxV5MCExpr::VK_LinxV5_None;
+    int64_t Imm;
+    if (!isImm())
+      return false;
+    if (!evaluateConstantImm(getImm(), Imm, VK))
+      return false;
+    return VK == LinxV5MCExpr::VK_LinxV5_None && Imm >= 1 && Imm <= 15;
   }
 
   // v5: B.IOT destination legacy "TSize=N" honors the Local SizeCode
@@ -2729,9 +2758,13 @@ LinxV5AsmParser::parsePE_MASK(OperandVector &Operands) {
     if (MaskStr.getAsInteger(10, Val) || Val > 15)
       return MatchOperand_ParseFail;
   }
-  // ADR 0069: the 3-bit PEMode field only encodes the 8 masks in the table;
-  // a mask with no PEMode must be rejected (e.g. mask=0110 is not encodable).
-  if (!LinxV5PEMode::modeForMask(Val)) {
+  // The opt-in Core4 SMT2 profile carries the full nonzero mask in B.MASK.
+  // Outside that profile, retain the historical 3-bit PEMode domain.
+  if (core4PlacementEnabled() && Val == 0) {
+    getParser().Error(S, "Core4 placement mask must be in 1..15");
+    return MatchOperand_ParseFail;
+  }
+  if (!core4PlacementEnabled() && !LinxV5PEMode::modeForMask(Val)) {
     getParser().Error(S, "PE mask has no PEMode encoding (legal masks: "
                          "0000,1000,0100,0010,0001,1100,1110,1111)");
     return MatchOperand_ParseFail;
@@ -4327,6 +4360,13 @@ bool LinxV5AsmParser::ParseInstruction(ParseInstructionInfo &Info,
       // the generic parser can't handle as a single operand.
       if (getLexer().getTok().is(AsmToken::Identifier)) {
         StringRef Id = getLexer().getTok().getIdentifier();
+        if (Name.equals_insensitive("B.MASK") &&
+            Id.equals_insensitive("BCAST")) {
+          SMLoc S = getLoc();
+          getLexer().Lex();
+          Operands.push_back(LinxV5Operand::createToken("BCAST", S));
+          continue;
+        }
         if (Id.startswith_insensitive("mask")) {
           OperandMatchResultTy R = parsePE_MASK(Operands);
           if (R == MatchOperand_Success)
@@ -4945,10 +4985,86 @@ static unsigned getTileMacroDataTypeBits(unsigned DataType) {
   }
 }
 
+Optional<unsigned>
+LinxV5AsmParser::getCore4BinderMaskOperand(const MCInst &Inst) const {
+  switch (Inst.getOpcode()) {
+  default:
+    return None;
+  case LinxV5::B_IOS:
+    return 1;
+  case LinxV5::B_IOT_NoSrc_Dst:
+  case LinxV5::B_IOT_OneSrc_Dst:
+  case LinxV5::B_IOT_OneSrc_Dst_Reuse:
+  case LinxV5::B_IOT_TwoSrc_Dst:
+  case LinxV5::B_IOT_TwoSrc_Dst_Reuse0:
+  case LinxV5::B_IOT_TwoSrc_Dst_Reuse1:
+  case LinxV5::B_IOT_TwoSrc_Dst_ReuseBoth:
+    return 1;
+  case LinxV5::B_IOT_OneSrc_NoDst:
+  case LinxV5::B_IOT_OneSrc_NoDst_Reuse:
+  case LinxV5::B_IOT_TwoSrc_NoDst:
+  case LinxV5::B_IOT_TwoSrc_NoDst_Reuse0:
+  case LinxV5::B_IOT_TwoSrc_NoDst_Reuse1:
+  case LinxV5::B_IOT_TwoSrc_NoDst_ReuseBoth:
+    return 0;
+  }
+}
+
+bool LinxV5AsmParser::processCore4Placement(MCInst &Inst, SMLoc IDLoc,
+                                            MCStreamer &Out) {
+  const uint64_t Flags = MII.get(Inst.getOpcode()).TSFlags;
+  if (LinxV5II::isBSTART(Flags) && !LinxV5II::isBlockModifier(Flags)) {
+    resetCore4PlacementBlock(true);
+    return false;
+  }
+  if (isBSTOP(Inst)) {
+    resetCore4PlacementBlock();
+    return false;
+  }
+  if (Inst.getOpcode() == LinxV5::B_MASK ||
+      Inst.getOpcode() == LinxV5::B_MASK_BCAST) {
+    if (!Core4PlacementBlockActive)
+      return Error(IDLoc, "B.MASK requires an active Tile block");
+    if (Core4PlacementSeen)
+      return Error(IDLoc, "B.MASK may appear only once in a Tile block");
+    if (Core4PlacementBindingsSeen)
+      return Error(IDLoc, "B.MASK must precede B.IOT and B.IOS bindings");
+    Core4PlacementMask = Inst.getOperand(0).getImm();
+    Core4PlacementSeen = true;
+    return false;
+  }
+
+  Optional<unsigned> MaskOperand = getCore4BinderMaskOperand(Inst);
+  if (!MaskOperand)
+    return false;
+  if (!Core4PlacementBlockActive)
+    return Error(IDLoc, "B.IOT/B.IOS requires an active Tile block");
+  unsigned Mask = Inst.getOperand(*MaskOperand).getImm();
+  if (Mask == 0 || Mask > 0xf)
+    return Error(IDLoc, "Core4 placement mask must be in 1..15");
+
+  if (Core4PlacementSeen) {
+    // A canonical binder carries the placeholder 1111 after an explicit
+    // B.MASK. Legacy source text may repeat the selected semantic mask.
+    if (Mask != 0xf && Mask != Core4PlacementMask)
+      return Error(IDLoc, "B.IOT/B.IOS placement does not match B.MASK");
+  } else {
+    Core4PlacementMask = Mask;
+    Core4PlacementSeen = true;
+    if (Mask != 0xf)
+      emitToStreamer(Out, MCInstBuilder(LinxV5::B_MASK).addImm(Mask));
+  }
+  Inst.getOperand(*MaskOperand).setImm(0xf);
+  Core4PlacementBindingsSeen = true;
+  return false;
+}
+
 bool LinxV5AsmParser::processInstruction(MCInst &Inst, SMLoc IDLoc,
                                          OperandVector &Operands,
                                          MCStreamer &Out) {
   Inst.setLoc(IDLoc);
+  if (core4PlacementEnabled() && processCore4Placement(Inst, IDLoc, Out))
+    return true;
   const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
   uint64_t TSFlags = Desc.TSFlags;
   if (Optional<unsigned> CubeTileOp = getCubeTileOp(Inst)) {

@@ -560,6 +560,8 @@ void LinxV5InstPrinter::printPE_MASK(const MCInst *MI, unsigned OpNo,
   // "mask=NNNN" binary for readability.
   if (MI->getOperand(OpNo).isImm()) {
     unsigned Imm = MI->getOperand(OpNo).getImm();
+    if (STI.getFeatureBits()[LinxV5::FeatureCore4Smt2Placement] && Imm == 0)
+      Imm = 0xf;
     O << "mask=" << ((Imm >> 3) & 1) << ((Imm >> 2) & 1) << ((Imm >> 1) & 1) << (Imm & 1);
   }
 }
@@ -732,6 +734,12 @@ void LinxV5InstPrinter::printWriterSizeCode(const MCInst *MI, unsigned OpNo,
   // code.
   if (MI->getOperand(OpNo).isImm())
     O << MI->getOperand(OpNo).getImm();
+}
+
+void LinxV5InstPrinter::printCorePEMask(const MCInst *MI, unsigned OpNo,
+                                        const MCSubtargetInfo &STI,
+                                        raw_ostream &O) {
+  O << MI->getOperand(OpNo).getImm();
 }
 
 void LinxV5InstPrinter::printRMode(const MCInst *MI, unsigned OpNo,

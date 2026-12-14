@@ -31,6 +31,13 @@ def FeatureRelax
     : SubtargetFeature<"relax", "EnableLinkerRelax", "true",
                        "Enable Linker relaxation.">;
 
+// Draft Core4 SMT2 placement profile. The profile moves the semantic PE
+// placement out of B.IOT/B.IOS and into one block-level B.MASK. It is kept
+// opt-in so existing binaries retain their historical PEMode interpretation.
+def FeatureCore4Smt2Placement
+    : SubtargetFeature<"core4-smt2-placement", "EnableCore4Smt2Placement",
+                       "true", "Use block-level Core4 Tile placement masks">;
+
 def isScalar : Predicate<"Subtarget->isScalar()">,
                           AssemblerPredicate<(all_of Feature64Bit),
                           "'Scalar' (LinxV5 All Scalar)">;

@@ -966,6 +966,11 @@ void LinxV5MCCodeEmitter::expandPseudoV5TLSU(
   bool Expanded = expandV5TLSU(MI, Ctx, Commands);
   assert(Expanded && "expected a V5 TLSU pseudo");
   (void)Expanded;
+  if (STI.getFeatureBits()[LinxV5::FeatureCore4Smt2Placement]) {
+    std::string Error;
+    if (!lowerCore4Smt2Placement(Commands, Error))
+      report_fatal_error(StringRef(Error));
+  }
   unsigned ByteCount = 0;
   writeBinaryCodes(OS, Fixups, STI, Commands, ByteCount);
 }
@@ -1250,6 +1255,11 @@ LinxV5MCCodeEmitter::getImmOpValuePE_MASK(const MCInst &MI, unsigned OpNo,
     return getImmOpValue(MI, OpNo, Fixups, STI);
 
   Optional<unsigned> Mode = LinxV5PEMode::modeForMask(Mask);
+  if (STI.getFeatureBits()[LinxV5::FeatureCore4Smt2Placement]) {
+    if (Mask != 0xf)
+      report_fatal_error("Core4 B.IOT/B.IOS binder mask must be 1111");
+    return 0;
+  }
   if (!Mode)
     report_fatal_error("PE mask has no PEMode encoding");
   return *Mode;

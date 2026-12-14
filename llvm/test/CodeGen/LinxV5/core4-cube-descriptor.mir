@@ -1,0 +1,40 @@
+# RUN: llc -mtriple=linx64v5 -mattr=+core4-smt2-placement \
+# RUN:   -verify-machineinstrs -run-pass=postrapseudos -o - %s \
+# RUN:   | FileCheck %s --check-prefix=CORE4
+# RUN: llc -mtriple=linx64v5 -mattr=+core4-smt2-placement \
+# RUN:   -run-pass=postrapseudos,linxv5-treg-to-offset \
+# RUN:   -o /dev/null %s
+# RUN: not --crash llc -mtriple=linx64v5 -verify-machineinstrs \
+# RUN:   -run-pass=postrapseudos -o /dev/null %s 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=LEGACY
+
+# One Core4 CUBE_M32 descriptor names the complete logical Tile. Four active
+# row bands are assigned across the selected PEs. A three-PE mask assigns two
+# bands to its first PE, so it retains the same 128-row logical capacity.
+# CORE4: $tile_u2 = PseudoTCOPYDesc 8, $tile_u1, 32, 128, 32, 1, 29
+# CORE4-LABEL: name: core4_cube_m32_three_pe
+# CORE4: $tile_u2 = PseudoTCOPYDesc 8, $tile_u1, 32, 128, 32, 1, 29, 14
+# LEGACY: CUBE descriptor geometry does not fit exact capacity
+
+--- |
+  define void @core4_cube_m32_128() { ret void }
+  define void @core4_cube_m32_three_pe() { ret void }
+...
+---
+name: core4_cube_m32_128
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 128, $r0, 32, 1, 29, 8, $r0, 32
+    $tile_u2 = COPY $tile_u1
+    PseudoRET
+...
+---
+name: core4_cube_m32_three_pe
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $tile_u1
+    $tile_u2 = PseudoTCOPYDesc 8, $tile_u1, 32, 128, 32, 1, 29, 14
+    PseudoRET
+...

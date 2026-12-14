@@ -1957,6 +1957,18 @@ bool LinxV5ClockhandsColoring::legalizeMatrixAccumulatorHands(
             return LinxV5::Tile_TRRegClass.contains(Reg);
           }))
         continue;
+      // A Core4 accumulator is already a whole-Tile definition. If its
+      // producer allows a legal accumulator hand, restrict that value in
+      // place. Rebinding every loop iteration through a retaining TMOV
+      // would leave an extra live Local generation in the original queue.
+      if (MF.getSubtarget<LinxV5Subtarget>().enableCore4Smt2Placement() &&
+          MRI->constrainRegClass(Original, &LinxV5::Tile_UMNRegClass)) {
+        MI.getOperand(OperandIndex).setImm(InlineAsm::getFlagWordForRegClass(
+            MI.getOperand(OperandIndex).getImm() & 0xffff,
+            LinxV5::Tile_UMNRegClassID));
+        Changed = true;
+        continue;
+      }
       Register Rebound = MRI->createVirtualRegister(&LinxV5::Tile_UMNRegClass);
       MachineInstr *Copy =
           BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(TargetOpcode::COPY),

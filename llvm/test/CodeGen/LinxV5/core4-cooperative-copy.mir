@@ -1,0 +1,34 @@
+# RUN: llc -mtriple=linx64v5 -mattr=+core4-smt2-placement -verify-machineinstrs -run-pass=postrapseudos -o - %s | FileCheck %s
+# The descriptor on a whole-Tile copy must preserve both logical extents.
+# A 64 KiB 128 x 128 FP32 result must not be reinterpreted as 32 x 512.
+# CHECK-LABEL: name: core4_local_shared
+# CHECK: $tile_t2 = PseudoTCOPYDesc 10, $tile_t1, 128, 128, 128, 1, 29
+# CHECK-LABEL: name: core4_shared_shared
+# CHECK: $tile_t2 = PseudoTCOPYDesc 8, $tile_t1, 64, 64, 64, 1, 29
+
+--- |
+  define void @core4_local_shared() { ret void }
+  define void @core4_shared_shared() { ret void }
+...
+---
+name: core4_local_shared
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0
+    $tile_u1 = PseudoTEXPANDS_Row_SizeI $r0, 128, $r0, 64, 4, 29, 8, $r0, 64
+    $tile_n1 = PseudoTEXPANDS_Row_SizeI $r0, 128, $r0, 128, 1, 29, 10, $r0, 128
+    INLINEASM &"BSTART.CUBE TMATMUL.ACC, FP16\0AB.DATR FP16, byte0, Zero, RNONE, NOSAT\0AB.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\0AB.DIM zero, 128, ->lb0\0AB.DIM zero, 128, ->lb1\0AB.DIM zero, 64, ->lb2\0AB.IOS ${3:S}, mask=1111\0AB.IOT $1, $2, mask=1111, last, ->$0<${4:Z}>\0A", 25, 786443, def early-clobber $tile_t1, 786441, $tile_n1, 786441, $tile_u1, 655369, $shared_s0, 13, 10
+    $tile_t2 = COPY $tile_t1
+    BSTOP
+...
+---
+name: core4_shared_shared
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $shared_s0, $shared_s1
+    INLINEASM &"BSTART.CUBE TMATMUL, FP16\0AB.DATR FP16, byte0, Zero, RNONE, NOSAT\0AB.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\0AB.DIM zero, 64, ->lb0\0AB.DIM zero, 64, ->lb1\0AB.DIM zero, 64, ->lb2\0AB.IOS ${1:S}, mask=1111\0AB.IOS ${2:S}, mask=1111\0AB.IOT mask=1111, last, ->$0<${3:Z}>\0A", 25, 786443, def early-clobber $tile_t1, 655369, $shared_s0, 655369, $shared_s1, 13, 8
+    $tile_t2 = COPY $tile_t1
+    BSTOP
+...

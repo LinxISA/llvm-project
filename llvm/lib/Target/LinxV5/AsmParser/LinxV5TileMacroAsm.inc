@@ -4,6 +4,7 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
   std::unique_ptr<ParsedTileMacroLine> Parsed = std::move(PendingTileMacro);
   if (!Parsed || !Parsed->Operation)
     return Error(IDLoc, "missing TileOp macro state");
+  const bool Core4Placement = core4PlacementEnabled();
 
   struct DimExpr {
     bool HasValue = false;
@@ -284,8 +285,20 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
     else if (Field == "DTYPE_NONE")
       ParsedValue =
           Name.equals_insensitive("DTYPE_NONE") ? DataType::EMPTY_DataType : 32;
-    else if (Field == "PEMask")
-      ParsedValue = parseMaskName(Name);
+    else if (Field == "PEMask") {
+      if (Name.equals_insensitive("PEMask") && tokenIs(Pos + 1, "=") &&
+          Pos + 2 < Tokens.size()) {
+        Pos += 2;
+        Name = Tokens[Pos].Text;
+      }
+      if (Core4Placement && Tokens[Pos].Kind == AsmToken::Integer &&
+          Tokens[Pos].Integer >= 1 && Tokens[Pos].Integer <= 15)
+        ParsedValue = Tokens[Pos].Integer;
+      else
+        ParsedValue = parseMaskName(Name);
+      if (Core4Placement && ParsedValue == 0)
+        return false;
+    }
     else if (Field == "PadValue")
       ParsedValue = parsePadName(Name);
     else if (Field == "PadValueOrByteId") {
@@ -681,7 +694,7 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
         }
       }
       if (Desc.Constraint && StringRef(Desc.Constraint) == "AllPE" &&
-          Value.HasValue && Value.Imm != 0xf)
+          Value.HasValue && Value.Imm != 0xf && !Core4Placement)
         return false;
       if (Desc.Constraint && Desc.IsDimension) {
         if (StringRef(Desc.Constraint) == "NonUnitM" &&
@@ -1096,6 +1109,13 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
     break;
   }
 
+  if (Core4Placement) {
+    if (P.PEMask == 0)
+      return Error(IDLoc, "Core4 placement mask must be in 1..15");
+    if (P.PEMask != 0xf)
+      emitToStreamer(Out, MCInstBuilder(LinxV5::B_MASK).addImm(P.PEMask));
+  }
+
   unsigned Layout = ArgFormat::NORM, CanonMode = Canon::NORMAL_CANON;
   unsigned DstType = DataType::EMPTY_DataType;
   unsigned Pad =
@@ -1295,32 +1315,32 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
         if (Sources.empty())
           emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_NoSrc_Dst)
                                   .addReg(Destination)
-                                  .addImm(P.PEMask)
+                                  .addImm(Core4Placement ? 0xf : P.PEMask)
                                   .addImm(DestinationSize)
                                   .addImm(Last));
         else if (Sources.size() == 1)
           emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_OneSrc_Dst)
                                   .addReg(Destination)
-                                  .addImm(P.PEMask)
+                                  .addImm(Core4Placement ? 0xf : P.PEMask)
                                   .addImm(DestinationSize)
                                   .addImm(Last)
                                   .addReg(Sources[0]));
         else
           emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_TwoSrc_Dst)
                                   .addReg(Destination)
-                                  .addImm(P.PEMask)
+                                  .addImm(Core4Placement ? 0xf : P.PEMask)
                                   .addImm(DestinationSize)
                                   .addImm(Last)
                                   .addReg(Sources[0])
                                   .addReg(Sources[1]));
       } else if (Sources.size() == 1)
         emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_OneSrc_NoDst)
-                                .addImm(P.PEMask)
+                                .addImm(Core4Placement ? 0xf : P.PEMask)
                                 .addImm(Last)
                                 .addReg(Sources[0]));
       else if (Sources.size() == 2)
         emitToStreamer(Out, MCInstBuilder(LinxV5::B_IOT_TwoSrc_NoDst)
-                                .addImm(P.PEMask)
+                                .addImm(Core4Placement ? 0xf : P.PEMask)
                                 .addImm(Last)
                                 .addReg(Sources[0])
                                 .addReg(Sources[1]));
@@ -1346,7 +1366,7 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
                                       !P.Members[Member].SharedReuse
                                   ? 0x40
                                   : 0))
-                     .addImm(P.PEMask)
+                     .addImm(Core4Placement ? 0xf : P.PEMask)
                      .addImm(IsDestination ? P.Members[Member].SizeCode : 0));
         emitRangeModifiers(Member);
       }

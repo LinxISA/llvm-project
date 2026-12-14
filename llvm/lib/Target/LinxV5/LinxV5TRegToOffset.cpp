@@ -504,6 +504,9 @@ static Register getTileReuseReg(Register Reg) {
 // Descriptor copies are queue-preserving TMOVs, so their source publication
 // must survive independently of the source program's explicit lifetime.
 static void preserveRequiredTileSources(MachineFunction &MF) {
+  // In Core4 a COPY with a proven killed input transfers the last use
+  // to the new mapping. Preserve live-through and synthetic queue copies.
+  const bool Core4 = MF.getSubtarget<LinxV5Subtarget>().enableCore4Smt2Placement();
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : MBB) {
       if (MI.getOpcode() != LinxV5::PseudoTCOPYDesc)
@@ -511,6 +514,8 @@ static void preserveRequiredTileSources(MachineFunction &MF) {
       for (MachineOperand &MO : MI.operands()) {
         if (!MO.isReg() || !MO.isUse() || MO.isDef() ||
             !MO.getReg().isPhysical())
+          continue;
+        if (Core4 && MO.isKill())
           continue;
         Register ReuseReg = getTileReuseReg(MO.getReg());
         if (ReuseReg == MO.getReg())
@@ -3923,8 +3928,10 @@ static Optional<LinxRegOp> getTileQueueIdentity(MachineBasicBlock &MBB,
   if (Descriptor) {
     auto Source = LinxV5::tryGetTileRegDescriptor(MBB, MI.getIterator(),
                                                   MI.getOperand(2).getReg());
-    if (Source)
+    if (Source) {
       Descriptor->PredicateBasisType = Source->PredicateBasisType;
+      Descriptor->Core4Placement = Source->Core4Placement;
+    }
   }
   if (!Descriptor) {
     MachineBasicBlock::iterator Position = MI.getIterator();

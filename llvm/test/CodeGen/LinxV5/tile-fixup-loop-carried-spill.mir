@@ -5,6 +5,8 @@
   target triple = "linx64v5-unknown-linux-musl"
   define void @spill_loop() { ret void }
   define void @copy_loop() { ret void }
+  define void @noreturn_dynamic_join() { ret void }
+  define void @runtime_spill() { ret void }
 ...
 ---
 name: spill_loop
@@ -66,3 +68,56 @@ body: |
 # CHECK: $tile_t1 = PseudoTReloadDesc %stack.0, 1, 32, 1, 17, 29, 1
 # CHECK: PseudoTSpillDesc $tile_u3, %stack.1, 1, 32, 1, 17, 29, 1
 # CHECK: $tile_u2 = PseudoTReloadDesc %stack.1, 1, 32, 1, 17, 29, 1
+...
+---
+name: noreturn_dynamic_join
+tracksRegLiveness: false
+stack:
+  - { id: 0, type: spill-slot, size: 128, alignment: 256 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.3
+    liveins: $r2, $r17, $tile_t1
+    $tile_t2 = PseudoTMOV_SizeI $r17, 0, $r0, 1, $r0, 32, 17, 1, $tile_t1, 0, 0, 31
+    BEQ $r2, $r0, %bb.1
+    PseudoBR %bb.3
+  bb.1:
+    successors: %bb.2
+    PseudoTSpill $tile_t2, %stack.0 :: (store (s1024) into %stack.0, align 256)
+    PseudoCALL &abort, implicit-def $r1
+  bb.2:
+    successors: %bb.4
+    $tile_t2 = PseudoTReload %stack.0 :: (load (s1024) from %stack.0, align 256)
+    PseudoBR %bb.4
+  bb.3:
+    successors: %bb.4
+    $tile_t2 = PseudoTCI_EW_SizeI $r0, 32, $r0, 1, 17, 0, 1, $r0, $r0
+    PseudoBR %bb.4
+  bb.4:
+    PseudoTSpill $tile_t2, %stack.0 :: (store (s1024) into %stack.0, align 256)
+    PseudoRET
+
+# CHECK-LABEL: name: noreturn_dynamic_join
+# CHECK-NOT: PseudoTReload
+# CHECK: PseudoTSpillDesc $tile_t2, %stack.0, 1, 32, 1, 17, 0, 1
+...
+---
+name: runtime_spill
+tracksRegLiveness: false
+stack:
+  - { id: 0, type: spill-slot, size: 128, alignment: 256 }
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $r17, $tile_t1
+    $tile_t2 = PseudoTMOV_SizeI $r17, 0, $r0, 1, $r0, 32, 17, 1, $tile_t1, 0, 0, 31
+    PseudoTSpill $tile_t2, %stack.0 :: (store (s1024) into %stack.0, align 256)
+    PseudoBR %bb.1
+  bb.1:
+    $tile_t2 = PseudoTReload %stack.0 :: (load (s1024) from %stack.0, align 256)
+    PseudoRET
+
+# CHECK-LABEL: name: runtime_spill
+# CHECK: PseudoTSpillDesc $tile_t2, %stack.0, 0, 0, 0, 17, 0, 1, $r17, 0, $r0, 1, $r0, 32, 1
+# CHECK: $tile_t2 = PseudoTReloadDesc %stack.0, 0, 0, 0, 17, 0, 1, $r17, 0, $r0, 1, $r0, 32, 1
+...

@@ -555,6 +555,16 @@ static DecodeStatus decodeWriterSizeCode(MCInst &Inst, const InsnType &insn,
   return MCDisassembler::Success;
 }
 
+template <typename InsnType>
+static DecodeStatus decodeCorePEMask(MCInst &Inst, const InsnType &Insn,
+                                     uint64_t Address,
+                                     const MCDisassembler *Decoder) {
+  if (Insn == 0 || Insn > 15)
+    return MCDisassembler::Fail;
+  Inst.addOperand(MCOperand::createImm(Insn));
+  return MCDisassembler::Success;
+}
+
 // PEMode operand decoder: receives the already-extracted 3-bit mode value
 // (fieldFromInstruction(insn, 9, 3) in the generated table) and expands it
 // back to the 4-bit semantic mask that the printer renders as mask=NNNN.
@@ -1755,7 +1765,10 @@ DecodeStatus LinxV5Disassembler::getInstruction(MCInst &MI, uint64_t &Size,
                                                 ArrayRef<uint8_t> Bytes,
                                                 uint64_t Address,
                                                 raw_ostream &CS) const {
-  if (useLinxV5TileMacroAliases() &&
+  const bool FoldTileMacros =
+      useLinxV5TileMacroAliases() &&
+      !STI.getFeatureBits()[LinxV5::FeatureCore4Smt2Placement];
+  if (FoldTileMacros &&
       tryDecodeTileMacro(MI, Size, Bytes, Address, this, STI, *MCII))
     return MCDisassembler::Success;
   // A failed fold must not silently pass as macro-covered: report the
@@ -1766,7 +1779,7 @@ DecodeStatus LinxV5Disassembler::getInstruction(MCInst &MI, uint64_t &Size,
   MI.clear();
   DecodeStatus Result =
       decodeOneLinxV5Instruction(MI, Size, Bytes, Address, this, STI);
-  if (useLinxV5TileMacroAliases() && Result != MCDisassembler::Fail) {
+  if (FoldTileMacros && Result != MCDisassembler::Fail) {
     switch (MI.getOpcode()) {
     case LinxV5::BSTART_TEPL_NoMode:
       LinxV5::reportUnfoldableTileOp("BSTART.TEPL", Address);

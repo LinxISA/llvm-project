@@ -412,6 +412,30 @@ void LinxV5RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     if (RegSizeCode < 1 || RegSizeCode > 10)
       report_fatal_error("raw Tile spill SizeCode must be 1..10");
     unsigned RegSize = 1u << (RegSizeCode + 6);
+    if (Carrier.HasRuntimeDimensions || Carrier.ValidColReg ||
+        Carrier.ValidRowReg || Carrier.PhysicalColReg) {
+      // The logical descriptor remains attached to the spill/reload pseudos,
+      // but the memory transport must have static geometry. A NORM Tile is a
+      // contiguous allocation, so a one-row full-capacity view preserves all
+      // payload bits independently of its runtime valid rectangle.
+      if (Carrier.Layout != LinxV5Op::ArgFormat::NORM)
+        report_fatal_error(
+            "runtime-dimension Tile spill requires NORM layout");
+      unsigned Bits = LinxV5::getTileDataTypeBits(Carrier.DataType);
+      if (!Bits || (uint64_t(RegSize) * 8) % Bits)
+        report_fatal_error(
+            "runtime-dimension Tile spill has invalid element width");
+      Carrier.ValidRow = 1;
+      Carrier.ValidCol = uint64_t(RegSize) * 8 / Bits;
+      Carrier.PhysicalCol = Carrier.ValidCol;
+      Carrier.ValidRowReg = Register();
+      Carrier.ValidColReg = Register();
+      Carrier.PhysicalColReg = Register();
+      Carrier.DimensionRegs = {Register(), Register(), Register()};
+      Carrier.DimensionImms = {1, 1, 1};
+      Carrier.HasRuntimeDimensions = false;
+      Carrier.RuntimeDimensionProducer = nullptr;
+    }
     unsigned ValidCol = Carrier.ValidCol;
     unsigned ValidRow = Carrier.ValidRow;
     unsigned PhysicalCol = Carrier.PhysicalCol;
@@ -455,8 +479,14 @@ void LinxV5RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       TransportCol = 1;
     } else if (Layout != LinxV5Op::ArgFormat::NORM) {
       unsigned ParentRows = Layout == LinxV5Op::ArgFormat::CUBE_M32 ? 32 : 16;
-      if (ValidRow > ParentRows ||
-          uint64_t(ParentRows) * PhysicalCol * TypeBits != RegSize * 8)
+      unsigned StorageRows = Carrier.Core4Placement
+                                 ? alignTo(std::max(ValidRow, 1u), ParentRows)
+                                 : ParentRows;
+      uint64_t StorageBits =
+          uint64_t(StorageRows) * PhysicalCol * TypeBits;
+      unsigned MaxRows = Carrier.Core4Placement ? ParentRows * 4 : ParentRows;
+      if (!Carrier.PEMask || ValidRow > MaxRows ||
+          StorageBits != RegSize * 8)
         report_fatal_error("Tile spill CUBE geometry does not match capacity");
       TransportCol = 1;
     }
