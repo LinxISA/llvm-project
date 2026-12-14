@@ -1765,7 +1765,10 @@ DecodeStatus LinxV5Disassembler::getInstruction(MCInst &MI, uint64_t &Size,
                                                 ArrayRef<uint8_t> Bytes,
                                                 uint64_t Address,
                                                 raw_ostream &CS) const {
-  if (useLinxV5TileMacroAliases() &&
+  const bool FoldTileMacros =
+      useLinxV5TileMacroAliases() &&
+      !STI.getFeatureBits()[LinxV5::FeatureCore4Smt2Placement];
+  if (FoldTileMacros &&
       tryDecodeTileMacro(MI, Size, Bytes, Address, this, STI, *MCII))
     return MCDisassembler::Success;
   // A failed fold must not silently pass as macro-covered: report the
@@ -1776,7 +1779,7 @@ DecodeStatus LinxV5Disassembler::getInstruction(MCInst &MI, uint64_t &Size,
   MI.clear();
   DecodeStatus Result =
       decodeOneLinxV5Instruction(MI, Size, Bytes, Address, this, STI);
-  if (useLinxV5TileMacroAliases() && Result != MCDisassembler::Fail) {
+  if (FoldTileMacros && Result != MCDisassembler::Fail) {
     switch (MI.getOpcode()) {
     case LinxV5::BSTART_TEPL_NoMode:
       LinxV5::reportUnfoldableTileOp("BSTART.TEPL", Address);

@@ -34,6 +34,7 @@ class LinxV5Subtarget : public LinxV5GenSubtargetInfo {
   bool IsSIMT = false;
   bool Has64 = true;
   bool EnableLinkerRelax = true;
+  bool EnableCore4Smt2Placement = false;
   unsigned XLen = 64;
   MVT XLenVT = MVT::i64;
   LinxV5ABI::ABI TargetABI = LinxV5ABI::ABI_Unknown;
@@ -86,6 +87,7 @@ public:
   bool hasCSel() const;
   bool enableFoldCmpArith() const;
   bool enableLinkerRelax() const { return EnableLinkerRelax; }
+  bool enableCore4Smt2Placement() const { return EnableCore4Smt2Placement; }
   bool enableContinuousMemOpt() const;
   unsigned getTileAllocationOrder(const MachineFunction &MF) const;
   MVT getXLenVT() const { return XLenVT; }

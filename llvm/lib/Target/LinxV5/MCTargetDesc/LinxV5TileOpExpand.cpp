@@ -22,6 +22,66 @@
 
 namespace llvm {
 
+static Optional<unsigned> binderMaskOperand(const MCInst &Inst) {
+  switch (Inst.getOpcode()) {
+  default:
+    return None;
+  case LinxV5::B_IOS:
+    return 1;
+  case LinxV5::B_IOT_NoSrc_Dst:
+  case LinxV5::B_IOT_OneSrc_Dst:
+  case LinxV5::B_IOT_OneSrc_Dst_Reuse:
+  case LinxV5::B_IOT_TwoSrc_Dst:
+  case LinxV5::B_IOT_TwoSrc_Dst_Reuse0:
+  case LinxV5::B_IOT_TwoSrc_Dst_Reuse1:
+  case LinxV5::B_IOT_TwoSrc_Dst_ReuseBoth:
+    return 1;
+  case LinxV5::B_IOT_OneSrc_NoDst:
+  case LinxV5::B_IOT_OneSrc_NoDst_Reuse:
+  case LinxV5::B_IOT_TwoSrc_NoDst:
+  case LinxV5::B_IOT_TwoSrc_NoDst_Reuse0:
+  case LinxV5::B_IOT_TwoSrc_NoDst_Reuse1:
+  case LinxV5::B_IOT_TwoSrc_NoDst_ReuseBoth:
+    return 0;
+  }
+}
+
+bool lowerCore4Smt2Placement(SmallVectorImpl<MCInst> &Commands,
+                             std::string &Error) {
+  Optional<unsigned> Placement;
+  unsigned Header = Commands.size();
+  for (unsigned I = 0; I != Commands.size(); ++I) {
+    if (I == 0)
+      Header = 0;
+    Optional<unsigned> Operand = binderMaskOperand(Commands[I]);
+    if (!Operand)
+      continue;
+    unsigned Mask = Commands[I].getOperand(*Operand).getImm();
+    if (Mask == 0 || Mask > 0xf) {
+      Error = "Core4 placement mask must be in 1..15";
+      return false;
+    }
+    if (Placement && Mask != 0xf && Mask != *Placement) {
+      Error = "B.IOT/B.IOS placement masks disagree";
+      return false;
+    }
+    if (!Placement)
+      Placement = Mask;
+    Commands[I].getOperand(*Operand).setImm(0xf);
+  }
+  if (!Placement)
+    return true;
+  if (*Placement != 0xf) {
+    if (Header == Commands.size()) {
+      Error = "Core4 placement bundle has no BSTART";
+      return false;
+    }
+    Commands.insert(Commands.begin() + Header + 1,
+                    MCInstBuilder(LinxV5::B_MASK).addImm(*Placement));
+  }
+  return true;
+}
+
 bool expandV5TLSU(const MCInst &Inst, MCContext &Ctx,
                   SmallVectorImpl<MCInst> &Expanded) {
   if (Inst.getOpcode() == LinxV5::PseudoV5GMOV) {

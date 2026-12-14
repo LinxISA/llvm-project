@@ -17,6 +17,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "MCTargetDesc/LinxV5MCTargetDesc.h"
 #include "llvm/MC/MCInstrInfo.h"
+#include <string>
 
 namespace llvm {
 
@@ -45,6 +46,12 @@ llvm::SmallVector<MCInst> getBTEXTTFromInst(MCInst Inst, const MCInstrInfo &MII)
 // Preserve explicit PE masks in text assembly and direct object output.
 bool expandV5TLSU(const MCInst &Inst, MCContext &Ctx,
                   SmallVectorImpl<MCInst> &Expanded);
+
+/// Move a semantic binder mask to one block-level B.MASK and canonicalize all
+/// B.IOT/B.IOS mask operands to 1111, whose encoded PEMode is zero under the
+/// Core4 SMT2 feature. Returns false for an inconsistent bundle.
+bool lowerCore4Smt2Placement(SmallVectorImpl<MCInst> &Commands,
+                             std::string &Error);
 unsigned getPseudoTILEOpcode(unsigned Opcode);
 
 bool isActiveMatrixPseudo(unsigned Opcode);

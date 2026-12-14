@@ -333,6 +333,8 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
   if ((TmpInst.getOpcode() == LinxV5::PseudoTCOPYDesc ||
        TmpInst.getOpcode() == LinxV5::PseudoPCOPYDesc)) {
     unsigned PEMask = LinxV5::getTileCopyPEMask(*MI);
+    bool Core4Placement =
+        MF->getSubtarget<LinxV5Subtarget>().enableCore4Smt2Placement();
     // PseudoTCOPYDesc operands:
     //   Dst, SizeCode, Src, ValidCol, ValidRow, PhysicalCol, DType, Layout.
     // Emit the physical TMOV bundle here. Sending a synthetic PseudoTMOV to
@@ -370,6 +372,14 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
             .addOperand(TmpInst.getOperand(1))
             .addOperand(MCOperand::createImm(1))
             .addOperand(TmpInst.getOperand(2)));
+    if (Core4Placement) {
+      std::string Error;
+      if (!lowerCore4Smt2Placement(Commands, Error))
+        report_fatal_error(StringRef(Error));
+      for (const MCInst &Command : Commands)
+        EmitToStreamer(*OutStreamer, Command);
+      return;
+    }
     if (PEMask == 0b1111) {
       for (const MCInst &Command : Commands)
         EmitToStreamer(*OutStreamer, Command);
@@ -397,6 +407,11 @@ void LinxV5AsmPrinter::emitInstruction(const MachineInstr *MI) {
   }
   SmallVector<MCInst> Commands;
   if (expandV5TLSU(TmpInst, OutStreamer->getContext(), Commands)) {
+    if (MF->getSubtarget<LinxV5Subtarget>().enableCore4Smt2Placement()) {
+      std::string Error;
+      if (!lowerCore4Smt2Placement(Commands, Error))
+        report_fatal_error(StringRef(Error));
+    }
     for (const MCInst &Command : Commands)
       EmitToStreamer(*OutStreamer, Command);
     return;
