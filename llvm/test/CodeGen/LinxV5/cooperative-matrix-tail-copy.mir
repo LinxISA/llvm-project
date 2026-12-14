@@ -8,7 +8,7 @@
 # RUN: llc -mtriple=linx64v5 -run-pass=postrapseudos -o %t.postra.mir %s
 # RUN: llc -mtriple=linx64v5 -start-after=linxv5-emit-header -filetype=obj -o %t.o %t.postra.mir
 # RUN: llvm-objdump --disassembler-options=no-tile-macros -dr --no-show-raw-insn %t.o | FileCheck %s --check-prefix=OBJ
-# RUN: sed '/    \$tile_t2 = PseudoTCOPYDesc/i\    $r23 = ORI $r0, 32' %t.postra.mir > %t.scratch.mir
+# RUN: %python -c 'import sys; s=sys.stdin.read(); key="    $tile_t2 = PseudoTCOPYDesc"; sys.stdout.write(s.replace(key,"    $r23 = ORI $r0, 32\n"+key))' < %t.postra.mir > %t.scratch.mir
 # RUN: llc -mtriple=linx64v5 -start-after=linxv5-emit-header -filetype=obj -o %t.scratch.o %t.scratch.mir
 # RUN: llvm-objdump --disassembler-options=no-tile-macros -d --no-show-raw-insn %t.scratch.o | FileCheck %s --check-prefix=SCRATCH
 
@@ -20,7 +20,8 @@
 # QUEUE-NEXT: dead $tile_t = PseudoTEXPANDS_Row_SizeI $r0, 1, $r0, 1, 25, 0, 1, $r0, 1, 2
 # QUEUE-NEXT: $tile_t = PseudoTCOPYDesc 7, $tile_tos1{{.*}}, 128, 16, 128, 1, 31, 12
 # OBJ: BSTART.TMATMUL.ACC
-# OBJ: B.IOS S0.reuse, mask=1111
+# The S modifier carries a single consuming use of S0 in this fixture.
+# OBJ: B.IOS S0, mask=1111
 # OBJ-NEXT: B.IOT n#1, u#1, mask=1111, last, ->t<8KB>
 # OBJ: ssrget 38, ->x3
 # OBJ: BSTART.STD COND,

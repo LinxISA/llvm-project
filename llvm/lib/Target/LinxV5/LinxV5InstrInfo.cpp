@@ -2192,7 +2192,18 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
         return None;
       LeftSource = Sources->Local[LeftOrdinal];
     }
+    const bool Core4 = MI.getParent()->getParent()
+                           ->getSubtarget<LinxV5Subtarget>()
+                           .enableCore4Smt2Placement();
+    // A Core4 producer defines a whole logical tile. In particular, a
+    // loop-carried COPY must keep group_M when reconstructing its valid
+    // rectangle; a smaller per-PE height inflates PhysicalCol at equal TSize.
+    auto CooperativeRows = [Core4](int64_t GroupM) -> unsigned {
+      return Core4 ? static_cast<unsigned>(GroupM) : (GroupM <= 64 ? 16 : 32);
+    };
     auto IsSupportedCooperativeGroupM = [&](int64_t GroupM) {
+      if (Core4)
+        return GroupM > 0 && GroupM <= 128;
       if (GroupM == 16 || GroupM == 32 || GroupM == 48 || GroupM == 64 ||
           GroupM == 96 || GroupM == 128) {
         unsigned Rows = GroupM <= 64 ? 16 : 32;
@@ -2215,8 +2226,8 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
       if (Text.contains("TGEMV") || ValidColDim->Reg != LinxV5::R0 ||
           !IsSupportedCooperativeGroupM(ValidColDim->Imm))
         return None;
-      unsigned Rows = ValidColDim->Imm <= 64 ? 16 : 32;
-      Layout = Rows == 16 ? LinxV5Op::ArgFormat::CUBE_M16
+      unsigned Rows = CooperativeRows(ValidColDim->Imm);
+      Layout = Rows <= 16 ? LinxV5Op::ArgFormat::CUBE_M16
                           : LinxV5Op::ArgFormat::CUBE_M32;
       if (WithAccumulator) {
         auto Descriptor = resolveTileDescriptor(
@@ -2249,8 +2260,8 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
         if (Text.contains("TGEMV") ||
             !IsSupportedCooperativeGroupM(ValidColDim->Imm))
           return None;
-        unsigned Rows = ValidColDim->Imm <= 64 ? 16 : 32;
-        unsigned ExpectedLayout = Rows == 16 ? LinxV5Op::ArgFormat::CUBE_M16
+        unsigned Rows = CooperativeRows(ValidColDim->Imm);
+        unsigned ExpectedLayout = Rows <= 16 ? LinxV5Op::ArgFormat::CUBE_M16
                                              : LinxV5Op::ArgFormat::CUBE_M32;
         if (*Layout != ExpectedLayout)
           return None;
