@@ -439,6 +439,30 @@ void LinxV5InstPrinter::printDstRWithArrow(const MCInst *MI, unsigned OpNo,
   O << "\t->" << getRegisterName(Reg);
 }
 
+void LinxV5InstPrinter::printGQMRange(const MCInst *MI, unsigned OpNo,
+                                     const MCSubtargetInfo &STI,
+                                     raw_ostream &O) {
+  unsigned Range = MI->getOperand(OpNo).getImm();
+  assert((Range & 31u) >= 2u && (Range & 31u) <= 23u &&
+         "GQM payload range starts in R2..R23");
+  unsigned FirstIndex = (Range & 31u) - 2u;
+  unsigned Words = (Range & 32u) ? 8u : 2u;
+  unsigned First = LinxV5::R2 + FirstIndex;
+  unsigned Last = LinxV5::R2 + (FirstIndex + Words - 1u) % 22u;
+  O << '[';
+  printRegName(O, First);
+  O << " ~ ";
+  printRegName(O, Last);
+  O << ']';
+}
+
+void LinxV5InstPrinter::printGQMReg5DstArrow(
+    const MCInst *MI, unsigned OpNo, const MCSubtargetInfo &STI,
+    raw_ostream &O) {
+  O << "\t->";
+  printRegName(O, MI->getOperand(OpNo).getReg());
+}
+
 void LinxV5InstPrinter::printGPRPlusImm(const MCInst *MI, unsigned OpNo,
                                            const MCSubtargetInfo &STI,
                                            raw_ostream &O) {

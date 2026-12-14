@@ -111,6 +111,34 @@ static DecodeStatus DecodeMCSrcRegisterClass(MCInst &Inst, uint64_t RegNo,
   return MCDisassembler::Success;
 }
 
+static DecodeStatus DecodeGQMReg5Destination(
+    MCInst &Inst, uint64_t RegNo, uint64_t Address,
+    const MCDisassembler *Decoder) {
+  if (RegNo >= 32)
+    return MCDisassembler::Fail;
+  MCRegister Reg;
+  if (RegNo <= 23)
+    Reg = LinxV5::R0 + RegNo;
+  else if (RegNo <= 27)
+    Reg = LinxV5::TOS1 + RegNo - 24;
+  else if (RegNo <= 29)
+    Reg = LinxV5::UOS1 + RegNo - 28;
+  else
+    Reg = RegNo == 30 ? LinxV5::U : LinxV5::T;
+  Inst.addOperand(MCOperand::createReg(Reg));
+  return MCDisassembler::Success;
+}
+
+static DecodeStatus decodeGQMRange(MCInst &Inst, uint64_t Range,
+                                   uint64_t Address,
+                                   const MCDisassembler *Decoder) {
+  unsigned First = Range & 31u;
+  if (First < 2u || First > 23u)
+    return MCDisassembler::Fail;
+  Inst.addOperand(MCOperand::createImm(Range));
+  return MCDisassembler::Success;
+}
+
 static MCRegister DecodeMCDst(uint64_t RegNo) {
   if (RegNo >= 32)
     return MCRegister::NoRegister;

@@ -85,6 +85,58 @@ def GPRSrc : RegisterOperand<MCSrc> {
   let ParserMatchClass = RegSrcAsmOperand;
 }
 
+def GQMRangeAsmOperand : AsmOperandClass {
+  let Name = "GQMRange";
+  let ParserMethod = "parseGQMRange";
+  let RenderMethod = "addImmOperands";
+}
+
+// Bit 5 selects eight words and bits 4:0 encode the inclusive range start.
+// The parser validates the public endpoints and the printer reconstructs the
+// canonical inclusive end register.
+def GQMRange : Operand<OtherVT> {
+  let ParserMatchClass = GQMRangeAsmOperand;
+  let PrintMethod = "printGQMRange";
+  let DecoderMethod = "decodeGQMRange";
+}
+
+def GQMReg5SourceAsmOperand : AsmOperandClass {
+  let Name = "GQMReg5Source";
+  let ParserMethod = "parseGQMReg5Source";
+  let RenderMethod = "addRegOperands";
+}
+
+def GQMReg5Source : RegisterOperand<MCSrc> {
+  let ParserMatchClass = GQMReg5SourceAsmOperand;
+  let DecoderMethod = "DecodeMCSrcRegisterClass";
+}
+
+def GQMReg5DstArrowAsmOperand : AsmOperandClass {
+  let Name = "GQMReg5DstArrow";
+  let ParserMethod = "parseGQMReg5DstArrow";
+  let RenderMethod = "addRegOperands";
+}
+
+// GQM uses the complete Reg5 namespace for destinations. In particular,
+// encodings 24..29 are architecturally assigned non-writing destinations and
+// therefore cannot use the narrower MCDst register class.
+def GQMReg5DstArrow : RegisterOperand<MCSrc> {
+  let ParserMatchClass = GQMReg5DstArrowAsmOperand;
+  let PrintMethod = "printGQMReg5DstArrow";
+  let DecoderMethod = "DecodeGQMReg5Destination";
+}
+
+def GQMReg5DstAsmOperand : AsmOperandClass {
+  let Name = "GQMReg5Dst";
+  let ParserMethod = "parseGQMReg5Dst";
+  let RenderMethod = "addRegOperands";
+}
+
+def GQMReg5Dst : RegisterOperand<MCSrc> {
+  let ParserMatchClass = GQMReg5DstAsmOperand;
+  let DecoderMethod = "DecodeGQMReg5Destination";
+}
+
 def RegSrcNoR0R1AsmOperand : AsmOperandClass {
   let Name = "GPRSrcNoR0R1";
   let ParserMethod = "parseGPRSrc";
@@ -4763,60 +4815,53 @@ def HL_CCAT  : V5Inst_48_Contat<0b001, "hl.ccat">;
 def HL_CCATW : V5Inst_48_Contat<0b010, "hl.ccatw">;
 }
 
-// The hl.qmt/hl.qpush instruction output register currently only accepts local registers(t/u).
-class V5Inst_48_Queue<bits<4> Mask, bits<3> Opcode, string opcstr>
-    : V5Inst_48_M_A<Opcode, (outs DstRWithArrow:$Dst), (ins GPRSrc:$SrcL, GPRSrc:$SrcR), opcstr> {
-      let Inst{47-45} =0b000;
-      let Inst{44-41} = Mask;
-      let Inst{22-20} = 0b111;
-      let Inst{15-11} = 0b00000;
-      let Inst{10-4} = 0b0000000;
-      let AsmString =  opcstr # "\t$SrcL, $SrcR, $Dst";
-    }
+// PTO-SPEC #464 assigns only the formerly illegal s+r slice of the QMT root.
+// QMT/QPUSH/QPOP have no definitions, so their spellings reject and their
+// machine words disassemble as unknown instructions.
+class V5Inst_48_GQM<bits<6> Top, dag outs, dag ins, string opcstr>
+    : V5Inst_48_base<outs, ins, opcstr, ""> {
+  bits<6> Field41_36;
+  bits<5> SrcL;
+  bits<5> RegDst;
 
-let PE = PET_SYS in {
-def HL_QMT     : V5Inst_48_Queue<0b0000, 0b000, "hl.qmt">;
-def HL_QMT_I   : V5Inst_48_Queue<0b1000, 0b000, "hl.qmt.i">;
-def HL_QMT_S   : V5Inst_48_Queue<0b0100, 0b000, "hl.qmt.s">;
-def HL_QMT_R   : V5Inst_48_Queue<0b0010, 0b000, "hl.qmt.r">;
-def HL_QMT_E   : V5Inst_48_Queue<0b0001, 0b000, "hl.qmt.e">;
-def HL_QMT_IS  : V5Inst_48_Queue<0b1100, 0b000, "hl.qmt.is">;
-def HL_QMT_IR  : V5Inst_48_Queue<0b1010, 0b000, "hl.qmt.ir">;
-def HL_QMT_IE  : V5Inst_48_Queue<0b1001, 0b000, "hl.qmt.ie">;
-def HL_QMT_ES  : V5Inst_48_Queue<0b0101, 0b000, "hl.qmt.es">;
-def HL_QMT_ER  : V5Inst_48_Queue<0b0011, 0b000, "hl.qmt.er">;
-def HL_QMT_IES : V5Inst_48_Queue<0b1101, 0b000, "hl.qmt.ies">;
-def HL_QMT_IER : V5Inst_48_Queue<0b1011, 0b000, "hl.qmt.ier">;
-
-def HL_QPUSH     : V5Inst_48_Queue<0b0000, 0b001, "hl.qpush">;
-def HL_QPUSH_H   : V5Inst_48_Queue<0b0100, 0b001, "hl.qpush.h">;
-def HL_QPUSH_R   : V5Inst_48_Queue<0b0010, 0b001, "hl.qpush.r">;
-def HL_QPUSH_E   : V5Inst_48_Queue<0b0001, 0b001, "hl.qpush.e">;
-def HL_QPUSH_HE  : V5Inst_48_Queue<0b0101, 0b001, "hl.qpush.he">;
-def HL_QPUSH_HR  : V5Inst_48_Queue<0b0110, 0b001, "hl.qpush.hr">;
-def HL_QPUSH_ER  : V5Inst_48_Queue<0b0011, 0b001, "hl.qpush.er">;
-def HL_QPUSH_HER : V5Inst_48_Queue<0b0111, 0b001, "hl.qpush.her">;
+  let Inst{47-42} = Top;
+  let Inst{41-36} = Field41_36;
+  let Inst{35-31} = SrcL;
+  let Inst{30-28} = 0b000;
+  let Inst{27-23} = RegDst;
+  let Inst{22-16} = 0b1111101;
+  let Inst{15-11} = 0b00000;
+  let Inst{10-4} = 0b0000000;
+  let Inst{3-1} = 0b111;
+  let Inst{0} = 0b0;
+  let PE = PET_STD;
+  let hasSideEffects = 1;
 }
 
-class V5Inst_48_Queue_Qpop<bits<2> Mask, string opcstr>
-    : V5Inst_48_M_A<0b010, (outs DstRWithArrow:$Dst, GPRSrc:$Dst1), (ins GPRSrc:$SrcL), opcstr> {
-      bits<5> Dst1;
-
-      let Inst{47-43} = 0b00000;
-      let Inst{40-36} = 0b00000;
-      let Inst{42-41} = Mask;
-      let Inst{22-20} = 0b111;
-      let Inst{15-11} = Dst1;
-      let Inst{10-4} = 0b0000000;
-      let AsmString =  opcstr # "\t$SrcL, $Dst, $Dst1";
-    }
-
-let PE = PET_SYS in {
-def HL_QPOP    : V5Inst_48_Queue_Qpop<0b00, "hl.qpop">;
-def HL_QPOP_R  : V5Inst_48_Queue_Qpop<0b10, "hl.qpop.r">;
-def HL_QPOP_E  : V5Inst_48_Queue_Qpop<0b01, "hl.qpop.e">;
-def HL_QPOP_ER : V5Inst_48_Queue_Qpop<0b11, "hl.qpop.er">;
+class V5Inst_48_GQMStore<string opcstr>
+    : V5Inst_48_GQM<0b000111,
+        (outs GQMReg5DstArrow:$RegDst),
+        (ins GQMReg5Source:$SrcL, GQMRange:$Range), opcstr> {
+  bits<6> Range;
+  let Field41_36 = Range;
+  let AsmString = opcstr # "\t[$SrcL], $Range, $RegDst";
+  let mayStore = 1;
 }
+
+class V5Inst_48_GQMLoad<string opcstr>
+    : V5Inst_48_GQM<0b000011,
+        (outs GQMReg5DstArrow:$RegDst0, GQMReg5Dst:$RegDst1),
+        (ins GQMReg5Source:$SrcL), opcstr> {
+  bits<5> RegDst0;
+  bits<5> RegDst1;
+  let Field41_36 = {0b0, RegDst1};
+  let RegDst = RegDst0;
+  let AsmString = opcstr # "\t[$SrcL], $RegDst0, $RegDst1";
+  let mayLoad = 1;
+}
+
+def HL_GQM_ST : V5Inst_48_GQMStore<"hl.gqm.st">;
+def HL_GQM_LD : V5Inst_48_GQMLoad<"hl.gqm.ld">;
 //===--------------------------------------LinxV5 64bits Scalar inst-----------------------------------------------===
 
 class V5_Long_IMM_64_Base<bits<3> Func, string opstr> :
