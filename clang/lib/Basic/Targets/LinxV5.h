@@ -17,6 +17,8 @@ namespace clang {
 namespace targets {
 
 class LinxV5TargetInfo : public TargetInfo {
+  bool HasCore4Smt2Placement = false;
+
 public:
   LinxV5TargetInfo(const llvm::Triple &Triple, const TargetOptions &)
       : TargetInfo(Triple) {

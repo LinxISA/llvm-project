@@ -479,8 +479,14 @@ void LinxV5RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       TransportCol = 1;
     } else if (Layout != LinxV5Op::ArgFormat::NORM) {
       unsigned ParentRows = Layout == LinxV5Op::ArgFormat::CUBE_M32 ? 32 : 16;
-      if (ValidRow > ParentRows ||
-          uint64_t(ParentRows) * PhysicalCol * TypeBits != RegSize * 8)
+      unsigned StorageRows = Carrier.Core4Placement
+                                 ? alignTo(std::max(ValidRow, 1u), ParentRows)
+                                 : ParentRows;
+      uint64_t StorageBits =
+          uint64_t(StorageRows) * PhysicalCol * TypeBits;
+      unsigned MaxRows = Carrier.Core4Placement ? ParentRows * 4 : ParentRows;
+      if (!Carrier.PEMask || ValidRow > MaxRows ||
+          StorageBits != RegSize * 8)
         report_fatal_error("Tile spill CUBE geometry does not match capacity");
       TransportCol = 1;
     }

@@ -76,6 +76,8 @@ void LinxV5TargetInfo::getTargetDefines(const LangOptions &Opts,
   Builder.defineMacro("__linx_indexed_tlsu_range", "1");
   Builder.defineMacro("__linx_tileop_abi_min__", "1");
   Builder.defineMacro("__linx_tileop_abi_max__", "1");
+  if (HasCore4Smt2Placement)
+    Builder.defineMacro("__linx_core4_smt2__", "1");
   StringRef CodeModel = getTargetOpts().CodeModel;
   if (CodeModel == "default")
     CodeModel = "small";
@@ -119,6 +121,7 @@ bool LinxV5TargetInfo::hasFeature(StringRef Feature) const {
   return llvm::StringSwitch<bool>(Feature)
       .Case("linx64v5", true)
       .Case("m", HasM)
+      .Case("core4-smt2-placement", HasCore4Smt2Placement)
       .Default(false);
 }
 
@@ -128,6 +131,10 @@ bool LinxV5TargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
   for (const auto &Feature : Features) {
     if (Feature == "+m")
       HasM = true;
+    else if (Feature == "+core4-smt2-placement")
+      HasCore4Smt2Placement = true;
+    else if (Feature == "-core4-smt2-placement")
+      HasCore4Smt2Placement = false;
   }
   return true;
 }

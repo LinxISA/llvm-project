@@ -165,6 +165,7 @@ struct TileDescriptor {
   bool HasRuntimeDimensions = false;
   MachineInstr *RuntimeDimensionProducer = nullptr;
   unsigned PEMask = 0b1111;
+  bool Core4Placement = false;
 
   // Existing producer encodings are canonical: retain the predicate basis
   // rather than duplicating a mutable storage-kind flag that can go stale.
@@ -191,7 +192,7 @@ struct TileDescriptor {
            DimensionImms == Other.DimensionImms &&
            HasRuntimeDimensions == Other.HasRuntimeDimensions &&
            RuntimeDimensionProducer == Other.RuntimeDimensionProducer &&
-           PEMask == Other.PEMask;
+           PEMask == Other.PEMask && Core4Placement == Other.Core4Placement;
   }
 };
 

@@ -1509,6 +1509,31 @@ checkedTileDescriptor(LinxV5::TileDescriptor Descriptor,
       Descriptor.Layout == LinxV5Op::ArgFormat::CUBE_M32) {
     unsigned Rows = Descriptor.Layout == LinxV5Op::ArgFormat::CUBE_M16
                         ? 16 : 32;
+    if (Descriptor.Core4Placement) {
+      if (!Descriptor.PEMask || Descriptor.ValidRow > Rows * 4)
+        Reject("Core4 CUBE descriptor exceeds four row bands");
+      unsigned StorageRows =
+          alignTo(std::max(Descriptor.ValidRow, 1u), Rows);
+      if (CapacityBits % (uint64_t(StorageRows) * TypeBits))
+        Reject(
+            Twine("Core4 CUBE descriptor capacity cannot be divided into row bands: rows=") +
+            Twine(Descriptor.ValidRow) +
+            ", dtype=" + Twine(Descriptor.DataType) +
+            ", size=" + Twine(Descriptor.SizeCode) +
+            ", peMask=" + Twine(Descriptor.PEMask));
+      Descriptor.PhysicalCol =
+          CapacityBits / (uint64_t(StorageRows) * TypeBits);
+      if (Descriptor.ValidCol > Descriptor.PhysicalCol)
+        Reject(
+            Twine("Core4 CUBE descriptor valid columns exceed capacity: rows=") +
+            Twine(Descriptor.ValidRow) +
+            ", cols=" + Twine(Descriptor.ValidCol) +
+            ", physical-cols=" + Twine(Descriptor.PhysicalCol) +
+            ", dtype=" + Twine(Descriptor.DataType) +
+            ", size=" + Twine(Descriptor.SizeCode) +
+            ", peMask=" + Twine(Descriptor.PEMask));
+      return Descriptor;
+    }
     if (CapacityBits % (Rows * TypeBits) || Descriptor.ValidRow > Rows ||
         Descriptor.ValidCol > CapacityBits / (Rows * TypeBits))
       Reject(
@@ -1571,7 +1596,8 @@ checkedTileDescriptor(LinxV5::TileDescriptor Descriptor,
 }
 
 LinxV5::TileDescriptor LinxV5::getTileSpillDescriptor(const MachineInstr &MI) {
-  if (MI.getNumExplicitOperands() != 8 && MI.getNumExplicitOperands() != 10 &&
+  if (MI.getNumExplicitOperands() != 8 && MI.getNumExplicitOperands() != 9 &&
+      MI.getNumExplicitOperands() != 10 &&
       MI.getNumExplicitOperands() != 14 &&
       MI.getNumExplicitOperands() != 15)
     report_fatal_error("invalid Tile spill descriptor operands");
@@ -1581,14 +1607,21 @@ LinxV5::TileDescriptor LinxV5::getTileSpillDescriptor(const MachineInstr &MI) {
                    static_cast<unsigned>(MI.getOperand(2).getImm()),
                    static_cast<unsigned>(MI.getOperand(4).getImm()),
                    static_cast<unsigned>(MI.getOperand(7).getImm())};
-  if (MI.getNumExplicitOperands() == 10) {
+  if (MI.getNumExplicitOperands() == 9) {
+    D.Core4Placement = MI.getOperand(8).getImm() == 1;
+  } else if (MI.getNumExplicitOperands() == 10) {
     D.PredicateBasisType = MI.getOperand(8).getImm();
     D.PEMask = MI.getOperand(9).getImm();
   } else if (MI.getNumExplicitOperands() >= 14) {
+    unsigned Marker = MI.getNumExplicitOperands() == 15
+                          ? MI.getOperand(14).getImm()
+                          : 0;
+    bool RuntimeDimensions = Marker & 1;
+    D.Core4Placement = Marker & 2;
     for (unsigned I = 0; I != 3; ++I) {
       Register Reg = MI.getOperand(8 + I * 2).getReg();
       int64_t Imm = MI.getOperand(9 + I * 2).getImm();
-      if (MI.getNumExplicitOperands() == 15) {
+      if (RuntimeDimensions) {
         D.DimensionRegs[I] = Reg;
         D.DimensionImms[I] = Imm;
       } else if (I == 0) {
@@ -1602,7 +1635,7 @@ LinxV5::TileDescriptor LinxV5::getTileSpillDescriptor(const MachineInstr &MI) {
         D.PhysicalCol = Imm;
       }
     }
-    if (MI.getNumExplicitOperands() == 15) {
+    if (RuntimeDimensions) {
       D.HasRuntimeDimensions = true;
       D.RuntimeDimensionProducer = const_cast<MachineInstr *>(&MI);
     }
@@ -1629,11 +1662,14 @@ void LinxV5::addTileSpillDescriptor(MachineInstrBuilder &MI,
     }
     for (unsigned I = 0; I != 3; ++I)
       MI.addReg(Regs[I] == Register() ? LinxV5::R0 : Regs[I]).addImm(Imms[I]);
-    if (D.HasRuntimeDimensions)
-      MI.addImm(1);
+    unsigned Marker = (D.HasRuntimeDimensions ? 1 : 0) |
+                      (D.Core4Placement ? 2 : 0);
+    if (Marker)
+      MI.addImm(Marker);
   } else if (D.getStorageKind() == TileStorageKind::PredicateCell) {
     MI.addImm(D.PredicateBasisType).addImm(D.PEMask);
-  }
+  } else if (D.Core4Placement)
+    MI.addImm(1);
 }
 
 LinxV5::TileDescriptor
@@ -1831,6 +1867,10 @@ static Optional<LinxV5::TileDescriptor> getLogicalTileDescriptor(
     MachineInstr &MI, LinxV5::TileDescriptor Result, Register Left,
     Register Right, DescriptorResolutionContext &Active,
     bool *Absent) {
+  Result.Core4Placement |= MI.getParent()
+                               ->getParent()
+                               ->getSubtarget<LinxV5Subtarget>()
+                               .enableCore4Smt2Placement();
   if (Result.DataType != LinxV5Op::DataType::U8 ||
       (Result.Layout != LinxV5Op::ArgFormat::CUBE_M16 &&
        Result.Layout != LinxV5Op::ArgFormat::CUBE_M32))
@@ -2334,6 +2374,9 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
   LinxV5::TileDescriptor Descriptor{
       *DataType, *Layout, ValidRow, ValidCol, PhysicalCol, *SizeCode};
   Descriptor.PEMask = PEMask;
+  Descriptor.Core4Placement =
+      MI.getParent()->getParent()->getSubtarget<LinxV5Subtarget>()
+          .enableCore4Smt2Placement();
   if (HasRuntimeDimensions) {
     if (PEMask != 0b1111)
       return None;
@@ -2403,6 +2446,9 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
                                    Dimensions.PhysicalColMerge))
     PhysicalCol = 0;
   auto WithDimensions = [&](LinxV5::TileDescriptor Result) {
+    Result.Core4Placement =
+        MI.getParent()->getParent()->getSubtarget<LinxV5Subtarget>()
+            .enableCore4Smt2Placement();
     Result.ValidColReg = Dimensions.ValidColReg;
     Result.ValidRowReg = Dimensions.ValidRowReg;
     Result.PhysicalColReg = Dimensions.PhysicalColReg;
@@ -2701,6 +2747,14 @@ static Optional<LinxV5::TileDescriptor> getInlineAsmTileDescriptor(
 static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
     MachineInstr &MI, Register Reg,
     DescriptorResolutionContext &Active, bool *Absent) {
+  auto CheckDescriptor = [&](LinxV5::TileDescriptor Descriptor,
+                             MachineInstr *Producer = nullptr) {
+    Descriptor.Core4Placement |= MI.getParent()
+                                     ->getParent()
+                                     ->getSubtarget<LinxV5Subtarget>()
+                                     .enableCore4Smt2Placement();
+    return checkedTileDescriptor(Descriptor, Producer);
+  };
   if (MI.getOpcode() == LinxV5::PseudoV5GMOV)
     return resolveTileDescriptor(*MI.getParent(), MI.getIterator(),
                                  MI.getOperand(5).getReg(), Active);
@@ -2711,7 +2765,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
     return resolveTileDescriptor(*MI.getParent(), MI.getIterator(),
                                  MI.getOperand(5).getReg(), Active);
   if (MI.getOpcode() == LinxV5::PseudoLocalTileABISeed)
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
+    return CheckDescriptor(LinxV5::TileDescriptor{
         static_cast<unsigned>(MI.getOperand(5).getImm()),
         static_cast<unsigned>(MI.getOperand(6).getImm()),
         static_cast<unsigned>(MI.getOperand(3).getImm()),
@@ -2752,7 +2806,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
     Result.PhysicalCol =
         Dimension(5, Result.PhysicalColReg, Result.PhysicalColDef,
                   Result.PhysicalColMerge);
-    auto Descriptor = checkedTileDescriptor(Result);
+    auto Descriptor = CheckDescriptor(Result);
     if (Descriptor.Layout == LinxV5Op::ArgFormat::CUBE_M16 ||
         Descriptor.Layout == LinxV5Op::ArgFormat::CUBE_M32) {
       auto Source = resolveTileDescriptor(*MI.getParent(), MI.getIterator(),
@@ -2780,7 +2834,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
           static_cast<unsigned>(MI.getOperand(4).getImm()), 1,
           static_cast<unsigned>(MI.getOperand(7).getImm())};
       Result.PredicateBasisType = MI.getOperand(5).getImm();
-      return checkedTileDescriptor(Result);
+      return CheckDescriptor(Result);
     }
     if (MI.getOperand(1).getReg() != LinxV5::R0 ||
         MI.getOperand(3).getReg() != LinxV5::R0 ||
@@ -2801,7 +2855,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
                    (Rows == 1 || Rows == 16);
     if (!U32Row && !F32Tile)
       return None;
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
+    return CheckDescriptor(LinxV5::TileDescriptor{
         LinxV5Op::DataType::U8, LinxV5Op::ArgFormat::NORM, Rows, Cols,
         PhysicalCols, static_cast<unsigned>(MI.getOperand(7).getImm()), true});
   }
@@ -2825,7 +2879,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
       Descriptor.ValidRow = Descriptor.DimensionImms[1];
       Descriptor.PhysicalCol = Descriptor.DimensionImms[2];
     }
-    return checkedTileDescriptor(Descriptor);
+    return CheckDescriptor(Descriptor);
   }
 
   if (MI.getOpcode() == LinxV5::PseudoMGATHER_MASK_SizeI) {
@@ -2833,7 +2887,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
         MI.getOperand(3).getReg() != LinxV5::R0)
       return None;
     unsigned ValidCol = MI.getOperand(2).getImm();
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
+    return CheckDescriptor(LinxV5::TileDescriptor{
         static_cast<unsigned>(MI.getOperand(5).getImm()),
         static_cast<unsigned>(MI.getOperand(10).getImm()),
         static_cast<unsigned>(MI.getOperand(4).getImm()), ValidCol, ValidCol,
@@ -2847,7 +2901,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
     // TLSU operands carry LB0 (columns) before LB1 (rows), unlike the
     // elementwise arithmetic pseudos below. Omitted LB2 defaults to LB0.
     unsigned ValidCol = MI.getOperand(2).getImm();
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
+    return CheckDescriptor(LinxV5::TileDescriptor{
         static_cast<unsigned>(MI.getOperand(5).getImm()),
         static_cast<unsigned>(MI.getOperand(7).getImm()),
         static_cast<unsigned>(MI.getOperand(4).getImm()), ValidCol, ValidCol,
@@ -2877,7 +2931,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
              Layout != LinxV5Op::ArgFormat::CUBE_M16 &&
              Layout != LinxV5Op::ArgFormat::ND2N8)
       return None;
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
+    return CheckDescriptor(LinxV5::TileDescriptor{
         static_cast<unsigned>(MI.getOperand(7).getImm()), Layout,
         static_cast<unsigned>(MI.getOperand(4).getImm()),
         static_cast<unsigned>(MI.getOperand(2).getImm()),
@@ -2886,7 +2940,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
   }
 
   if (MI.getOpcode() == LinxV5::PseudoTLOADSpillDesc)
-    return checkedTileDescriptor(LinxV5::TileDescriptor{
+    return CheckDescriptor(LinxV5::TileDescriptor{
         static_cast<unsigned>(MI.getOperand(14).getImm()),
         static_cast<unsigned>(MI.getOperand(15).getImm()),
         static_cast<unsigned>(MI.getOperand(12).getImm()),
@@ -2895,7 +2949,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
         static_cast<unsigned>(MI.getOperand(16).getImm())}, &MI);
 
   if (MI.getOpcode() == LinxV5::PseudoTReloadDesc)
-    return checkedTileDescriptor(LinxV5::getTileSpillDescriptor(MI), &MI);
+    return CheckDescriptor(LinxV5::getTileSpillDescriptor(MI), &MI);
 
   switch (MI.getOpcode()) {
   case LinxV5::PseudoTADD_Masked_SizeI:
@@ -2956,7 +3010,7 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
                                         MI.getOperand(9).getReg(), Active,
                                         Absent);
     }
-    return checkedTileDescriptor(Result);
+    return CheckDescriptor(Result);
   }
   default:
     break;

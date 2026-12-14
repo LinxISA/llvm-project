@@ -3923,8 +3923,10 @@ static Optional<LinxRegOp> getTileQueueIdentity(MachineBasicBlock &MBB,
   if (Descriptor) {
     auto Source = LinxV5::tryGetTileRegDescriptor(MBB, MI.getIterator(),
                                                   MI.getOperand(2).getReg());
-    if (Source)
+    if (Source) {
       Descriptor->PredicateBasisType = Source->PredicateBasisType;
+      Descriptor->Core4Placement = Source->Core4Placement;
+    }
   }
   if (!Descriptor) {
     MachineBasicBlock::iterator Position = MI.getIterator();
