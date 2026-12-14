@@ -269,6 +269,10 @@ bool runtimeDimensionsReachCopy(const TileDescriptor &Descriptor,
                                 const TargetRegisterInfo &TRI,
                                 bool RepairLiveness = true);
 
+/// Return true for a block reached only by falling through a standard C
+/// failure routine whose declaration omitted its noreturn marker.
+bool followsKnownNoReturnCall(const MachineBasicBlock &MBB);
+
 bool enableBFIOpt();
 
 unsigned getSIMTDstTypeFromBits(unsigned Bits);

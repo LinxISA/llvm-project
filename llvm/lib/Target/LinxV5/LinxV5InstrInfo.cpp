@@ -1475,7 +1475,16 @@ checkedTileDescriptor(LinxV5::TileDescriptor Descriptor,
       (!Descriptor.ValidCol && !Descriptor.ValidColReg) ||
       (!Descriptor.PhysicalCol && !Descriptor.PhysicalColReg) ||
       Descriptor.SizeCode == 0 || Descriptor.SizeCode > 12)
-    Reject("invalid Local tile descriptor for typed COPY");
+    Reject(Twine("invalid Local tile descriptor for typed COPY: rows=") +
+           Twine(Descriptor.ValidRow) +
+           (Descriptor.ValidRowReg ? "(dynamic)" : "") + ", cols=" +
+           Twine(Descriptor.ValidCol) +
+           (Descriptor.ValidColReg ? "(dynamic)" : "") + ", physicalCols=" +
+           Twine(Descriptor.PhysicalCol) +
+           (Descriptor.PhysicalColReg ? "(dynamic)" : "") + ", dtype=" +
+           Twine(Descriptor.DataType) + ", layout=" +
+           Twine(Descriptor.Layout) + ", size=" +
+           Twine(Descriptor.SizeCode));
 
   uint64_t CapacityBits =
       (uint64_t{1} << (Descriptor.SizeCode + 6)) * 8;
@@ -1562,7 +1571,9 @@ checkedTileDescriptor(LinxV5::TileDescriptor Descriptor,
 }
 
 LinxV5::TileDescriptor LinxV5::getTileSpillDescriptor(const MachineInstr &MI) {
-  if (MI.getNumExplicitOperands() != 8 && MI.getNumExplicitOperands() != 10)
+  if (MI.getNumExplicitOperands() != 8 && MI.getNumExplicitOperands() != 10 &&
+      MI.getNumExplicitOperands() != 14 &&
+      MI.getNumExplicitOperands() != 15)
     report_fatal_error("invalid Tile spill descriptor operands");
   TileDescriptor D{static_cast<unsigned>(MI.getOperand(5).getImm()),
                    static_cast<unsigned>(MI.getOperand(6).getImm()),
@@ -1570,9 +1581,31 @@ LinxV5::TileDescriptor LinxV5::getTileSpillDescriptor(const MachineInstr &MI) {
                    static_cast<unsigned>(MI.getOperand(2).getImm()),
                    static_cast<unsigned>(MI.getOperand(4).getImm()),
                    static_cast<unsigned>(MI.getOperand(7).getImm())};
-  if (MI.getNumExplicitOperands() > 8) {
+  if (MI.getNumExplicitOperands() == 10) {
     D.PredicateBasisType = MI.getOperand(8).getImm();
     D.PEMask = MI.getOperand(9).getImm();
+  } else if (MI.getNumExplicitOperands() >= 14) {
+    for (unsigned I = 0; I != 3; ++I) {
+      Register Reg = MI.getOperand(8 + I * 2).getReg();
+      int64_t Imm = MI.getOperand(9 + I * 2).getImm();
+      if (MI.getNumExplicitOperands() == 15) {
+        D.DimensionRegs[I] = Reg;
+        D.DimensionImms[I] = Imm;
+      } else if (I == 0) {
+        D.ValidColReg = Reg == LinxV5::R0 ? Register() : Reg;
+        D.ValidCol = Imm;
+      } else if (I == 1) {
+        D.ValidRowReg = Reg == LinxV5::R0 ? Register() : Reg;
+        D.ValidRow = Imm;
+      } else {
+        D.PhysicalColReg = Reg == LinxV5::R0 ? Register() : Reg;
+        D.PhysicalCol = Imm;
+      }
+    }
+    if (MI.getNumExplicitOperands() == 15) {
+      D.HasRuntimeDimensions = true;
+      D.RuntimeDimensionProducer = const_cast<MachineInstr *>(&MI);
+    }
   }
   return D;
 }
@@ -1581,8 +1614,26 @@ void LinxV5::addTileSpillDescriptor(MachineInstrBuilder &MI,
                                   const TileDescriptor &D) {
   MI.addImm(D.ValidCol).addImm(D.ValidRow).addImm(D.PhysicalCol)
       .addImm(D.DataType).addImm(D.Layout).addImm(D.SizeCode);
-  if (D.getStorageKind() == TileStorageKind::PredicateCell)
+  bool HasDynamicDimensions =
+      D.HasRuntimeDimensions || D.ValidColReg || D.ValidRowReg ||
+      D.PhysicalColReg;
+  if (HasDynamicDimensions) {
+    if (D.getStorageKind() != TileStorageKind::Numeric)
+      report_fatal_error(
+          "runtime-dimension predicate Tile spilling is unsupported");
+    std::array<Register, 3> Regs = D.DimensionRegs;
+    std::array<int64_t, 3> Imms = D.DimensionImms;
+    if (!D.HasRuntimeDimensions) {
+      Regs = {D.ValidColReg, D.ValidRowReg, D.PhysicalColReg};
+      Imms = {D.ValidCol, D.ValidRow, D.PhysicalCol};
+    }
+    for (unsigned I = 0; I != 3; ++I)
+      MI.addReg(Regs[I] == Register() ? LinxV5::R0 : Regs[I]).addImm(Imms[I]);
+    if (D.HasRuntimeDimensions)
+      MI.addImm(1);
+  } else if (D.getStorageKind() == TileStorageKind::PredicateCell) {
     MI.addImm(D.PredicateBasisType).addImm(D.PEMask);
+  }
 }
 
 LinxV5::TileDescriptor
@@ -2841,10 +2892,10 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
         static_cast<unsigned>(MI.getOperand(12).getImm()),
         static_cast<unsigned>(MI.getOperand(11).getImm()),
         static_cast<unsigned>(MI.getOperand(13).getImm()),
-        static_cast<unsigned>(MI.getOperand(16).getImm())});
+        static_cast<unsigned>(MI.getOperand(16).getImm())}, &MI);
 
   if (MI.getOpcode() == LinxV5::PseudoTReloadDesc)
-    return checkedTileDescriptor(LinxV5::getTileSpillDescriptor(MI));
+    return checkedTileDescriptor(LinxV5::getTileSpillDescriptor(MI), &MI);
 
   switch (MI.getOpcode()) {
   case LinxV5::PseudoTADD_Masked_SizeI:
@@ -2918,6 +2969,28 @@ static Optional<LinxV5::TileDescriptor> getDefinedTileDescriptor(
   return None;
 }
 
+bool LinxV5::followsKnownNoReturnCall(const MachineBasicBlock &MBB) {
+  const MachineBasicBlock *Current = &MBB;
+  SmallPtrSet<const MachineBasicBlock *, 4> Seen;
+  while (Seen.insert(Current).second) {
+    for (const MachineInstr &MI : reverse(*Current)) {
+      if (!MI.isCall())
+        continue;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (!MO.isSymbol())
+          continue;
+        StringRef Name = MO.getSymbolName();
+        return Name == "abort" || Name == "__assert_fail";
+      }
+      return false;
+    }
+    if (Current->pred_size() != 1)
+      return false;
+    Current = *Current->pred_begin();
+  }
+  return false;
+}
+
 static Optional<LinxV5::TileDescriptor> resolveTileDescriptorImpl(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator Before, Register Reg,
     DescriptorResolutionContext &Active, bool *Absent) {
@@ -2950,6 +3023,12 @@ static Optional<LinxV5::TileDescriptor> resolveTileDescriptorImpl(
 
   Optional<LinxV5::TileDescriptor> Joined;
   for (MachineBasicBlock *Pred : MBB.predecessors()) {
+    // Some C library declarations in freestanding TileOP headers omit the
+    // noreturn attribute. The generated CFG then contains a synthetic return
+    // edge after the standard non-returning failure routines. That edge is
+    // unreachable and must not contribute a stale Tile descriptor to a join.
+    if (LinxV5::followsKnownNoReturnCall(*Pred))
+      continue;
     bool IncomingAbsent = false;
     Optional<LinxV5::TileDescriptor> Incoming =
         resolveTileDescriptor(*Pred, Pred->end(), Reg, Active, &IncomingAbsent);

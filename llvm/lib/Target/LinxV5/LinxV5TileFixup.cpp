@@ -123,6 +123,26 @@ bool LinxV5TileFixup::AnnotateTileSpillDescriptors(MachineFunction &MF) {
   DenseSet<int> SpillFIs;
   bool Changed = false;
 
+  // Some freestanding TileOP headers declare the standard failure routines
+  // without noreturn. Their synthetic return paths cannot execute and must
+  // not retain spill traffic or publish stale Tile descriptors.
+  SmallVector<MachineBasicBlock *, 4> NoReturnPath;
+  for (MachineBasicBlock &MBB : MF)
+    if (LinxV5::followsKnownNoReturnCall(MBB))
+      NoReturnPath.push_back(&MBB);
+  for (MachineBasicBlock *MBB : NoReturnPath) {
+    for (auto It = MBB->begin(); It != MBB->end();) {
+      MachineInstr &MI = *It++;
+      if (MI.getOpcode() == LinxV5::PseudoTSpill ||
+          MI.getOpcode() == LinxV5::PseudoTReload || MI.isBranch()) {
+        MI.eraseFromParent();
+        Changed = true;
+      }
+    }
+    while (!MBB->succ_empty())
+      MBB->removeSuccessor(*MBB->succ_begin());
+  }
+
   auto CapacityBytes = [](const LinxV5::TileDescriptor &D) -> uint64_t {
     if (D.getStorageKind() == LinxV5::TileStorageKind::PredicateCell) {
       auto Carrier = LinxV5::getPredicateSpillCarrier(D);
