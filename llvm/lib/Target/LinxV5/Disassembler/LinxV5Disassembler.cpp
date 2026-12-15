@@ -749,6 +749,11 @@ static DecodeStatus decodeOneLinxV5Instruction(MCInst &MI, uint64_t &Size,
       }
       Size = 4;
       Insn = support::endian::read32le(Bytes.data());
+      if ((Insn & 0xe0fff) == 0xc0043 && ((Insn >> 12) & 7) >= 4 &&
+          ((Insn >> 12) & 7) <= 6 &&
+          (((Insn >> 20) & 31) > 23 || ((Insn >> 25) & 31) > 23 ||
+           (((Insn >> 12) & 7) != 6 && ((Insn >> 30) & 1))))
+        return MCDisassembler::Fail;
       // PTO-ISA 0.58.4 ADR-0098 range modifiers: reject words that hit the
       // B.SUBVIEW/B.ASSEMBLE match but carry an illegal cross-field
       // combination, before the table decoder can print them. Size stays 4
