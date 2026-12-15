@@ -189,7 +189,10 @@ static bool rewriteInlineAsmDim(StringRef Input, unsigned AsmOperand,
 
   Output = Input.str();
   size_t Length = Prefix.size() + 1;
-  if (Value == 1 && (Slot != '0' || bundleHeadMayOmitLB0(Input))) {
+  // B.VIEW uses presence to distinguish a one-element extent from an
+  // inferred extent. An initial destination also needs an explicit pitch.
+  if (Value == 1 && !Input.contains_insensitive("B.VIEW") &&
+      (Slot != '0' || bundleHeadMayOmitLB0(Input))) {
     size_t End = Output.find('\n', Pos + Length);
     Output.erase(Pos,
                  End == std::string::npos ? std::string::npos : End - Pos + 1);
@@ -206,6 +209,8 @@ static bool omitDefaultInlineAsmDims(MachineInstr &MI, MachineFunction &MF) {
     return false;
 
   std::string Asm = MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  if (StringRef(Asm).contains_insensitive("B.VIEW"))
+    return false;
   bool Changed = false;
   unsigned AsmOperand = 0;
   for (unsigned I = InlineAsm::MIOp_FirstOperand, E = MI.getNumOperands();
