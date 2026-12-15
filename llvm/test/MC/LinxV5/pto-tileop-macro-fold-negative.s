@@ -38,11 +38,12 @@ B.IOS mask=1111, ->S0<128B>
 B.IOR [a0, a1], []
 C.BSTART.STD
 
-# Omitted LB2 now has the architecture default one and folds canonically.
+# TCVT is source-shaped, so physical Col remains explicit in LB2.
 BSTART.TEPL TCVT, FP32
 B.DATR FP16, byte0, Null, RNONE, nosat
 C.B.DIMI 1, ->lb0
 C.B.DIMI 64, ->lb1
+C.B.DIMI 1, ->lb2
 B.IOT T#1.reuse, mask=1111, last, ->T<128B>
 C.BSTART.STD
 

@@ -3667,12 +3667,13 @@ OperandMatchResultTy LinxV5AsmParser::parseBArgFormat(OperandVector &Operands) {
     getParser().Error(S, "weight layout selectors are legal only on TLOAD");
     return MatchOperand_ParseFail;
   }
-  // Unassigned layout codes reject before effects. The assigned set is
-  // {0,1,3,4,6,8,9,10,11,17,18,20,21..29,30,31} (PTO-FIELD-BLOCK-DATR
-  // legality); 2,5,7,12..16,19 are reserved. A pseudo expansion never
+  // Unassigned layout codes reject before effects. Direct Local layout codes
+  // 29 and 31 are reserved as well: Local CUBE M is derived from physical
+  // geometry rather than carried by B.DATR. A pseudo expansion never
   // reaches an unassigned code, so the diagnostic is safe here.
   if (Format == 2 || Format == 5 || Format == 7 ||
-      (Format >= 12 && Format <= 16) || Format == 19) {
+      (Format >= 12 && Format <= 16) || Format == 19 || Format == 29 ||
+      Format == 31) {
     getParser().Error(S, "unassigned layout code");
     return MatchOperand_ParseFail;
   }
@@ -4565,7 +4566,8 @@ bool LinxV5AsmParser::validateInstruction(MCInst &Inst, OperandVector &Operands,
         (CurLayoutDirection != 2 || Inst.getOperand(1).getImm() != 1))
       return true;
     if (Layout == 2 || Layout == 5 || Layout == 7 ||
-        (Layout >= 12 && Layout <= 16) || Layout == 19)
+        (Layout >= 12 && Layout <= 16) || Layout == 19 || Layout == 29 ||
+        Layout == 31)
       return true; // unassigned layout code
     if (LinxV5Op::isWeightLayout(Layout) && CurLayoutDirection != 1)
       return true; // weight layout outside TLOAD

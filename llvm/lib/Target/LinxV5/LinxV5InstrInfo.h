@@ -220,6 +220,7 @@ Optional<LocalTileABIInfo> getLocalTileABIInfo(const Function &F);
 
 SingleAsm parseSingleAsm(MachineInstr *MI);
 SingleAsm parseSingleAsm(MachineInstr *MI, StringRef Text);
+unsigned getOmittableInlineAsmValidDimensions(MachineInstr &MI);
 MachineOperand *parseAsmOperand(MachineInstr *MI, StringRef &Text,
                                 char *Modifier = nullptr);
 

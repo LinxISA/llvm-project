@@ -1,0 +1,66 @@
+# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-expand-pseudo -o - %s | FileCheck %s
+
+# CHECK-LABEL: name: full_shape
+# CHECK: INLINEASM &"BSTART.TEPL TADD, U32\0AB.IOT
+# CHECK-NOT: ->lb
+--- |
+  define void @full_shape() { ret void }
+  define void @row_tail() { ret void }
+  define void @full_m16() { ret void }
+  define void @multi_bundle() { ret void }
+  define void @duplicate_write() { ret void }
+...
+---
+name: full_shape
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $tile_u1 = PseudoTCI_EW_SizeI $r0, 32, $r0, 1, 25, 29, 1, $r0, $r0
+    $tile_u2 = PseudoTCI_EW_SizeI $r0, 32, $r0, 1, 25, 29, 1, $r0, $r0
+    INLINEASM &"BSTART.TEPL TADD, U32\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.DIM zero, 1, ->lb2\0AB.IOT $1, $2, mask=1111, last, ->$0<${3:Z}>\0A", 9, 720906, def $tile_t1, 720905, $tile_u1, 720905, $tile_u2, 13, 1
+    PseudoRET
+...
+---
+# CHECK-LABEL: name: row_tail
+# CHECK: INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DIM zero, 1, ->lb1\0AB.IOT
+# CHECK-NOT: ->lb0
+# CHECK-NOT: ->lb2
+name: row_tail
+tracksRegLiveness: true
+body: |
+  bb.0:
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 1, ->lb1\0AB.DIM zero, 1, ->lb2\0AB.IOT mask=1111, last, ->$0<${1:Z}>\0A", 9, 720906, def $tile_t1, 13, 1
+    PseudoRET
+...
+---
+# CHECK-LABEL: name: full_m16
+# CHECK: INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DIM zero, 2, ->lb2\0AB.IOT
+# CHECK-NOT: ->lb0
+# CHECK-NOT: ->lb1
+name: full_m16
+tracksRegLiveness: true
+body: |
+  bb.0:
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DIM zero, 2, ->lb0\0AB.DIM zero, 16, ->lb1\0AB.DIM zero, 2, ->lb2\0AB.IOT mask=1111, last, ->$0<${1:Z}>\0A", 9, 720906, def $tile_t1, 13, 1
+    PseudoRET
+...
+---
+# CHECK-LABEL: name: multi_bundle
+# CHECK: INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.DIM zero, 1, ->lb2
+name: multi_bundle
+tracksRegLiveness: true
+body: |
+  bb.0:
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.DIM zero, 1, ->lb2\0AB.IOT mask=1111, last, ->$0<${1:Z}>\0ABSTART.STD\0A", 9, 720906, def $tile_t1, 13, 1
+    PseudoRET
+...
+---
+# CHECK-LABEL: name: duplicate_write
+# CHECK: INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.DIM zero, 1, ->lb2
+name: duplicate_write
+tracksRegLiveness: true
+body: |
+  bb.0:
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.DIM zero, 1, ->lb2\0AB.IOT mask=1111, last, ->$0<${1:Z}>\0A", 9, 720906, def $tile_t1, 13, 1
+    PseudoRET
+...

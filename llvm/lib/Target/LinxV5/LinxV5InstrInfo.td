@@ -2270,18 +2270,13 @@ def : InstAlias<"B.DATR $DataLayout, $SrcType, $PadValue, $CmpMode, $RMode", (BD
 // Zeros{2}) rejects. These aliases expose PadValue as an operand so
 // callers can spell `B.DATR <type>, <byteid>, Zero, <rmode>, <sat>`.
 def : InstAlias<"B.DATR\t$srctype, $ByteId, $PadValue, $RMode, $sat", (BDATR 0, 0, BstartDataType:$srctype, PadValue:$PadValue, 0, RMode:$RMode, Sat:$sat, ByteID:$ByteId), 2>;
-// PTO-ISA #291 direct-Local CUBE layouts: elementwise B.DATR selects the
-// operand layout with codes 29 (CUBE_M32) / 31 (CUBE_M16). Inline asm cannot
-// use the $DataLayout$canon-leading spellings (the Canon .normal suffix does
-// not lex in the inline-asm parse context), so provide hard-coded aliases
-// without the suffix for the two CUBE codes; the disassembler still prints
-// the canonical CUBE_M32.normal/CUBE_M16.normal forms.
+// The two-operand form is retained for assigned memory/Shared layout
+// selectors. Direct Local codes 29/31 are rejected by the parser because
+// Local CUBE M is derived from physical geometry.
 def : InstAlias<"B.DATR $DataLayout, $PadValue", (BDATR BArgFormat:$DataLayout, 0, 31, PadValue:$PadValue, 0, 0, 0, 0), 2>;
 def : InstAlias<"B.DATR\t$srctype, $PadValue, $RMode, $sat", (BDATR 0, 0, BstartDataType:$srctype, PadValue:$PadValue, 0, RMode:$RMode, Sat:$sat, 0), 2>;
-// Issue #100 (CUBE-layout TCVT): TCVT's datr_contract allows Layout next to
-// DataType and RMode, and a CUBE_M16/M32 source must keep its layout while
-// the same B.DATR selects the destination dtype and rounding mode —
-// consecutive B.DATRs do not merge attributes. Expose the missing
+// TCVT's datr_contract allows assigned conversion Layout next to DataType and
+// RMode. Expose the missing
 // {Layout, SrcType, PadValue} and {Layout, SrcType, PadValue, RMode} combos
 // in both the canonical .normal-suffixed and bare spellings; CmpMode, Sat
 // and ByteId stay at their zero defaults.

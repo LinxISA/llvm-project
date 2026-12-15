@@ -4,6 +4,7 @@
 #define LLVM_LIB_TARGET_LINXV5_MCTARGETDESC_LINXV5TILEMACROCATALOG_H
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include <cstdint>
 
 namespace llvm {
@@ -36,6 +37,21 @@ findTileMacroOperationForSpelling(StringRef Spelling) {
     }
   }
   return nullptr;
+}
+
+// These operations write an ordinary Local rectangle. Source-shaped
+// reductions, matrix dimensions and typed conversions have separate rules.
+inline bool hasOrdinaryTileOutputGeometry(StringRef Mnemonic) {
+  return StringSwitch<bool>(Mnemonic)
+      .Cases("TABS", "TADD", "TADDS", "TAND", "TANDS", true)
+      .Cases("TDIV", "TDIVS", "TEXP", "TEXPANDS", "TEXPDIF", true)
+      .Case("TFMA", true)
+      .Cases("TLOG", "TMAX", "TMAXS", "TMIN", "TMINS", true)
+      .Cases("TMUL", "TMULS", "TNEG", "TNOT", "TOR", "TORS", true)
+      .Cases("TRECIP", "TRELU", "TREM", "TREMS", "TRSQRT", true)
+      .Cases("TSEL", "TSELS", "TSHL", "TSHLS", "TSHR", true)
+      .Cases("TSHRS", "TSQRT", "TSUB", "TSUBS", "TXOR", "TXORS", true)
+      .Default(false);
 }
 
 inline StringRef getTileMacroGPRLabel(const TileMacroBindingDesc &Binding) {

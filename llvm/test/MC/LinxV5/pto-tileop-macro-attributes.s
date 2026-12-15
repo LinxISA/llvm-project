@@ -19,11 +19,11 @@ TLOAD <ValidK=16, ValidN=8, TotalK=32, FP16, OHWI2NK>, [a0, a1, a2], ->S0<128B>
 # CHECK: TLOAD{{ +}}<
 # CHECK-SAME: OHWI2NK
 
-# Direct CUBE layout uses encoded ValidRow; destination size is capacity only.
-TEXPANDS <Row=16, Col=8, U8, CUBE_M16>, a2, ->T<2KB>
-# CHECK: TEXPANDS{{ +}}<Row=16, Col=8, U8, CUBE_M16>
+# Explicit M16 metadata must agree with the physical destination capacity.
+TEXPANDS <Row=16, Col=8, U8, CUBE_M16>, a2, ->T<128B>
+# CHECK: TEXPANDS{{ +}}<Row=16, Col=8, U8>
 # CHECK-SAME: a2
-# CHECK-SAME: ->T<2KB>
+# CHECK-SAME: ->T<128B>
 
 TMATMUL <M=2, N=3, K=4, FP32, FP16, RNE, sat, PreMode=2, PostMode=3, RowMax, GroupMax, RowMaxInit, PE0_1>, T#1, T#2, T#3, T#1, T#2, ->T<128B>, ->U<128B>, ->M<128B>
 # CHECK: TMATMUL{{ +}}<

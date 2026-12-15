@@ -18,6 +18,10 @@ B.DATR 12, Zero
 B.DATR 19, Zero
 # CHECK: [[@LINE+1]]:1: error: Match Instruction Invalid!
 B.DATR 21, Zero
+# CHECK: [[@LINE+1]]:1: error: Match Instruction Invalid!
+B.DATR 29, Zero
+# CHECK: [[@LINE+1]]:1: error: Match Instruction Invalid!
+B.DATR 31, Zero
 
 BSTART.TEPL 64, FP32
 # CHECK: [[@LINE+1]]:1: error: Match Instruction Invalid!
@@ -33,5 +37,4 @@ B.DATR 24, Zero
 B.DATR 10, Zero
 B.DATR 11, Zero
 B.DATR 21, Zero
-B.DATR 29, Zero
 B.DATR 0, Zero

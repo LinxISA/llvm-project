@@ -206,7 +206,7 @@ TLOAD <Row=32, Col=1, FP32>, [base=a0, stride=a1], ->T<128B>
 TLOAD <Row=32, Col=1, FP32>, [base=a0, stride=a1], ->S0<128B>
 # FORM: fold=1 canonical=1 spelling=TLOAD operation=TLOAD
 # CHECK: TLOAD{{ +}}<
-TLOAD <Row=1, Col=32, FP32, ND2M32>, [base=a0, stride=a1], ->T<128B>
+TLOAD <Row=32, Col=1, FP32, ND2M32>, [base=a0, stride=a1], ->T<128B>
 # FORM: fold=1 canonical=1 spelling=TLOAD operation=TLOAD
 # CHECK: TLOAD{{ +}}<
 TLOAD <ValidK=16, ValidN=8, TotalK=32, FP32, OHWI2NK>, [base=a0, shape=a1, start=a2], ->S1<128B>
@@ -432,5 +432,7 @@ TXOR <Row=32, Col=1, FP32>, T#1, T#1, ->T<128B>
 # FORM: fold=1 canonical=1 spelling=TXORS operation=TXORS
 # CHECK: TXORS{{ +}}<
 TXORS <Row=32, Col=1, FP32>, T#1, a2, ->T<128B>
-# PHYSICAL: BSTART
-# PHYSICAL-NOT: C.B.DIMI 1,
+# A complete M32 TADD derives Row=32 and Col=1 from its 128-byte FP32
+# destination, so BSTART is followed directly by the operand command.
+# PHYSICAL: BSTART.TEPL TADD, FP32
+# PHYSICAL-NEXT: B.IOT
