@@ -3297,6 +3297,11 @@ def TileRegWithArrowAsmOperand : AsmOperandClass {
   let ParserMethod = "parseTileRegWithArrow";
   let RenderMethod = "addRegOperands";
 }
+def TilePadDstAsmOperand : AsmOperandClass {
+  let Name = "TilePadDst";
+  let ParserMethod = "parseTilePadDst";
+  let RenderMethod = "addRegOperands";
+}
 
 def GPRWithBracketAsmOperand : AsmOperandClass {
   let Name = "GPRWithBracket";
@@ -3350,6 +3355,10 @@ def ACC_TILE_SRC : RegisterOperand<TILE_SRC_MMA> {
 def TILE_DstWithArrow : RegisterOperand<TILE_DST> {
   let ParserMatchClass = TileRegWithArrowAsmOperand;
   let PrintMethod = "printTileDstReg";
+}
+def TILE_PAD_Dst : RegisterOperand<TILE_DST> {
+  let ParserMatchClass = TilePadDstAsmOperand;
+  let PrintMethod = "printTilePadDst";
 }
 
 def PRED_TILE_DstWithArrow : RegisterOperand<PRED_TILE_DST> {
@@ -3533,6 +3542,18 @@ def B_IOT_NoSrc_Dst: B_IOT_Base<0b110, (outs TILE_DstWithArrow:$DstTile),
   let Format = InstFormat_STACK_SIZE;
   // v5: TileSize prints as a destination suffix "<8KB>" rather than "TSize=N".
   let AsmString = "B.IOT" # "\t${PE_MASK}${Last}, $DstTile$TSize";
+}
+// TMOV queue padding.  SizeCode zero advances one Local relative hand without
+// allocating storage.  Every other zero-size destination spelling remains
+// illegal; bundle legality restricts this record to BSTART.TMOV DTYPE_NONE.
+def B_IOT_PAD: B_IOT_Base<0b110, (outs TILE_PAD_Dst:$DstTile), (ins)> {
+  let SrcTile0 = 0;
+  let SrcTile1 = 0;
+  let PE_MASK = 0;
+  let TSize = 0;
+  let Last = 1;
+  let Format = InstFormat_STACK_SIZE;
+  let AsmString = "B.IOT\t$DstTile";
 }
 def : InstAlias<"B.IOT\t$PE_MASK, $TSize, $DstTile",
     (B_IOT_NoSrc_Dst TILE_DstWithArrow:$DstTile, PE_MASK_Op:$PE_MASK,
@@ -3729,6 +3750,12 @@ def PseudoV5SharedS2L : Pseudo<(outs TILE_DstWithArrow:$DstTile),
          SharedSrcRegOp:$SharedSrc, PE_MASK_Op:$PE_MASK,
          TSize_Op:$TSize), []>;
 }
+
+// A dead definition tracks the hand through relative-offset rewriting.
+// The mask controls PE guards only. It is never encoded in B.IOT PAD.
+let isCodeGenOnly = 1 in
+def PseudoTileQueuePad : PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),
+                                       (ins PE_MASK_Op:$PE_MASK)>;
 
 let isHeaderOnly = 1, isCodeGenOnly = 1 in
 def PseudoEmptyTile : PseudoTEPLImpl<(outs TILE_DstWithArrow:$DstTile),

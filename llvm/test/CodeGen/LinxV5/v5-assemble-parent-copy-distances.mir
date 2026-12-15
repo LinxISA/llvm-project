@@ -4,13 +4,13 @@
 # RUN: not --crash llc -mtriple=linx64v5 -run-pass=linxv5-treg-to-offset %t/replaced.mir -o /dev/null 2>&1 | FileCheck %s --check-prefix=BAD
 # RUN: llc -mtriple=linx64v5 -run-pass=linxv5-treg-to-offset %t/reuse.mir -o - | FileCheck %s --check-prefix=REUSE
 # Ordinary COPY before LAST is emitted as requested by the ISA staging policy.
-# It publishes another allocation. A compiler filler copies the descriptor
+# It publishes another allocation. A compiler PAD advances the hand
 # without replacing INIT; LAST still names that original allocation at T#2.
 # COPY-LABEL: name: copy_before_last
 # COPY: $tile_n = PseudoTCOPYDesc 2, $tile_tos1
 # COPY: B.ASSEMBLE{{.*}}$tile_tos1
 # EDGE-LABEL: name: edge_copy_before_last
-# EDGE: dead $tile_t = PseudoTCOPYDesc 2, $tile_tos1{{.*}}, 1, 32, 2, 17, 29
+# EDGE: dead $tile_t = PseudoTileQueuePad 15
 # EDGE: B.ASSEMBLE{{.*}}$tile_tos2
 # EDGE: $tile_n = PseudoTCOPYDesc 2, $tile_tos2
 # REUSE-LABEL: name: repeated_init_loop

@@ -76,6 +76,8 @@ public:
                     const MCSubtargetInfo &STI,raw_ostream &O);
   void printTileDstReg(const MCInst *MI, unsigned OpNo,
                     const MCSubtargetInfo &STI,raw_ostream &O);
+  void printTilePadDst(const MCInst *MI, unsigned OpNo,
+                    const MCSubtargetInfo &STI, raw_ostream &O);
   void printGPRWithBracket(const MCInst *MI, unsigned OpNo,
                     const MCSubtargetInfo &STI,raw_ostream &O);
   void printTileSizeWithBracket(const MCInst *MI, unsigned OpNo,

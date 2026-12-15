@@ -202,6 +202,7 @@ class LinxV5AsmParser : public MCTargetAsmParser {
   OperandMatchResultTy parseLoopBDstRWithArrow(OperandVector &Operands);
   OperandMatchResultTy parseTileReg(OperandVector &Operands);
   OperandMatchResultTy parseTileRegWithArrow(OperandVector &Operands);
+  OperandMatchResultTy parseTilePadDst(OperandVector &Operands);
   // v5: parse the Shared architectural ID for the B.IOS binder.
   OperandMatchResultTy parseSharedTID(OperandVector &Operands);
   // PTO v0.58 reissue: parse "->S17" destination Shared ID (B.IOS).
@@ -286,6 +287,8 @@ public:
   // 24..26).
   unsigned CurLayoutDirection = 0;
   unsigned PendingLayoutDirection = 0;
+  bool MayBindTilePad = false;
+  bool TilePadBound = false;
 
   LinxV5AsmParser(const MCSubtargetInfo &STI, MCAsmParser &Parser,
                   const MCInstrInfo &MII, const MCTargetOptions &Options)
@@ -547,6 +550,7 @@ public:
            LinxV5MCRegisterClasses[LinxV5::TILE_DSTRegClassID].contains(
                getReg());
   }
+  bool isTilePadDst() const { return isTileRegWithArrow(); }
 
   bool isTileDstNoArrow() const {
     return isReg() &&
@@ -1444,6 +1448,7 @@ bool LinxV5AsmParser::MatchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
                                               uint64_t &ErrorInfo,
                                               bool MatchingInlineAsm) {
   if (PendingTileMacro) {
+    MayBindTilePad = TilePadBound = false;
     if (PendingScalarScope >= 0)
       return Error(IDLoc, "shareability suffix requires a covered Scalar load/store or atomic instruction");
     return emitTileMacroLine(IDLoc, Out);
@@ -2594,6 +2599,45 @@ LinxV5AsmParser::parseTileRegWithArrow(OperandVector &Operands) {
   Operands.push_back(LinxV5Operand::createReg(RegNo, S, E));
   getLexer().Lex();  // consume '->'
   getParser().Lex(); // Eat identifier token.
+  return MatchOperand_Success;
+}
+
+OperandMatchResultTy
+LinxV5AsmParser::parseTilePadDst(OperandVector &Operands) {
+  StringRef Str = getLexer().getTok().getString();
+  if (!Str.equals_insensitive("last"))
+    return MatchOperand_NoMatch;
+  SMLoc S = getLoc();
+  getLexer().Lex(); // consume last
+  if (!getLexer().getTok().is(AsmToken::Comma))
+    return MatchOperand_ParseFail;
+  getLexer().Lex(); // consume comma
+  Str = getLexer().getTok().getString();
+  if (Str != "->")
+    return MatchOperand_ParseFail;
+  if (!getLexer().peekTok().is(AsmToken::Identifier))
+    return MatchOperand_ParseFail;
+  Str = getLexer().peekTok().getIdentifier();
+  MCRegister RegNo;
+  matchTileRegisterNameHelper(RegNo, Str);
+  if (RegNo == LinxV5::NoRegister)
+    return MatchOperand_NoMatch;
+  getLexer().Lex(); // consume '->'
+  getParser().Lex(); // consume hand
+  if (getLexer().getTok().getString() != "<")
+    return MatchOperand_NoMatch;
+  getLexer().Lex(); // consume '<'
+  if (!getLexer().getTok().is(AsmToken::Integer) ||
+      getLexer().getTok().getIntVal() != 0 ||
+      !getLexer().peekTok().getString().equals_insensitive("B"))
+    return MatchOperand_ParseFail;
+  getLexer().Lex(); // consume zero
+  getLexer().Lex(); // consume B
+  if (getLexer().getTok().getString() != ">")
+    return MatchOperand_ParseFail;
+  SMLoc E = SMLoc::getFromPointer(getLoc().getPointer());
+  getLexer().Lex(); // consume '>'
+  Operands.push_back(LinxV5Operand::createReg(RegNo, S, E));
   return MatchOperand_Success;
 }
 
@@ -4507,6 +4551,20 @@ bool LinxV5AsmParser::maybeValidateInlineAsm(MCInst &Inst, SMLoc IDLoc) {
 // TODO: Add legality check for instruction.
 bool LinxV5AsmParser::validateInstruction(MCInst &Inst, OperandVector &Operands,
                                           SMLoc IDLoc) {
+  // The zero-capacity binding is the sole command of a source-free TMOV.
+  // Source-only B.IOT encodings also have zero size and remain ordinary I/O.
+  const bool Pad = Inst.getOpcode() == LinxV5::B_IOT_PAD;
+  if (Pad && !MayBindTilePad)
+    return true;
+  const auto Flags = MII.get(Inst.getOpcode()).TSFlags;
+  if (TilePadBound && !isBSTOP(Inst) &&
+      (!LinxV5II::isBSTART(Flags) || LinxV5II::isBlockModifier(Flags)))
+    return true;
+  TilePadBound = Pad;
+  MayBindTilePad = (Inst.getOpcode() == LinxV5::BSTART_TMOV ||
+                   (Inst.getOpcode() == LinxV5::BSTART_TMA &&
+                    Inst.getOperand(1).getImm() == LinxV5Op::TileOPTMA::TMOV)) &&
+                   Inst.getOperand(0).getImm() == LinxV5Op::DataType::EMPTY_DataType;
   switch (Inst.getOpcode()) {
   case LinxV5::PRF:
   case LinxV5::PRF_SW:
