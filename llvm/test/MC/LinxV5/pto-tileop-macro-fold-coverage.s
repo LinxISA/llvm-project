@@ -74,7 +74,7 @@ BSTOP
 
 # The code generator compacts offset + PredicateCell + destination into one
 # two-source-destination B.IOT. Macro folding must consume all three schema roles.
-BSTART.TLSU MGATHER.MASK, U64
+BSTART.TLSU MGATHER, U64
 B.DATR CUBE_M32.normal, Zero
 C.B.DIMI 4, ->lb0
 C.B.DIMI 32, ->lb1

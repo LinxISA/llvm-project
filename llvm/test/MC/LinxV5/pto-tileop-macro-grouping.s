@@ -39,7 +39,7 @@ B.IOT u#1, t#1, mask=1111, last
 # CHECK: MSCATTER{{ +}}<Encoding=E1,
 
 # mgather-mask-case-0573-original
-BSTART.MGATHER.MASK	FP16
+BSTART.MGATHER	FP16
 B.DATR	NORM.normal, Null
 C.B.DIMI	16, 	->lb0
 C.B.DIMI	16, 	->lb1

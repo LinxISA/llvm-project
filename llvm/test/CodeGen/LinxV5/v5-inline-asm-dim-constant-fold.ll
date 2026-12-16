@@ -37,3 +37,16 @@ define void @inline_asm_required_lb0_one() {
   call void asm sideeffect "BSTART.TEPL TCMP, S32\0AB.DIM $0, 0, ->lb0\0A", "r"(i64 1)
   ret void
 }
+
+; A logical View distinguishes a one-element extent from an inferred axis.
+; LB2 is required on initial Dst even for a one-column parent.
+; CHECK-LABEL: <explicit_view_dimensions>:
+; CHECK: BSTART.TMOV
+; CHECK-NEXT: C.B.DIMI{{.*}}1,{{.*}}->lb0
+; CHECK-NEXT: C.B.DIMI{{.*}}1,{{.*}}->lb1
+; CHECK-NEXT: C.B.DIMI{{.*}}1,{{.*}}->lb2
+; CHECK-NEXT: B.VIEW{{.*}}Dst, [:, :], INIT, LAST
+define void @explicit_view_dimensions() {
+  call void asm sideeffect "BSTART.TMOV DTYPE_NONE\0AB.DIM zero, ${0:c}, ->lb0\0AB.DIM $1, 0, ->lb1\0AB.DIM zero, ${2:c}, ->lb2\0AB.VIEW Dst, [:, :], INIT, LAST\0A", "i,r,i"(i32 1, i64 1, i32 1)
+  ret void
+}

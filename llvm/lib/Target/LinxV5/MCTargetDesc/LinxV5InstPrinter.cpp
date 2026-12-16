@@ -104,6 +104,29 @@ static Optional<unsigned> getCubeTileOp(const MCInst &MI) {
 void LinxV5InstPrinter::printInst(const MCInst *MI, uint64_t Address,
                                   StringRef Annot, const MCSubtargetInfo &STI,
                                   raw_ostream &O) {
+  if (MI->getOpcode() == LinxV5::B_VIEW_SRC0 ||
+      MI->getOpcode() == LinxV5::B_VIEW_SRC1 ||
+      MI->getOpcode() == LinxV5::B_VIEW_DST) {
+    bool Dest = MI->getOpcode() == LinxV5::B_VIEW_DST;
+    O << "\tB.VIEW\t" << (Dest ? "Dst" :
+        MI->getOpcode() == LinxV5::B_VIEW_SRC0 ? "Src0" : "Src1") << ", [";
+    for (unsigned A = 0; A < 2; ++A) {
+      bool Expand = MI->getOperand(A + 2).getImm();
+      if (A)
+        O << ", ";
+      if (!Expand || MI->getOperand(A).getReg() != LinxV5::R0)
+        printRegName(O, MI->getOperand(A).getReg());
+      if (Expand)
+        O << ':';
+    }
+    O << ']';
+    if (MI->getOperand(4).getImm())
+      O << (Dest ? ", INIT" : ".T");
+    if (Dest && MI->getOperand(5).getImm())
+      O << ", LAST";
+    printAnnotation(O, Annot);
+    return;
+  }
   // PTO-ISA #236 union tracking: BSTART.CUBE Matrix functions reinterpret
   // the following B.DATR PadValueOrByteId[1:0] as CCTRL. The disassembler
   // feeds instructions sequentially through this printer, so remember
@@ -1061,12 +1084,6 @@ void LinxV5InstPrinter::printTileOPTMA(const MCInst *MI, unsigned OpNo,
     break;
   case LinxV5Op::TileOPTMA::MSCATTER:
     O << "MSCATTER";
-    break;
-  case LinxV5Op::TileOPTMA::MGATHER_MASK:
-    O << "MGATHER.MASK";
-    break;
-  case LinxV5Op::TileOPTMA::MSCATTER_MASK:
-    O << "MSCATTER.MASK";
     break;
   // PTO v0.58 TLSU GM atom/reduction functions.
   case LinxV5Op::TileOPTMA::MGATHER_CAS:

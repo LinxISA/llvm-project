@@ -1606,10 +1606,6 @@ def BSTART_MGATHER : Tile_DataType_FixedOp<0b00010, 4, ".MGATHER",
                                             (ins BstartDataType:$DataType)>;
 def BSTART_MSCATTER : Tile_DataType_FixedOp<0b00010, 5, ".MSCATTER",
                                              (ins BstartDataType:$DataType)>;
-def BSTART_MGATHER_MASK : Tile_DataType_FixedOp<0b00010, 6, ".MGATHER.MASK",
-                                                 (ins BstartDataType:$DataType)>;
-def BSTART_MSCATTER_MASK : Tile_DataType_FixedOp<0b00010, 7, ".MSCATTER.MASK",
-                                                  (ins BstartDataType:$DataType)>;
 def BSTART_MGATHER_CAS : Tile_DataType_FixedOp<0b00010, 8, ".MGATHER.CAS",
                                                (ins BstartDataType:$DataType)>;
 def BSTART_MGATHER_EXCH : Tile_DataType_FixedOp<0b00010, 9, ".MGATHER.EXCH",
@@ -1807,6 +1803,38 @@ def BDATR_EXEC_MASK : BlockModifierBase {
   let Inst{0} = 0b1;
   let AsmString = "B.DATR\t$DataLayout$canon, $SrcType, $PadValue, $ByteId, $CmpMode, $RMode, $sat, $PredInv, $Zero";
 }
+
+// Two-dimensional Tile views. The two origin registers always refer to
+// the parent, including for a transposed source. The parser and printer
+// spell the expansion bits as colons and the source flag as .T.
+class BView<bits<3> Role, string Name> : BlockModifierBase {
+  field bits<32> SoftFail = 0;
+  field bits<32> Inst;
+  let Size = 4;
+  let OutOperandList = (outs);
+  let InOperandList = (ins GPRSrc:$RegI, GPRSrc:$RegJ, uimm1:$R, uimm1:$C,
+                           uimm1:$First, uimm1:$Last);
+  bits<5> RegI;
+  bits<5> RegJ;
+  bit R;
+  bit C;
+  bit First;
+  bit Last;
+  let Inst{31} = First;
+  let Inst{30} = Last;
+  let Inst{29-25} = RegJ;
+  let Inst{24-20} = RegI;
+  let Inst{19-17} = 0b110;
+  let Inst{16} = R;
+  let Inst{15} = C;
+  let Inst{14-12} = Role;
+  let Inst{11-7} = 0;
+  let Inst{6-0} = 0x43;
+  let AsmString = "B.VIEW\t" # Name # ", $RegI, $RegJ, $R, $C, $First, $Last";
+}
+def B_VIEW_SRC0 : BView<0b100, "Src0">;
+def B_VIEW_SRC1 : BView<0b101, "Src1">;
+def B_VIEW_DST  : BView<0b110, "Dst">;
 
 // B.SUBVIEW / B.ASSEMBLE: PTO-ISA 0.58.4 range modifiers (ADR-0098,
 // pto-spec 564ac2d). Both are 32-bit block commands that attach to the

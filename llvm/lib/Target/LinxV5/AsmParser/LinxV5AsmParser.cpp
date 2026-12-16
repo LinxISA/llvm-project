@@ -126,6 +126,7 @@ class LinxV5AsmParser : public MCTargetAsmParser {
                         SMLoc NameLoc, OperandVector &Operands) override;
 
   bool parseFPATRNamedOperands(OperandVector &Operands);
+  bool parseLogicalView(OperandVector &Operands);
 
   bool ParseDirective(AsmToken DirectiveID) override;
 
@@ -3010,6 +3011,10 @@ OperandMatchResultTy LinxV5AsmParser::parseTileOPTMA(OperandVector &Operands) {
 
   if (getLexer().getTok().is(AsmToken::Integer)) {
     unsigned long long Val = getLexer().getTok().getIntVal();
+    if (Val == 6 || Val == 7) {
+      Error(S, "reserved TLSU function; bind the mask as an extra B.IOT source");
+      return MatchOperand_ParseFail;
+    }
     getParser().Lex();
     const MCExpr *Res = MCConstantExpr::create(Val, getContext());
     Operands.push_back(LinxV5Operand::createImm(Res, S, E));
@@ -3047,8 +3052,6 @@ OperandMatchResultTy LinxV5AsmParser::parseTileOPTMA(OperandVector &Operands) {
                .Case("tprefetch", TileOPTMA::TPREFETCH)
                .Case("mgather", TileOPTMA::MGATHER)
                .Case("mscatter", TileOPTMA::MSCATTER)
-               .Case("mgather.mask", TileOPTMA::MGATHER_MASK)
-               .Case("mscatter.mask", TileOPTMA::MSCATTER_MASK)
                // PTO v0.58 TLSU GM atom/reduction functions.
                .Case("mgather.cas", TileOPTMA::MGATHER_CAS)
                .Case("mgather.exch", TileOPTMA::MGATHER_EXCH)
@@ -4254,6 +4257,64 @@ bool LinxV5AsmParser::parseFPATRNamedOperands(OperandVector &Operands) {
   return false;
 }
 
+// B.VIEW Src0, [a0:, a1:].T   /   B.VIEW Dst, [:, a1], INIT, LAST
+bool LinxV5AsmParser::parseLogicalView(OperandVector &Operands) {
+  auto &Lex = getLexer();
+  auto take = [&](AsmToken::TokenKind K) {
+    if (!Lex.is(K))
+      return false;
+    Lex.Lex();
+    return true;
+  };
+  const SMLoc Loc = getLoc();
+  StringRef Role = Lex.getTok().getString();
+  bool Dest = Role.equals_insensitive("Dst");
+  if (!Dest && !Role.equals_insensitive("Src0") && !Role.equals_insensitive("Src1"))
+    return Error(Loc, "expected Src0, Src1 or Dst");
+  Operands.push_back(LinxV5Operand::createToken(
+      Dest ? "Dst" : Role.equals_insensitive("Src0") ? "Src0" : "Src1", Loc));
+  Lex.Lex();
+  if (!take(AsmToken::Comma) || !take(AsmToken::LBrac))
+    return Error(getLoc(), "expected a bracketed B.VIEW region");
+  bool Expand[2] = {};
+  for (unsigned Axis = 0; Axis < 2; ++Axis) {
+    SMLoc AxisLoc = getLoc();
+    MCRegister Reg = LinxV5::R0;
+    if (!Lex.is(AsmToken::Colon)) {
+      if (!Lex.is(AsmToken::Identifier) ||
+          !matchRegisterNameHelper(Reg, Lex.getTok().getString()) ||
+          Reg < LinxV5::R0 || Reg > LinxV5::R23)
+        return Error(AxisLoc, "B.VIEW requires an absolute GPR or ':'");
+      Lex.Lex();
+    }
+    Operands.push_back(LinxV5Operand::createReg(Reg, AxisLoc, AxisLoc));
+    Expand[Axis] = take(AsmToken::Colon);
+    if (!take(Axis ? AsmToken::RBrac : AsmToken::Comma))
+      return Error(getLoc(), "expected two B.VIEW axes");
+  }
+  bool First = false, Last = false;
+  if (!Dest && Lex.getTok().getString().equals_insensitive(".T")) {
+    Lex.Lex();
+    First = true;
+  }
+  while (Dest && take(AsmToken::Comma)) {
+    StringRef Flag = Lex.getTok().getString();
+    if (Flag.equals_insensitive("INIT") && !First)
+      First = true;
+    else if (Flag.equals_insensitive("LAST") && !Last)
+      Last = true;
+    else
+      return Error(getLoc(), "expected a distinct INIT or LAST");
+    Lex.Lex();
+  }
+  if (!take(AsmToken::EndOfStatement))
+    return Error(getLoc(), "invalid B.VIEW modifier");
+  for (bool Bit : {Expand[0], Expand[1], First, Last})
+    Operands.push_back(LinxV5Operand::createImm(
+        MCConstantExpr::create(Bit, getContext()), Loc, Loc));
+  return false;
+}
+
 bool LinxV5AsmParser::ParseInstruction(ParseInstructionInfo &Info,
                                        StringRef Name, SMLoc NameLoc,
                                        OperandVector &Operands) {
@@ -4346,6 +4407,9 @@ bool LinxV5AsmParser::ParseInstruction(ParseInstructionInfo &Info,
 
   // First operand is token for instruction
   Operands.push_back(LinxV5Operand::createToken(Name, NameLoc));
+
+  if (Name.equals_insensitive("B.VIEW"))
+    return parseLogicalView(Operands);
 
   if (Name.equals_insensitive("B.FPATR") &&
       getLexer().is(AsmToken::Identifier) &&
@@ -4456,8 +4520,6 @@ static bool isTileBSTART(const MCInst &Inst, uint64_t TSFlags) {
   case LinxV5::BSTART_TPREFETCH:
   case LinxV5::BSTART_MGATHER:
   case LinxV5::BSTART_MSCATTER:
-  case LinxV5::BSTART_MGATHER_MASK:
-  case LinxV5::BSTART_MSCATTER_MASK:
   case LinxV5::BSTART_MGATHER_CAS:
   case LinxV5::BSTART_MGATHER_EXCH:
   case LinxV5::BSTART_MGATHER_MAX:

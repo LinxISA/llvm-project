@@ -292,9 +292,20 @@ bool LinxV5SharedRegAlloc::runOnMachineFunction(MachineFunction &MF) {
     return LHS->beginIndex() < RHS->beginIndex();
   });
 
-  SmallVector<SmallVector<LiveInterval *, 4>, 64> Assigned(64);
+  // The logical-view profile uses S0 for an absent source. All handles
+  // reaching a view, including earlier definitions and PHIs, must therefore
+  // use the same S1..S31 namespace for the entire function.
+  const bool UsesViews = llvm::any_of(MF, [](const MachineBasicBlock &MBB) {
+    return llvm::any_of(MBB, [](const MachineInstr &MI) {
+      return MI.isInlineAsm() &&
+             StringRef(MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName())
+                 .contains_insensitive("B.VIEW");
+    });
+  });
+  const unsigned FirstShared = UsesViews ? 1 : 0;
+  SmallVector<SmallVector<LiveInterval *, 4>, 64> Assigned(UsesViews ? 32 : 64);
   for (LiveInterval *LI : SharedIntervals) {
-    unsigned SharedIndex = 0;
+    unsigned SharedIndex = FirstShared;
     for (; SharedIndex < Assigned.size(); ++SharedIndex) {
       if (llvm::none_of(Assigned[SharedIndex],
                         [LI](const LiveInterval *Other) {
@@ -305,7 +316,8 @@ bool LinxV5SharedRegAlloc::runOnMachineFunction(MachineFunction &MF) {
 
     if (SharedIndex == Assigned.size())
       report_fatal_error(
-          "LinxV5 Shared register allocation exhausted S0..S63");
+          UsesViews ? "LinxV5 Shared register allocation exhausted S1..S31"
+                    : "LinxV5 Shared register allocation exhausted S0..S63");
 
     MCPhysReg PhysReg = LinxV5::Shared_ABSRegClass.getRegister(SharedIndex);
     VRM.assignVirt2Phys(LI->reg(), PhysReg);
@@ -316,7 +328,7 @@ bool LinxV5SharedRegAlloc::runOnMachineFunction(MachineFunction &MF) {
     Register Empty = Entry.first;
     Register Init = EmptyToInit.lookup(Empty);
     if (!Init)
-      VRM.assignVirt2Phys(Empty, LinxV5::Shared_ABSRegClass.getRegister(0));
+      VRM.assignVirt2Phys(Empty, LinxV5::Shared_ABSRegClass.getRegister(FirstShared));
     else if (VRM.getPhys(Init))
       VRM.assignVirt2Phys(Empty, VRM.getPhys(Init));
     else

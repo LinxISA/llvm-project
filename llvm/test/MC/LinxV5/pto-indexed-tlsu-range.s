@@ -76,7 +76,9 @@ MSCATTER_DEC <Encoding=E3, Col=1, U32, CUBE_M32>, [base=a0, min=zero, max=a2], T
 MSCATTER_INC <Encoding=E2, Col=1, U32>, [base=a0, min=zero, max=a2], T#1, T#1
 # CHECK: MSCATTER_INC{{ +}}<{{.*}}Encoding=E3
 MSCATTER_INC <Encoding=E3, Col=1, U32, CUBE_M32>, [base=a0, min=zero, max=a2], T#1, T#1, [a3]
-# CHECK: MSCATTER_MASK{{ +}}<{{.*}}Encoding=E2
+# The masked range macro and ordinary scatter with a third IOT source
+# have identical bits. Print the ordinary spelling and retain the source.
+# CHECK: MSCATTER{{ +}}<{{.*}}Encoding=E8{{.*}}T#1, T#1, U#1
 MSCATTER_MASK <Encoding=E2, Col=1, U32>, [base=a0, min=zero, max=a2], T#1, T#1, U#1
 # CHECK: MSCATTER_MASK{{ +}}<{{.*}}Encoding=E3
 MSCATTER_MASK <Encoding=E3, Col=1, U32, CUBE_M32>, [base=a0, min=zero, max=a2], T#1, T#1, U#1, [a3]
