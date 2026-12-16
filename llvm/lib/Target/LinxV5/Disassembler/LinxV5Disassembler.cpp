@@ -850,6 +850,8 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
     HeaderKind = TileMacroHeaderKind::TLSU;
     DataType = Header.getOperand(0).getImm();
     Selector = Header.getOperand(1).getImm();
+    if (Selector == 6 || Selector == 7)
+      return false;
   } else if (Header.getOpcode() == LinxV5::BSTART_TIMG2COL &&
              Header.getNumOperands() == 1) {
     HeaderKind = TileMacroHeaderKind::TLSU;
@@ -1712,31 +1714,46 @@ static bool tryDecodeTileMacro(MCInst &MI, uint64_t &Size,
   const TileMacroFormDesc *MatchedForm = nullptr;
   unsigned FormIndex = 0;
   bool UsedAdjacentIOTCompaction = false;
-  // Prefer an explicit Encoding alternative with the exact physical grouping,
-  // then the default form's exact grouping. An emitted matrix alternative can
-  // share a grouping with the generic default form but names its transport
-  // roles explicitly. Only try legacy adjacent-role compaction when neither
-  // exact interpretation applies. Ambiguity within a priority remains an error.
-  for (unsigned Pass = 0; Pass != 3; ++Pass) {
-    const bool AllowAdjacentIOTCompaction = Pass == 2;
-    MatchedForm = nullptr;
-    for (unsigned I = 0; I != Operation->NumForms; ++I) {
-      unsigned CandidateIndex = Operation->FirstForm + I;
-      const auto &Candidate = TileMacroForms[CandidateIndex];
-      if ((Pass == 0 && !Candidate.Encoding) ||
-          (Pass == 1 && Candidate.Encoding))
-        continue;
-      if (NonCanonicalBoundary ||
-          !matchesForm(Candidate, AllowAdjacentIOTCompaction))
-        continue;
-      if (MatchedForm)
-        return false;
-      MatchedForm = &TileMacroForms[CandidateIndex];
-      FormIndex = CandidateIndex;
-    }
-    if (MatchedForm) {
-      UsedAdjacentIOTCompaction = AllowAdjacentIOTCompaction;
+  // The pinned catalog describes both the base operand plan and a legacy
+  // *_MASK alias. Try the base spelling first, then the additional-input
+  // plan. Both expand to the same physical header.
+  const TileMacroOperationDesc *WithMask = nullptr;
+  if (HeaderKind == TileMacroHeaderKind::TLSU) {
+    if (Selector == LinxV5Op::MGATHER)
+      WithMask = findTileMacroOperation("MGATHER_MASK");
+    else if (Selector == LinxV5Op::MSCATTER)
+      WithMask = findTileMacroOperation("MSCATTER_MASK");
+  }
+  for (const auto *Plan : {Operation, WithMask}) {
+    if (!Plan || MatchedForm)
       break;
+    Operation = Plan;
+    // Prefer an explicit Encoding alternative with the exact physical grouping,
+    // then the default form's exact grouping. An emitted matrix alternative can
+    // share a grouping with the generic default form but names its transport
+    // roles explicitly. Only try legacy adjacent-role compaction when neither
+    // exact interpretation applies. Ambiguity within a priority remains an error.
+    for (unsigned Pass = 0; Pass != 3; ++Pass) {
+      const bool AllowAdjacentIOTCompaction = Pass == 2;
+      MatchedForm = nullptr;
+      for (unsigned I = 0; I != Operation->NumForms; ++I) {
+        unsigned CandidateIndex = Operation->FirstForm + I;
+        const auto &Candidate = TileMacroForms[CandidateIndex];
+        if ((Pass == 0 && !Candidate.Encoding) ||
+            (Pass == 1 && Candidate.Encoding))
+          continue;
+        if (NonCanonicalBoundary ||
+            !matchesForm(Candidate, AllowAdjacentIOTCompaction))
+          continue;
+        if (MatchedForm)
+          return false;
+        MatchedForm = &TileMacroForms[CandidateIndex];
+        FormIndex = CandidateIndex;
+      }
+      if (MatchedForm) {
+        UsedAdjacentIOTCompaction = AllowAdjacentIOTCompaction;
+        break;
+      }
     }
   }
   if (!MatchedForm)

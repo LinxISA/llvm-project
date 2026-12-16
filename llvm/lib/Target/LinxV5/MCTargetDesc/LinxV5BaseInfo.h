@@ -549,8 +549,7 @@ enum TileOPTMA {
   TPREFETCH = 3,
   MGATHER = 4,
   MSCATTER = 5,
-  MGATHER_MASK = 6,
-  MSCATTER_MASK = 7,
+  // 6 and 7 are reserved. An extra B.IOT input selects masking.
   // PTO v0.58 TLSU Function assignments. Shared movement uses TMOV=2;
   // Function 13 is reserved in the TLSU selector space. GMOV has its own
   // BSTART.GMOV encoding and is not a TileOPTMA selector.

@@ -3011,6 +3011,10 @@ OperandMatchResultTy LinxV5AsmParser::parseTileOPTMA(OperandVector &Operands) {
 
   if (getLexer().getTok().is(AsmToken::Integer)) {
     unsigned long long Val = getLexer().getTok().getIntVal();
+    if (Val == 6 || Val == 7) {
+      Error(S, "reserved TLSU function; bind the mask as an extra B.IOT source");
+      return MatchOperand_ParseFail;
+    }
     getParser().Lex();
     const MCExpr *Res = MCConstantExpr::create(Val, getContext());
     Operands.push_back(LinxV5Operand::createImm(Res, S, E));
@@ -3048,8 +3052,6 @@ OperandMatchResultTy LinxV5AsmParser::parseTileOPTMA(OperandVector &Operands) {
                .Case("tprefetch", TileOPTMA::TPREFETCH)
                .Case("mgather", TileOPTMA::MGATHER)
                .Case("mscatter", TileOPTMA::MSCATTER)
-               .Case("mgather.mask", TileOPTMA::MGATHER_MASK)
-               .Case("mscatter.mask", TileOPTMA::MSCATTER_MASK)
                // PTO v0.58 TLSU GM atom/reduction functions.
                .Case("mgather.cas", TileOPTMA::MGATHER_CAS)
                .Case("mgather.exch", TileOPTMA::MGATHER_EXCH)
@@ -4518,8 +4520,6 @@ static bool isTileBSTART(const MCInst &Inst, uint64_t TSFlags) {
   case LinxV5::BSTART_TPREFETCH:
   case LinxV5::BSTART_MGATHER:
   case LinxV5::BSTART_MSCATTER:
-  case LinxV5::BSTART_MGATHER_MASK:
-  case LinxV5::BSTART_MSCATTER_MASK:
   case LinxV5::BSTART_MGATHER_CAS:
   case LinxV5::BSTART_MGATHER_EXCH:
   case LinxV5::BSTART_MGATHER_MAX:

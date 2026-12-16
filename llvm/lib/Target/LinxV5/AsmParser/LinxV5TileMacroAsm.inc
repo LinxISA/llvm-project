@@ -1093,11 +1093,19 @@ bool LinxV5AsmParser::emitTileMacroLine(SMLoc IDLoc, MCStreamer &Out) {
                             .addImm(P.HeaderType)
                             .addImm(Operation.Selector));
     break;
-  case TileMacroHeaderKind::TLSU:
+  case TileMacroHeaderKind::TLSU: {
+    // The pinned macro catalog also describes the historical *_MASK
+    // spellings. Only their operand plans survive in this profile.
+    unsigned Selector = Operation.Selector;
+    if (StringRef(Operation.Mnemonic) == "MGATHER_MASK")
+      Selector = LinxV5Op::TileOPTMA::MGATHER;
+    else if (StringRef(Operation.Mnemonic) == "MSCATTER_MASK")
+      Selector = LinxV5Op::TileOPTMA::MSCATTER;
     emitToStreamer(Out, MCInstBuilder(LinxV5::BSTART_TMA)
                             .addImm(P.HeaderType)
-                            .addImm(Operation.Selector));
+                            .addImm(Selector));
     break;
+  }
   case TileMacroHeaderKind::CUBE:
     emitToStreamer(Out, MCInstBuilder(LinxV5::BSTART_CUBE)
                             .addImm(P.HeaderType)

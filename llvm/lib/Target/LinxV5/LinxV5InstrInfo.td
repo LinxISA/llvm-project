@@ -1606,10 +1606,6 @@ def BSTART_MGATHER : Tile_DataType_FixedOp<0b00010, 4, ".MGATHER",
                                             (ins BstartDataType:$DataType)>;
 def BSTART_MSCATTER : Tile_DataType_FixedOp<0b00010, 5, ".MSCATTER",
                                              (ins BstartDataType:$DataType)>;
-def BSTART_MGATHER_MASK : Tile_DataType_FixedOp<0b00010, 6, ".MGATHER.MASK",
-                                                 (ins BstartDataType:$DataType)>;
-def BSTART_MSCATTER_MASK : Tile_DataType_FixedOp<0b00010, 7, ".MSCATTER.MASK",
-                                                  (ins BstartDataType:$DataType)>;
 def BSTART_MGATHER_CAS : Tile_DataType_FixedOp<0b00010, 8, ".MGATHER.CAS",
                                                (ins BstartDataType:$DataType)>;
 def BSTART_MGATHER_EXCH : Tile_DataType_FixedOp<0b00010, 9, ".MGATHER.EXCH",
