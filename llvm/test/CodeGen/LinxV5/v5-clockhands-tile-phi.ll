@@ -23,8 +23,7 @@ target triple = "linx64v5"
 ; CHECK: PseudoVCall_PAR_RegListIn_0d1u_StackI_noDsrc_noDst @copyout{{.*}}%[[TILE]]
 ;
 ; This fixture intentionally stops at clockhands. The legacy vcall payload has
-; no Tile descriptor and therefore is not a valid full-lowering input; typed
-; PHI lowering is covered separately by tile-copy-descriptor-phi.ll.
+; no Tile descriptor and therefore is not a valid full-lowering input.
 
 define void @tile_phi(ptr %lhs, ptr %rhs, ptr %out, i1 %cond) {
 entry:
