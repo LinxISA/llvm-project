@@ -236,8 +236,8 @@ static bool isMatrixInlineAsm(StringRef Text) {
 // Select the active arm before counting destinations or mathematical sources.
 // This deliberately accepts only constant operands and simple comparisons;
 // unknown assembler expressions cannot prove a descriptor.
-static Optional<std::string> getActiveMatrixInlineAsm(MachineInstr &MI,
-                                                      StringRef Text) {
+Optional<std::string> LinxV5::getActiveTileInlineAsm(MachineInstr &MI,
+                                                     StringRef Text) {
   auto Constant = [&](StringRef Field) -> Optional<int64_t> {
     Field = Field.trim();
     if (Field.consume_front("${")) {
@@ -364,7 +364,7 @@ LinxV5::SingleAsm LinxV5::parseSingleAsm(MachineInstr *MI) {
   const char *AsmStr = MI->getOperand(NumDefs).getSymbolName();
   Optional<std::string> ActiveText;
   if (isMatrixInlineAsm(AsmStr)) {
-    ActiveText = getActiveMatrixInlineAsm(*MI, AsmStr);
+    ActiveText = getActiveTileInlineAsm(*MI, AsmStr);
     if (!ActiveText)
       return {};
     AsmStr = ActiveText->c_str();
@@ -2000,7 +2000,7 @@ getLegacyInlineAsmTileDescriptor(MachineInstr &MI, Register Reg,
   StringRef Text = MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
   Optional<std::string> ActiveText;
   if (isMatrixInlineAsm(Text)) {
-    ActiveText = getActiveMatrixInlineAsm(MI, Text);
+    ActiveText = LinxV5::getActiveTileInlineAsm(MI, Text);
     if (!ActiveText)
       return None;
     Text = *ActiveText;

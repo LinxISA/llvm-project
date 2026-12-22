@@ -218,6 +218,8 @@ unsigned getTileDataTypeBits(unsigned DataType);
 /// the attribute returns None.
 Optional<LocalTileABIInfo> getLocalTileABIInfo(const Function &F);
 
+/// Select the active lines of an inline-asm template with constant conditions.
+Optional<std::string> getActiveTileInlineAsm(MachineInstr &MI, StringRef Text);
 SingleAsm parseSingleAsm(MachineInstr *MI);
 SingleAsm parseSingleAsm(MachineInstr *MI, StringRef Text);
 MachineOperand *parseAsmOperand(MachineInstr *MI, StringRef &Text,
