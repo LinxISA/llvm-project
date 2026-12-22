@@ -1,0 +1,112 @@
+# RUN: llc -mtriple=linx64v5 -run-pass=linxv5-treg-to-offset %s -o - | FileCheck %s
+
+# The result of a single bundle is a fresh generation, even when register
+# allocation chose the same name as an input. B.IOR binds only a scalar.
+# CHECK-LABEL: name: in_place
+# CHECK: B.IOR [$2], []{{.*}} killed $tile_tos1,
+# CHECK: B.IOT $0, mask=1111, last{{.*}} killed $tile_tos1
+
+# The check is across hands: copying T to U retains the payload until
+# the final read of either name.
+# CHECK-LABEL: name: live_alias
+# CHECK: PseudoTCOPYDesc 1, $tile_tos1_ru,
+# CHECK: B.IOT $0, mask=1111, last{{.*}} $tile_tos1_ru
+# CHECK: B.IOT $0, mask=1111, last{{.*}} killed $tile_uos1
+
+# Overwriting U ends the alias range. A later read of the new U must
+# not extend the lifetime of T.
+# CHECK-LABEL: name: replaced_alias
+# CHECK: PseudoTCOPYDesc 1, $tile_tos1_ru,
+# CHECK: B.IOT $0, mask=1111, last{{.*}} killed $tile_tos1
+# CHECK: B.IOT $0, mask=1111, last{{.*}} killed $tile_uos1
+
+# CHECK-LABEL: name: bundle_metadata
+# CHECK: BSTART.CUBE{{.*}}B.FPATR{{.*}}B.SUBVIEW{{.*}} killed $tile_tos1
+
+# CHECK-LABEL: name: partial_and_duplicate
+# CHECK: B.IOT $0, $0, mask=1111, last{{.*}} $tile_tos1_ru
+# CHECK: B.IOT $0, $0, mask=1111, last{{.*}} $tile_tos1_ru
+# CHECK: B.IOT $0, mask=0001, last{{.*}} $tile_tos1_ru
+
+# An unknown template can hide another reader or an alias.
+# CHECK-LABEL: name: opaque
+# CHECK: B.IOT $0, mask=1111, last{{.*}} $tile_tos1_ru
+# CHECK: opaque.tile.consumer $0{{.*}} $tile_tos1_ru
+
+--- |
+  define void @in_place() { ret void }
+  define void @live_alias() { ret void }
+  define void @replaced_alias() { ret void }
+  define void @bundle_metadata() { ret void }
+  define void @partial_and_duplicate() { ret void }
+  define void @opaque() { ret void }
+...
+---
+name: in_place
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r2
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DATR CUBE_M32, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOT mask=1111, last, ->$0<128B>\0AB.IOR [zero], []", 9, 786442, def $tile_t1
+    INLINEASM &"BSTART.TEPL TADDS, U32\0AB.DATR CUBE_M32, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOT $1, mask=1111, last, ->$0<128B>\0AB.IOR [$2], []", 9, 786442, def $tile_t1, 786441, $tile_t1, 9, $r2
+    INLINEASM &"B.IOT $0, mask=1111, last", 1, 786441, $tile_t1
+    PseudoRET
+...
+---
+name: live_alias
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DATR CUBE_M32, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOT mask=1111, last, ->$0<128B>\0AB.IOR [zero], []", 9, 786442, def $tile_t1
+    $tile_u1 = PseudoTCOPYDesc 1, $tile_t1, 1, 32, 1, 25, 29
+    PseudoBR %bb.1
+
+  bb.1:
+    liveins: $tile_t1, $tile_u1
+    INLINEASM &"B.IOT $0, mask=1111, last", 1, 786441, $tile_t1
+    INLINEASM &"B.IOT $0, mask=1111, last", 1, 786441, $tile_u1
+    PseudoRET
+...
+---
+name: replaced_alias
+tracksRegLiveness: true
+body: |
+  bb.0:
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DATR CUBE_M32, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOT mask=1111, last, ->$0<128B>\0AB.IOR [zero], []", 9, 786442, def $tile_t1
+    $tile_u1 = PseudoTCOPYDesc 1, $tile_t1, 1, 32, 1, 25, 29
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DATR CUBE_M32, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOT mask=1111, last, ->$0<128B>\0AB.IOR [zero], []", 9, 786442, def $tile_u1
+    INLINEASM &"B.IOT $0, mask=1111, last", 1, 786441, $tile_t1
+    INLINEASM &"B.IOT $0, mask=1111, last", 1, 786441, $tile_u1
+    PseudoRET
+...
+---
+name: bundle_metadata
+tracksRegLiveness: true
+body: |
+  bb.0:
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DATR CUBE_M32, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOT mask=1111, last, ->$0<128B>\0AB.IOR [zero], []", 9, 786442, def $tile_t1
+    INLINEASM &"BSTART.CUBE TMATMUL, FP32\0AB.FPATR 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\0AB.IOT $0, mask=1111, last\0AB.SUBVIEW 0, zero, 0, 1", 1, 786441, $tile_t1
+    PseudoRET
+...
+---
+name: partial_and_duplicate
+tracksRegLiveness: true
+body: |
+  bb.0:
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DATR CUBE_M32, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOT mask=1111, last, ->$0<128B>\0AB.IOR [zero], []", 9, 786442, def $tile_t1
+    INLINEASM &"B.IOT $0, $0, mask=1111, last", 1, 786441, $tile_t1
+    INLINEASM &"B.IOT $0.reuse, $0, mask=1111, last", 1, 786441, $tile_t1
+    INLINEASM &"B.IOT $0, mask=0001, last", 1, 786441, $tile_t1
+    PseudoRET
+...
+---
+name: opaque
+tracksRegLiveness: true
+body: |
+  bb.0:
+    INLINEASM &"BSTART.TEPL TEXPANDS, U32\0AB.DATR CUBE_M32, Null\0AB.DIM zero, 1, ->lb0\0AB.DIM zero, 32, ->lb1\0AB.IOT mask=1111, last, ->$0<128B>\0AB.IOR [zero], []", 9, 786442, def $tile_t1
+    INLINEASM &"B.IOT $0, mask=1111, last", 1, 786441, $tile_t1
+    INLINEASM &"opaque.tile.consumer $0", 1, 786441, $tile_t1
+    PseudoRET
+...

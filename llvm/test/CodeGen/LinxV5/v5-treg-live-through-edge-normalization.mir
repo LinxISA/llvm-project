@@ -88,7 +88,7 @@
 # UNIFORM-NOT: PseudoEmptyTile
 # RUNTIME-LABEL: name: live_through_runtime
 # RUNTIME: INLINEASM {{.*}} def $tile_u
-# RUNTIME: INLINEASM {{.*}}B.IOT $4, $4,{{.*}} def $tile_t, {{.*}} $tile_uos1
+# RUNTIME: INLINEASM {{.*}}B.IOT $4, $4,{{.*}} def $tile_t, {{.*}} $tile_uos1_ru
 # MISMATCH: conflicting Local tile descriptors at COPY/PHI control-flow join
 # BAD: Local tile synchronization conflict use has no unique reaching native distance
 # OPEN: B.ASSEMBLE ParentRef requires one reaching INIT allocation at a uniform in-window native distance

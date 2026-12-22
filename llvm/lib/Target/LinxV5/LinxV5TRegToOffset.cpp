@@ -17,6 +17,7 @@
 #include "LinxV5TargetMachine.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
@@ -160,6 +161,8 @@ private:
   DenseMap<const MachineOperand *, unsigned> QueueCopyUseDistances;
   DenseMap<const MachineOperand *, unsigned> SyncConflictUseDistances;
   DenseSet<const MachineOperand *> QueueDeadPublicationDefs;
+  DenseSet<const MachineOperand *> ExplicitTileReuse;
+  DenseSet<MachineOperand *> EncodedExplicitTileReuse;
   DenseMap<MachineBasicBlock *, DenseMap<const TargetRegisterClass *,
                     SmallVector<QueueContractEntry, 8>>>
       CanonicalEntryContracts;
@@ -201,6 +204,8 @@ private:
     QueueCopyUseDistances.clear();
     SyncConflictUseDistances.clear();
     QueueDeadPublicationDefs.clear();
+    ExplicitTileReuse.clear();
+    EncodedExplicitTileReuse.clear();
     CanonicalEntryContracts.clear();
     CanonicalEntryLiveIns.clear();
     CanonicalRewriteEntryStates.clear();
@@ -238,6 +243,8 @@ private:
 
   void legalityCheck(MachineFunction &MF);
   void markTileLastUses(MachineFunction &MF);
+  Register applyTileSourceLifetime(MachineOperand &Use, Register Reg);
+  void finalizeExplicitTileReuse(MachineFunction &MF);
   void solveAssembleParentDistances(MachineFunction &MF, bool Final = true);
 
   // Phase-2
@@ -523,6 +530,16 @@ static void preserveRequiredTileSources(MachineFunction &MF) {
 
 #undef LINXV5_TILE_REUSE_BANK
 #undef LINXV5_TILE_BANK
+
+Register LinxV5TRegToOffsetOpt::applyTileSourceLifetime(
+    MachineOperand &Use, Register Reg) {
+  if (Use.isKill())
+    return Reg;
+  Register Reuse = getTileReuseReg(Reg);
+  if (Reuse != Reg && ExplicitTileReuse.count(&Use))
+    EncodedExplicitTileReuse.insert(&Use);
+  return Reuse;
+}
 
 static bool isRC(Register Reg, const TargetRegisterClass *RC,
                  const MachineRegisterInfo *MRI) {
@@ -3697,8 +3714,9 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
           for (MachineOperand &MO : MI.operands())
             if (MO.isReg() && MO.isUse() && MO.getReg().isPhysical() &&
                 !MO.isKill())
-              MO.setReg(getTileReuseReg(MO.getReg()));
+              MO.setReg(applyTileSourceLifetime(MO, MO.getReg()));
     }
+    finalizeExplicitTileReuse(MF);
     preserveRequiredTileSources(MF);
     eraseLocalTileABISeeds(MF);
     BalanceMatrixPublications();
@@ -3723,6 +3741,7 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
       llvm::erase_value(TBDoneMBBs, MBB);
       DoneMBBs.push_back(MBB);
     }
+    finalizeExplicitTileReuse(MF);
     preserveRequiredTileSources(MF);
     eraseLocalTileABISeeds(MF);
     BalanceMatrixPublications();
@@ -3802,6 +3821,7 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
     DoneMBBs.push_back(MBB);
   }
 
+  finalizeExplicitTileReuse(MF);
   preserveRequiredTileSources(MF);
   eraseLocalTileABISeeds(MF);
   BalanceMatrixPublications();
@@ -3809,79 +3829,435 @@ bool LinxV5TRegToOffsetOpt::runOnMachineFunction(MachineFunction &MF) {
   return true;
 }
 
-void LinxV5TRegToOffsetOpt::markTileLastUses(MachineFunction &MF) {
-  for (auto &RCInfo : RCsInfo) {
-    const TargetRegisterClass *RC = RCInfo.first;
-    if (!isTileReg(RC) || RC == &LinxV5::TILE_ABS_ACCRegClass)
+namespace {
+
+using LocalTileSet = DenseSet<Register>;
+
+struct LocalTileLifetime {
+  SmallVector<MachineOperand *, 4> Reads;
+  SmallVector<MachineOperand *, 4> Bindings;
+  LocalTileSet Defines;
+  LocalTileSet CopyDestinations;
+  bool Opaque = false;
+  bool Copy = false;
+  bool Escape = false;
+  bool Full = true;
+};
+
+static bool isLocalTile(Register Reg) {
+  return LinxV5::Tile_ABSRegClass.contains(Reg);
+}
+
+static bool parseLocalTileBindings(MachineInstr &MI, LocalTileLifetime &Info) {
+  if (MI.getOpcode() != TargetOpcode::INLINEASM)
+    return false;
+  StringRef Text = MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  if (Text.contains(';') || Text.contains("$$") || Text.contains('#') ||
+      Text.contains("//"))
+    return false;
+  auto Active = LinxV5::getActiveTileInlineAsm(MI, Text);
+  if (!Active)
+    return false;
+
+  unsigned Bundles = 0;
+  bool HasAssemble = false;
+  LocalTileSet Publications;
+  for (StringRef Line : llvm::split(*Active, '\n')) {
+    Line = Line.trim();
+    if (Line.empty())
       continue;
+    StringRef Opcode = Line.take_until([](char C) { return isSpace(C); });
+    StringRef Operands = Line.drop_front(Opcode.size()).trim();
+    if (Opcode.startswith("BSTART.")) {
+      if (++Bundles > 1 ||
+          !StringSwitch<bool>(Opcode)
+               .Cases("BSTART.TEPL", "BSTART.TLSU", true)
+               .Cases("BSTART.TLOAD", "BSTART.TSTORE", true)
+               .Cases("BSTART.TMOV", "BSTART.CUBE", true)
+               .Cases("BSTART.TMATMUL", "BSTART.TMATMUL.ACC", true)
+               .Cases("BSTART.TMATMULMX", "BSTART.TMATMULMX.ACC", true)
+               .Cases("BSTART.TGEMV", "BSTART.TGEMV.ACC", true)
+               .Cases("BSTART.TGEMVMX", "BSTART.TGEMVMX.ACC", true)
+               .Default(false))
+        return false;
+      Info.Copy |= Opcode == "BSTART.TMOV" ||
+                   (Opcode == "BSTART.TLSU" && Operands.startswith("TMOV"));
+      continue;
+    }
+    if (Opcode == "B.ASSEMBLE")
+      HasAssemble = true;
+    if (Opcode != "B.IOT" && Opcode != "B.IOS") {
+      // Scalar bindings and attributes do not consume a Tile payload.
+      if (!StringSwitch<bool>(Opcode)
+               .Cases("B.IOR", "B.DATR", "B.FPATR", true)
+               .Cases("B.DIM", "C.B.DIMI", "B.SUBVIEW", "B.ASSEMBLE", true)
+               .Default(false))
+        return false;
+      continue;
+    }
 
-    using RegisterSet = DenseSet<Register>;
-    DenseMap<const MachineBasicBlock *, RegisterSet> LiveIns;
-    auto LiveOut = [&](const MachineBasicBlock &MBB) {
-      RegisterSet Live;
-      for (const auto &Out : MBB.liveouts())
-        if (isRC(Out.PhysReg, RC, MRI))
-          Live.insert(Out.PhysReg);
-      for (const MachineBasicBlock *Successor : MBB.successors())
-        Live.insert(LiveIns[Successor].begin(), LiveIns[Successor].end());
-      return Live;
-    };
-    auto Transfer = [&](const MachineInstr &MI, RegisterSet &Live) {
-      if (MI.isDebugInstr() || MI.isKill())
-        return;
-      // A physical redefinition ends the old value's lifetime. Propagating
-      // uses only until that definition keeps distinct queue generations
-      // separate, including a reused physical slot on a loop backedge.
-      for (const MachineOperand &MO : MI.operands()) {
-        if (MO.isReg() && MO.isDef() && isRC(MO.getReg(), RC, MRI))
-          Live.erase(MO.getReg());
-        if (MO.isRegMask())
-          for (auto It = Live.begin(); It != Live.end();) {
-            Register Reg = *It++;
-            if (MO.clobbersPhysReg(Reg))
-              Live.erase(Reg);
-          }
+    auto Sides = Operands.split("->");
+    bool MaskSeen = false;
+    for (StringRef Field : llvm::split(Sides.first, ',')) {
+      Field = Field.trim();
+      if (Field.consume_front("mask=")) {
+        MaskSeen = true;
+        Info.Full &= Field.trim() == "1111";
+        continue;
       }
-      for (const MachineOperand &MO : MI.operands())
-        if (MO.isReg() && MO.isUse() && isRC(MO.getReg(), RC, MRI))
-          Live.insert(MO.getReg());
-    };
+      if (Field.empty() || (MaskSeen && Field == "last"))
+        continue;
+      if (MaskSeen)
+        return false;
+      char Modifier = 0;
+      MachineOperand *MO = LinxV5::parseAsmOperand(&MI, Field, &Modifier);
+      Field = Field.trim();
+      Field.consume_front_insensitive(".reuse");
+      if (!MO || !MO->isReg() || !Field.empty())
+        return false;
+      if (isLocalTile(MO->getReg()) && MO->isUse() && !MO->isDef() && !Modifier)
+        Info.Bindings.push_back(MO);
+    }
+    Info.Full &= MaskSeen;
+    for (StringRef Field : llvm::split(Sides.second, ',')) {
+      Field = Field.trim();
+      if (Field.empty())
+        continue;
+      MachineOperand *MO = LinxV5::parseAsmOperand(&MI, Field);
+      if (!MO || !MO->isReg() || !MO->isDef())
+        return false;
+      if (isLocalTile(MO->getReg()))
+        Publications.insert(MO->getReg());
+    }
+  }
 
-    // MBB.liveouts() alone does not describe every successor use after
-    // physical Tile allocation. Solve CFG liveness before assigning any
-    // last-use bits, so a distant matrix consumer retains its source.
-    bool Changed;
-    do {
-      Changed = false;
-      for (MachineBasicBlock &MBB : reverse(MF)) {
-        RegisterSet Live = LiveOut(MBB);
-        for (const MachineInstr &MI : reverse(MBB))
-          Transfer(MI, Live);
-        if (Live != LiveIns[&MBB]) {
-          LiveIns[&MBB] = std::move(Live);
-          Changed = true;
+  // In one bundle the source bindings see the old generations. A full
+  // destination publication replaces its physical name only after these reads.
+  if (Bundles == 1 && Info.Full && !HasAssemble && Publications == Info.Defines)
+    return true;
+  Info.Defines.clear();
+  return true;
+}
+
+// This is a may-alias relation between the current generations of physical
+// names. Join edges from each predecessor separately: A~B and B~C on
+// different paths do not establish A~C.
+struct LocalTileAliases {
+  std::set<std::pair<unsigned, unsigned>> Pairs;
+  LocalTileSet Escaped;
+
+  bool aliases(Register A, Register B) const {
+    return A == B || Pairs.count(std::minmax(A.id(), B.id()));
+  }
+
+  void join(const LocalTileAliases &Other) {
+    Pairs.insert(Other.Pairs.begin(), Other.Pairs.end());
+    Escaped.insert(Other.Escaped.begin(), Other.Escaped.end());
+  }
+
+  bool operator==(const LocalTileAliases &Other) const {
+    return Pairs == Other.Pairs && Escaped == Other.Escaped;
+  }
+
+  void step(const LocalTileLifetime &Info, ArrayRef<Register> Registers) {
+    if (Info.Opaque) {
+      Escaped.insert(Registers.begin(), Registers.end());
+      return;
+    }
+    if (Info.Escape)
+      for (MachineOperand *Use : Info.Reads)
+        for (Register R : Registers)
+          if (aliases(Use->getReg(), R))
+            Escaped.insert(R);
+
+    // A partial copy can create an alias while leaving the old destination
+    // live on inactive PEs. Keep that generation and add the new may-alias.
+    if (Info.Defines.empty() && (!Info.Copy || Info.CopyDestinations.empty()))
+      return;
+    LocalTileAliases Before;
+    if (Info.Copy)
+      Before = *this;
+    if (!Info.Defines.empty()) {
+      for (auto I = Pairs.begin(); I != Pairs.end();) {
+        if (Info.Defines.count(I->first) || Info.Defines.count(I->second))
+          I = Pairs.erase(I);
+        else
+          ++I;
+      }
+      for (Register R : Info.Defines)
+        Escaped.erase(R);
+    }
+    if (!Info.Copy)
+      return;
+    for (MachineOperand *Use : Info.Reads)
+      for (Register Dst : Info.CopyDestinations) {
+        Register Src = Use->getReg();
+        if (Before.Escaped.count(Src))
+          Escaped.insert(Dst);
+        for (Register Other : Registers)
+          if (Other != Dst && Before.aliases(Src, Other) &&
+              !Info.Defines.count(Other))
+            Pairs.insert(std::minmax(Dst.id(), Other.id()));
+      }
+    if (!Info.Reads.empty())
+      for (Register A : Info.CopyDestinations)
+        for (Register B : Info.CopyDestinations)
+          if (A < B)
+            Pairs.insert({A, B});
+  }
+};
+
+} // namespace
+
+void LinxV5TRegToOffsetOpt::markTileLastUses(MachineFunction &MF) {
+  ExplicitTileReuse.clear();
+  EncodedExplicitTileReuse.clear();
+  DenseMap<const MachineInstr *, LocalTileLifetime> Info;
+
+  // Queue normalization may copy from a certified age rather than the
+  // latest publication of the same register. Prove the ages agree before
+  // adding an alias edge to the physical name.
+  auto IsCurrentCopySource = [&](MachineOperand &Use, unsigned Age) {
+    MachineInstr &MI = *Use.getParent();
+    MachineBasicBlock &MBB = *MI.getParent();
+    Register Reg = Use.getReg();
+    for (const auto &RCInfo : RCsInfo) {
+      const TargetRegisterClass *RC = RCInfo.first;
+      if (!isTileReg(RC) || RC == &LinxV5::TILE_ABS_ACCRegClass ||
+          !RC->contains(Reg))
+        continue;
+      for (auto I = MI.getIterator(); I != MBB.begin();) {
+        const MachineInstr &Prev = *--I;
+        if (Prev.isCall() || Prev.getOpcode() == LinxV5::PseudoLocalTileABISeed)
+          return false;
+        if (Prev.isImplicitDef() || Prev.isDebugInstr() ||
+            Prev.getOpcode() == LinxV5::PseudoEmptyTile)
+          continue;
+        auto PrevInfo = Info.find(&Prev);
+        if (PrevInfo != Info.end() && PrevInfo->second.Opaque)
+          return false;
+        for (const MachineOperand &Def : reverse(Prev.operands())) {
+          if (!Def.isReg() || !Def.isDef() || !RC->contains(Def.getReg()))
+            continue;
+          if (PrevInfo == Info.end() ||
+              !PrevInfo->second.Defines.count(Def.getReg()))
+            return false;
+          if (Def.getReg() == Reg && !QueueDeadPublicationDefs.count(&Def))
+            return Age == 1;
+          if (--Age == 0)
+            return false;
         }
       }
-    } while (Changed);
+      auto Entry = CanonicalRewriteEntryStates.find(&MBB);
+      if (Entry == CanonicalRewriteEntryStates.end())
+        return false;
+      auto Hand = Entry->second.find(RC);
+      if (Hand == Entry->second.end())
+        return false;
+      for (const auto &Slot : reverse(Hand->second.first))
+        if (Slot.first.Reg == Reg)
+          return Slot.second != -1u && Hand->second.second - Slot.second == Age;
+      return false;
+    }
+    return false;
+  };
 
-    for (MachineBasicBlock &MBB : MF) {
-      RegisterSet Live = LiveOut(MBB);
-      for (MachineInstr &MI : reverse(MBB)) {
-        if (MI.isDebugInstr() || MI.isKill())
+  SmallVector<Register, 64> Registers;
+  LocalTileSet Seen;
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB) {
+      if (MI.isDebugInstr() || MI.isKill())
+        continue;
+      LocalTileLifetime &Item = Info[&MI];
+      for (MachineOperand &MO : MI.operands()) {
+        if (!MO.isReg() || !isLocalTile(MO.getReg()))
           continue;
-        // A definition publishes a new generation even when allocation uses
-        // the same physical name as an input. Its later uses must not retain
-        // the old source generation. Tied operands remain conservative.
-        RegisterSet SourceLive = Live;
-        for (const MachineOperand &MO : MI.operands())
-          if (MO.isReg() && MO.isDef() && isRC(MO.getReg(), RC, MRI))
-            SourceLive.erase(MO.getReg());
-        for (MachineOperand &MO : MI.operands())
-          if (MO.isReg() && MO.isUse() && !MO.isDef() &&
-              isRC(MO.getReg(), RC, MRI))
-            MO.setIsKill(!SourceLive.count(MO.getReg()) && !MO.isTied());
-        Transfer(MI, Live);
+        if (Seen.insert(MO.getReg()).second)
+          Registers.push_back(MO.getReg());
+        if (MO.isDef())
+          Item.Defines.insert(MO.getReg());
+        else if (MO.isUse() && !MO.isUndef())
+          Item.Reads.push_back(&MO);
       }
+      Item.CopyDestinations = Item.Defines;
+      unsigned Opcode = MI.getOpcode();
+      if (MI.isInlineAsm()) {
+        StringRef Text =
+            MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+        // Explicit retention is a source constraint for the lifetime proof.
+        for (size_t Pos = Text.find('$'); Pos != StringRef::npos;
+             Pos = Text.find('$', Pos + 1)) {
+          StringRef Tail = Text.drop_front(Pos);
+          MachineOperand *MO = LinxV5::parseAsmOperand(&MI, Tail);
+          if (MO && MO->isReg() && MO->isUse() && isLocalTile(MO->getReg()) &&
+              Tail.startswith_insensitive(".reuse"))
+            ExplicitTileReuse.insert(MO);
+        }
+        Item.Opaque = !parseLocalTileBindings(MI, Item);
+      } else {
+        Item.Opaque = MI.isCall();
+        Item.Copy = MI.isCopy() || Opcode == LinxV5::PseudoTCOPY ||
+                    Opcode == LinxV5::PseudoTCOPYDesc ||
+                    Opcode == LinxV5::PseudoPCOPYDesc ||
+                    Opcode == LinxV5::PseudoTMOV_SizeI;
+        Item.Escape = MI.isCopy() && Item.Defines.empty();
+        switch (Opcode) {
+        case LinxV5::PseudoTCOPYDesc:
+          Item.Full = LinxV5::getTileCopyPEMask(MI) == 0b1111;
+          break;
+        case LinxV5::PseudoV5GMOV:
+          Item.Full = MI.getOperand(2).getImm() == 0b1111;
+          break;
+        case LinxV5::PseudoV5SharedL2S:
+          Item.Full = MI.getOperand(3).getImm() == 0b1111;
+          break;
+        case LinxV5::PseudoV5SharedS2L:
+          Item.Full = MI.getOperand(4).getImm() == 0b1111;
+          break;
+        default:
+          break;
+        }
+        Item.Bindings = Item.Reads;
+        if (!Item.Full || MI.isImplicitDef() ||
+            Opcode == LinxV5::PseudoEmptyTile)
+          Item.Defines.clear();
+      }
+      if (Item.Copy)
+        for (MachineOperand *Use : Item.Reads)
+          if (unsigned Age = QueueCopyUseDistances.lookup(Use))
+            Item.Opaque |= !IsCurrentCopySource(*Use, Age);
+      if (Item.Opaque)
+        Item.Defines.clear();
+    }
+  if (Registers.empty())
+    return;
+
+  DenseMap<const MachineBasicBlock *, LocalTileSet> LiveIns;
+  DenseMap<const MachineBasicBlock *, LocalTileAliases> AliasOuts;
+  auto LiveOut = [&](const MachineBasicBlock &MBB) {
+    LocalTileSet Live;
+    for (const auto &Out : MBB.liveouts())
+      if (isLocalTile(Out.PhysReg))
+        Live.insert(Out.PhysReg);
+    for (const MachineBasicBlock *Succ : MBB.successors()) {
+      auto &Incoming = LiveIns[Succ];
+      Live.insert(Incoming.begin(), Incoming.end());
+    }
+    return Live;
+  };
+  auto AliasIn = [&](const MachineBasicBlock &MBB) {
+    LocalTileAliases S;
+    for (const MachineBasicBlock *Pred : MBB.predecessors())
+      S.join(AliasOuts[Pred]);
+    return S;
+  };
+  auto Transfer = [&](const LocalTileLifetime &Item, LocalTileSet &Live) {
+    if (Item.Opaque)
+      Live.insert(Registers.begin(), Registers.end());
+    for (Register R : Item.Defines)
+      Live.erase(R);
+    for (MachineOperand *Use : Item.Reads)
+      Live.insert(Use->getReg());
+  };
+
+  bool Changed;
+  do {
+    Changed = false;
+    for (MachineBasicBlock &MBB : reverse(MF)) {
+      auto Live = LiveOut(MBB);
+      for (const MachineInstr &MI : reverse(MBB)) {
+        auto It = Info.find(&MI);
+        if (It != Info.end())
+          Transfer(It->second, Live);
+      }
+      if (Live != LiveIns[&MBB]) {
+        LiveIns[&MBB] = std::move(Live);
+        Changed = true;
+      }
+    }
+  } while (Changed);
+  do {
+    Changed = false;
+    for (MachineBasicBlock &MBB : MF) {
+      auto S = AliasIn(MBB);
+      for (const MachineInstr &MI : MBB) {
+        auto It = Info.find(&MI);
+        if (It != Info.end())
+          S.step(It->second, Registers);
+      }
+      if (!(S == AliasOuts[&MBB])) {
+        AliasOuts[&MBB] = std::move(S);
+        Changed = true;
+      }
+    }
+  } while (Changed);
+
+  for (MachineBasicBlock &MBB : MF) {
+    auto Live = LiveOut(MBB);
+    DenseMap<const MachineInstr *, LocalTileSet> BindingLiveOut;
+    for (const MachineInstr &MI : reverse(MBB)) {
+      auto It = Info.find(&MI);
+      if (It != Info.end()) {
+        if (!It->second.Bindings.empty())
+          BindingLiveOut[&MI] = Live;
+        Transfer(It->second, Live);
+      }
+    }
+    auto S = AliasIn(MBB);
+    for (MachineInstr &MI : MBB) {
+      auto It = Info.find(&MI);
+      if (It == Info.end())
+        continue;
+      const auto &Item = It->second;
+      const auto *ParentRef = AssembleParentRefs.lookup(&MI);
+      for (MachineOperand *Use : Item.Reads) {
+        Register R = Use->getReg();
+        bool Last = !Item.Opaque && Item.Full && !Item.Copy && !Item.Escape &&
+                    !Use->isImplicit() && !Use->isTied() && Use != ParentRef &&
+                    !ExplicitTileReuse.count(Use) &&
+                    llvm::count(Item.Bindings, Use) == 1 && !S.Escaped.count(R);
+        if (Last)
+          for (Register L : BindingLiveOut.find(&MI)->second)
+            if (!Item.Defines.count(L) && S.aliases(R, L))
+              Last = false;
+        if (Last)
+          for (const MachineOperand *Other : Item.Reads)
+            if (Other != Use && S.aliases(R, Other->getReg()))
+              Last = false;
+        Use->setIsKill(Last);
+      }
+      S.step(Item, Registers);
+    }
+  }
+}
+
+void LinxV5TRegToOffsetOpt::finalizeExplicitTileReuse(MachineFunction &MF) {
+  if (EncodedExplicitTileReuse.empty())
+    return;
+  // The relative register spelling carries retention for every occurrence.
+  // Remove the redundant text only for operands that were actually encoded.
+  DenseSet<MachineInstr *> Instructions;
+  for (MachineOperand *MO : EncodedExplicitTileReuse)
+    Instructions.insert(MO->getParent());
+  for (MachineInstr *MI : Instructions) {
+    MachineOperand &Asm = MI->getOperand(InlineAsm::MIOp_AsmString);
+    StringRef Text = Asm.getSymbolName();
+    std::string Result;
+    size_t Copied = 0;
+    for (size_t Pos = Text.find('$'); Pos != StringRef::npos;
+         Pos = Text.find('$', Pos + 1)) {
+      StringRef Tail = Text.drop_front(Pos);
+      MachineOperand *MO = LinxV5::parseAsmOperand(MI, Tail);
+      if (!EncodedExplicitTileReuse.count(MO) ||
+          !Tail.consume_front_insensitive(".reuse"))
+        continue;
+      size_t Suffix = Text.size() - Tail.size() - StringRef(".reuse").size();
+      Result += Text.slice(Copied, Suffix).str();
+      Copied = Suffix + StringRef(".reuse").size();
+    }
+    if (Copied != 0) {
+      Result += Text.substr(Copied).str();
+      Asm.ChangeToES(MF.createExternalSymbolName(Result));
     }
   }
 }
@@ -4070,7 +4446,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
                 "reserved B.ASSEMBLE hand use exceeds its window");
           Register Relative = OffsetBase + Distance - 1;
           if (&MO == ParentRef || !MO.isKill())
-            Relative = getTileReuseReg(Relative);
+            Relative = applyTileSourceLifetime(MO, Relative);
           MO.setReg(Relative);
           if (&MO == ParentRef)
             MO.setIsKill(false);
@@ -4122,7 +4498,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB) {
                 "native distance");
           Register Relative = OffsetBase + *Distance - 1;
           if (&MO == ParentRef || !MO.isKill())
-            Relative = getTileReuseReg(Relative);
+            Relative = applyTileSourceLifetime(MO, Relative);
           MO.setReg(Relative);
           if (&MO == ParentRef)
             MO.setIsKill(false);
@@ -4275,7 +4651,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB,
             Register Relative = OffsetBase + (Distance - 1);
             if (isTileReg(RC) && RC != &LinxV5::TILE_ABS_ACCRegClass &&
                 !MO.isKill())
-              Relative = getTileReuseReg(Relative);
+              Relative = applyTileSourceLifetime(MO, Relative);
             MO.setReg(Relative);
             continue;
           }
@@ -4289,8 +4665,8 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB,
               assert(Distance >= 1 && Distance <= RC->getNumRegs());
               // A continuation names the OPEN generation; even LAST must
               // retain ParentRef rather than consume its payload as data.
-              MO.setReg(getTileReuseReg(OffsetBase + (Distance - 1)));
               MO.setIsKill(false);
+              MO.setReg(applyTileSourceLifetime(MO, OffsetBase + (Distance - 1)));
               continue;
             }
           }
@@ -4306,7 +4682,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB,
               Register Relative = OffsetBase + (Distance - 1);
               if (isTileReg(RC) && RC != &LinxV5::TILE_ABS_ACCRegClass &&
                   !MO.isKill())
-                Relative = getTileReuseReg(Relative);
+                Relative = applyTileSourceLifetime(MO, Relative);
               MO.setReg(Relative);
               continue;
             }
@@ -4341,7 +4717,7 @@ void LinxV5TRegToOffsetOpt::rewriteMBB(MachineBasicBlock &MBB,
           Register NewReg = OffsetBase + (Index - 1);
           if (isTileReg(RC) && RC != &LinxV5::TILE_ABS_ACCRegClass &&
               !MO.isKill())
-            NewReg = getTileReuseReg(NewReg);
+            NewReg = applyTileSourceLifetime(MO, NewReg);
           MO.setReg(NewReg);
         }
       } else if (MO.isDef() && isRC(MO.getReg(), RC, MRI)) {
